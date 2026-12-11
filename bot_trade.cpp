@@ -7,8 +7,11 @@
 //
 
 #include "bots.h"
+#include "bot_crafter.h"
 #include "bot_craft_guide_data.h"
 #include "bot_route.h"
+#include "bot_trip_time.h"
+#include "bot_unblock.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -27,6 +30,7 @@
 #include "map/items/craft_state.h"
 #include "map/items/item_usable.h"
 #include "map/items/item_weapon.h"
+#include "map/items/transactions/item_claim.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
 #include "map/packets/c2s/0x050_equip_set.h"
@@ -55,7 +59,9 @@ namespace
 
 constexpr float kStandNear = 4.0f;
 constexpr auto  kTradeRest = std::chrono::minutes(10); // same rest gathering takes
-constexpr auto  kTradeTrip = std::chrono::minutes(15);
+// S415 R51: kTradeTrip moved to bot_trip_time.h. 14 of 33 craft trips and 9 of 34 fish trips died on the walk.
+// R51c: the walk gets triptime::tradeWalkUntil (30 min); the first arrival resets the clock to tradeWorkUntil
+// (15 min from there). R51 gave a flat 45 from the start, even with no walk.
 constexpr uint8  kFishFree  = 3;
 constexpr uint32 kBaitStock = 12; // one stack, bought before the trip the way a player does
 constexpr uint32 kBaitLow   = 4;  // leave and restock while a few are left, instead of stopping empty
@@ -194,6 +200,7 @@ std::unordered_map<uint16, uint32> gPrice;
 std::vector<Recipe>                     gRecipes;
 std::unordered_map<uint32, const Recipe*> gRecipeById;
 std::unordered_map<uint16, std::vector<const Recipe*>> gByResult;
+std::unordered_map<std::string, std::vector<CraftMake>> gCraftByName;
 
 constexpr int   kGuideRoom  = 3; // bots on one guild NPC, one recipe, or one fishing sub-area
 constexpr uint8 kClaimGuild = 1;
@@ -1128,7 +1135,7 @@ auto beginCast(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     }
     if (PChar->animation != xi::Animation::None)
     {
-        return true; // still sitting or mid-action; the 15 minutes still applies
+        return true; // still sitting or mid-action; the trip clock still applies
     }
     if (baitHeld(PChar) < kBaitLow || !rodHeld(PChar))
     {
@@ -1269,7 +1276,16 @@ struct SynthPick
     uint8  guideTo{};
     Recipe recipe{};
     uint16 missing{};
+    // S415 R51e: the recipe `missing` belongs to. The generic branch sets only `missing` (recipe stays empty), and a cook
+    // pick's recipe can sit beside a second craft's gap; the UNBLOCK_GRANTS grant sizes and un-skips by this one.
+    Recipe missRecipe{};
 };
+
+// S415 R51e: the recipe behind a pick's gap, for the grant (missRecipe, else the pick's own recipe), or null.
+auto gapRecipe(const SynthPick& pick) -> const Recipe*
+{
+    return unblock::gapRecipeOf(pick.missRecipe, pick.recipe);
+}
 
 auto sellsToVendor(const uint16 id) -> bool
 {
@@ -1441,8 +1457,9 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
         pick.ok = false;
         if (made != gRecipeById.end())
         {
-            pick.recipe  = *made->second;
-            pick.missing = gapOf(PChar, *made->second);
+            pick.recipe     = *made->second;
+            pick.missing    = gapOf(PChar, *made->second);
+            pick.missRecipe = *made->second; // S415 R51e
         }
         return pick;
     }
@@ -1581,8 +1598,9 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                 pick.guide     = true;
                 pick.guideBuy  = true;
                 pick.craft     = craftId;
-                pick.recipe    = *buy;
-                pick.missing   = buyGap;
+                pick.recipe     = *buy;
+                pick.missing    = buyGap;
+                pick.missRecipe = *buy; // S415 R51e
                 pick.guideFrom = buyStep->fromLevel;
                 pick.guideTo   = buyStep->toLevel;
                 return;
@@ -1645,8 +1663,9 @@ auto pickSynth(CCharEntity* PChar, const xi::SkillType main, const xi::SkillType
                                         : pick.missing == 0 || cost < missCost || (cost == missCost && gap < pick.missing);
                 if (better)
                 {
-                    pick.missing = gap;
-                    missCost     = cost;
+                    pick.missing    = gap;
+                    pick.missRecipe = recipe; // S415 R51e: the gap's own recipe, cook or not
+                    missCost        = cost;
                     if (cook)
                     {
                         pick.recipe = recipe;
@@ -1681,8 +1700,31 @@ auto assignSlots(CCharEntity* PChar, const Recipe& recipe, uint8& crystalSlot, u
         return false;
     }
     std::vector<uint32> used(static_cast<size_t>(PBag->GetSize()) + 1, 0);
+    std::vector<uint16> reserved;
     auto                take = [&](const uint16 itemId) -> int
     {
+        // Stacks booked for another player sit on the earliest slots and are not this synth's ingredients.
+        // Applied once per id; later takes of the same id see them already marked used.
+        if (std::ranges::find(reserved, itemId) == reserved.end())
+        {
+            reserved.push_back(itemId);
+            uint32 skip = crafterOwedQty(PChar, itemId);
+            if (skip > 0)
+            {
+                for (uint8 slot = 1; slot <= PBag->GetSize() && skip > 0; ++slot)
+                {
+                    const auto* PItem = PBag->GetItem(slot);
+                    if (PItem == nullptr || PItem->getID() != itemId || PItem->isBusy())
+                    {
+                        continue;
+                    }
+                    const auto avail = PItem->getQuantity() > used[slot] ? PItem->getQuantity() - used[slot] : 0;
+                    const auto hold  = skip < avail ? skip : avail;
+                    used[slot] += hold;
+                    skip -= hold;
+                }
+            }
+        }
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             const auto* PItem = PBag->GetItem(slot);
@@ -1795,6 +1837,15 @@ struct SupplyTally
 };
 
 SupplyTally gSupply{};
+
+// S415 R51: the hourly craft line. Picks reach pickSynth; started made a trip. Needs come from gSupply.
+struct CraftHour
+{
+    int         picks{};
+    int         started{};
+    SupplyTally needs{}; // gSupply at the last line
+};
+CraftHour gCraftHour{};
 
 constexpr auto kSupplyFor = std::chrono::minutes(30);
 
@@ -2107,9 +2158,12 @@ void planSupply(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe*
         return;
     }
 
-    if (canFarmItem(PChar, itemId))
+    // S415 R51e (UNBLOCK_GRANTS): a farm source only when the farm can stand somewhere (farmSupplyZone: every dropper
+    // zone held, past the on-foot cap, or unsafe is no source), so the plan can end "none" and the grant can fire.
+    // Off: as before (any dropper the bot can camp is a farm source).
+    const bool farmable = canFarmItem(PChar, itemId);
+    if (const auto where = farmable ? farmSupplyZone(PChar, itemId) : std::nullopt; farmable && (where.has_value() || !unblockGrantsOn()))
     {
-        const auto where = farmSupplyZone(PChar, itemId);
         takeSupply(bot, PChar, itemId, recipe, kSupplyFarm, now);
         logSupply(bot, itemId, recipe, "farm", where ? zoneLabel(*where) : std::string("a mob"));
         return;
@@ -2142,6 +2196,86 @@ auto rememberGap(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe
     ShowInfoFmt("bots: {} needs {} ({}) to craft", bot.name, itemName(itemId), itemId);
 }
 
+// S415 R51d (C, UNBLOCK_GRANTS, owner rule Dec 8): planSupply just gave up on a material ("none": no open vendor, no
+// intermediate craft, gather, farm or AH source; 41 of 82 needs on 41.5.33, most after "Amulya is closed"). The bot is
+// given what the recipe uses, the give-up and the recipe skip are dropped, and startCrafting picks again at once.
+// One grant per bot per 30 min (bot_unblock.h). True when the item landed.
+unblock::GrantLedger<timer::time_point> gGrants;
+
+auto grantSupplyGap(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe* recipe, const timer::time_point now) -> bool
+{
+    if (!unblockGrantsOn() || PChar == nullptr || itemId == 0 || bot.supply.item != itemId || bot.supply.source != kSupplyNone ||
+        !gGrants.due(PChar->id, unblock::GrantKind::CraftMaterial, now))
+    {
+        return false;
+    }
+    uint32 uses = 0;
+    if (recipe != nullptr)
+    {
+        uses += recipe->crystal == itemId ? 1 : 0;
+        for (const auto id : recipe->ingredient)
+        {
+            uses += id == itemId ? 1 : 0;
+        }
+    }
+    const auto qty   = unblock::craftGrantQty(uses, held(PChar, itemId));
+    auto       claim = ItemClaimTransaction::start(PChar);
+    if (claim == nullptr || !claim->give(xi::Container::Inventory, itemId, qty, Silence::Yes).has_value() || !claim->commit())
+    {
+        return false;
+    }
+    gGrants.stamp(PChar->id, unblock::GrantKind::CraftMaterial, now);
+    const auto made = recipe != nullptr && recipe->result != 0 ? itemName(recipe->result) : std::string("a recipe");
+    ShowInfoFmt("bots: {} granted {} x{} (unblock: needs it for {}, no source)", bot.name, itemName(itemId), qty, made);
+    if (recipe != nullptr)
+    {
+        for (auto& row : bot.supply.skip)
+        {
+            if (row.id == recipe->id)
+            {
+                row.until = {};
+            }
+        }
+    }
+    clearSupply(bot);
+    return true;
+}
+
+auto craftMakesNamedHere(const std::string_view phrase) -> std::vector<CraftMake>
+{
+    if (phrase.size() < 3)
+    {
+        return {};
+    }
+    for (const auto& key : crafter::nameKeys(phrase))
+    {
+        const auto it = gCraftByName.find(key);
+        if (it != gCraftByName.end())
+        {
+            return it->second;
+        }
+    }
+    return {};
+}
+
+auto beginSynthById(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 recipeId) -> bool
+{
+    const auto it = gRecipeById.find(recipeId);
+    if (it == gRecipeById.end() || PChar == nullptr)
+    {
+        return false;
+    }
+    uint8 crystalSlot = 0;
+    uint8 itemSlots[8]{};
+    uint8 itemCount = 0;
+    if (!assignSlots(PChar, *it->second, crystalSlot, itemSlots, itemCount))
+    {
+        return false;
+    }
+    sendSynth(bot, packets, PChar, *it->second, crystalSlot, itemSlots, itemCount);
+    return true;
+}
+
 } // namespace
 
 // BST_SOLO: Cooking is this bot's craft. Main job BST, the job it logged in on, or a card
@@ -2168,9 +2302,46 @@ void settleSupply(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     settleSupplyAt(bot, PChar, tick);
 }
 
+// S415 R51: one line per hour so a log pass can judge the craft weight: rolls that reached a pick, trips that
+// started, and the "needs X" plans by source in that hour. ACTIVITIES or CRAFT_SUPPLY on; off, nothing prints.
+static void craftHourCensus(const timer::time_point tick, const bool craftSupply)
+{
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next            = tick + std::chrono::hours(1);
+    const auto& was = gCraftHour.needs;
+    // S415 R51c: the needs come from planSupply, which only CRAFT_SUPPLY runs. Off, they are always 0: left out.
+    if (craftSupply)
+    {
+        ShowInfoFmt("bots: craft: {} picks, {} started, needs by source: shop {}, craft {}, gather {}, farm {}, ah {}, none {} (last hour)",
+                    gCraftHour.picks, gCraftHour.started, gSupply.npc - was.npc, gSupply.craft - was.craft, gSupply.gather - was.gather,
+                    gSupply.farm - was.farm, gSupply.ah - was.ah, gSupply.none - was.none);
+    }
+    else
+    {
+        ShowInfoFmt("bots: craft: {} picks, {} started (last hour; needs need CRAFT_SUPPLY)", gCraftHour.picks, gCraftHour.started);
+    }
+    gCraftHour.picks   = 0;
+    gCraftHour.started = 0;
+    gCraftHour.needs   = gSupply;
+}
+
 void supplyCensus(const timer::time_point tick)
 {
-    if (!settingOr<bool>("bots.CRAFT_SUPPLY", false))
+    const bool craftSupply = settingOr<bool>("bots.CRAFT_SUPPLY", false);
+    if (craftSupply || settingOr<bool>("bots.ACTIVITIES", false))
+    {
+        craftHourCensus(tick, craftSupply);
+    }
+    if (!craftSupply)
     {
         return;
     }
@@ -2199,6 +2370,7 @@ void loadTradeData()
     gRecipes.clear();
     gRecipeById.clear();
     gByResult.clear();
+    gCraftByName.clear();
     gClaims.clear();
     gClaimTotal.clear();
     gClaimByChar.clear();
@@ -2313,7 +2485,7 @@ void loadTradeData()
         bots::BotDbTimer t;
         return db::preparedStmt("SELECT ID, Wood, Smith, Gold, Cloth, Leather, Bone, Alchemy, Cook, Crystal, "
                                 "Ingredient1, Ingredient2, Ingredient3, Ingredient4, Ingredient5, Ingredient6, "
-                                "Ingredient7, Ingredient8, Result, KeyItem "
+                                "Ingredient7, Ingredient8, Result, KeyItem, ResultName "
                                 "FROM synth_recipes "
                                 "WHERE Desynth = 0 AND (content_tag IS NULL OR content_tag = '')");
     }());
@@ -2344,6 +2516,7 @@ void loadTradeData()
         recipe.ingredient[7] = recipes->get<uint16>("Ingredient8");
         recipe.result  = recipes->get<uint16>("Result");
         recipe.keyItem = recipes->get<uint32>("KeyItem");
+        const auto resultName = recipes->get<std::string>("ResultName");
         if (recipe.crystal == 0)
         {
             continue;
@@ -2382,6 +2555,28 @@ void loadTradeData()
             }
         }
         gRecipes.push_back(recipe);
+        const auto folded = crafter::foldCraft(resultName);
+        if (!folded.empty() && resultName.find("desynth") == std::string::npos)
+        {
+            CraftMake make;
+            make.id      = recipe.id;
+            make.result  = recipe.result;
+            make.crystal = recipe.crystal;
+            make.keyItem = recipe.keyItem;
+            make.name    = resultName;
+            for (int i = 0; i < 8; ++i)
+            {
+                make.ingredient[i] = recipe.ingredient[i];
+                make.need[i]       = recipe.skill[i];
+            }
+            const int main = crafter::craftOwner(make.need);
+            if (main >= 0)
+            {
+                make.main     = static_cast<uint8>(main);
+                make.mainNeed = make.need[main];
+                gCraftByName[folded].push_back(std::move(make));
+            }
+        }
     }
     for (const auto& recipe : gRecipes)
     {
@@ -2906,6 +3101,12 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         {
             return 2;
         }
+        // S415 R51d (D, UNBLOCK_GRANTS): no shop trip, and no rod or none of the guide's bait: the kit is granted.
+        if ((tackleHeld(PChar, best->baitId) == 0 || !rodHeld(PChar)) &&
+            !grantFishingKit(bot, PChar, best->rodId, tackleHeld(PChar, best->baitId) == 0 ? best->baitId : 0, "no rod or bait it can buy (guide)"))
+        {
+            return 0;
+        }
         if (tackleHeld(PChar, best->baitId) == 0 || !rodHeld(PChar))
         {
             return 0;
@@ -2931,7 +3132,7 @@ auto beginGuideFish(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
     trip.phase     = kFishWalk;
-    trip.until     = tick + kTradeTrip;
+    trip.until     = triptime::tradeWalkUntil(tick); // R51c: tradeWorkUntil on arrival
     if (PChar->getZone() == trip.zone && distance(PChar->loc.p, trip.spot) <= kStandNear)
     {
         trip.phase = kFishPause;
@@ -3004,6 +3205,11 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, co
         {
             return false;
         }
+        // S415 R51d (D, UNBLOCK_GRANTS): no shop trip: a rod the bot cannot afford, or bait it cannot buy, is granted.
+        if ((!rodHeld(PChar) || baitHeld(PChar) == 0) && !bot.shop)
+        {
+            (void)grantFishingKit(bot, PChar, 0, 0, "no rod or bait it can buy");
+        }
         if (!rodHeld(PChar) || baitHeld(PChar) == 0)
         {
             ShowInfoFmt("bots: {} has no usable rod or bait", bot.name);
@@ -3021,7 +3227,7 @@ auto startFishing(Bot& bot, CCharEntity* PChar, const timer::time_point tick, co
     trip.lookAt    = water->lookAt;
     trip.castLimit = xirand::GetRandomNumber<uint8>(10, 21);
     trip.phase     = kFishWalk;
-    trip.until     = tick + kTradeTrip;
+    trip.until     = triptime::tradeWalkUntil(tick); // R51c: tradeWorkUntil on arrival
     if (!water->travel && distance(PChar->loc.p, trip.spot) <= kStandNear)
     {
         trip.phase = kFishPause;
@@ -3139,7 +3345,7 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     }
     if (tick >= bot.fishing->until)
     {
-        stopFishing(bot, packets, tick, "15 minutes");
+        stopFishing(bot, packets, tick, triptime::tradeStopText(bot.fishing->arrived));
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -3211,6 +3417,12 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
             walkTo(PChar, trip.spot, kStandNear, tick, "fishing");
             trip.phase = kFishWalk;
             return true;
+        }
+        // S415 R51c: the first arrival (or a start at the water) ends the walk allowance: 15 minutes from here.
+        if (!trip.arrived)
+        {
+            trip.arrived = true;
+            trip.until   = triptime::tradeWorkUntil(tick);
         }
         if (trip.guide && playerFishingNear(trip.zone, trip.spot, 5.0f))
         {
@@ -3541,7 +3753,25 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     }
 
     const auto [main, second] = craftsFor(bot);
-    const auto picked         = pickSynth(PChar, main, second, bot);
+    auto picked               = pickSynth(PChar, main, second, bot);
+    ++gCraftHour.picks;
+    // S415 R51d (C, UNBLOCK_GRANTS): a material planSupply finds no source for is granted, and the pick runs once more.
+    // S415 R51e: planned, sized and un-skipped by the gap's own recipe (gapRecipe), not the pick's (empty in the generic
+    // branch, so a 2-unit gap was granted 1 at a time, 30 min apart).
+    if (!picked.ok && picked.missing != 0 && settingOr<bool>("bots.CRAFT_SUPPLY", false) && unblockGrantsOn())
+    {
+        rememberGap(bot, PChar, picked.missing, gapRecipe(picked));
+        if (grantSupplyGap(bot, PChar, picked.missing, gapRecipe(picked), tick))
+        {
+            picked = pickSynth(PChar, main, second, bot);
+        }
+        else
+        {
+            // No grant (a source was found, or the 30-min grant gap): the gap is remembered, as the branch below does.
+            bot.nextCraft = bot.supply.source == kSupplyCraft ? tick : tick + kTradeRest;
+            return false;
+        }
+    }
     if (!picked.ok)
     {
         if (settingOr<bool>("bots.CRAFT_SUPPLY", false))
@@ -3613,7 +3843,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     CraftTrip   trip;
     trip.craft = picked.craft;
     trip.limit = xirand::GetRandomNumber<uint8>(5, 13);
-    trip.until = tick + kTradeTrip;
+    trip.until = triptime::tradeWalkUntil(tick); // R51c: tradeWorkUntil on arrival
     trip.phase = kCraftWalk;
     if (PGuild != nullptr)
     {
@@ -3677,6 +3907,7 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     {
         ShowInfoFmt("bots: {} goes crafting ({}) in {}", bot.name, craftName(picked.craft), where != nullptr ? where : "a town");
     }
+    ++gCraftHour.started;
     return true;
 }
 
@@ -3693,7 +3924,7 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     }
     if (tick >= bot.crafting->until)
     {
-        stopCrafting(bot, tick, "15 minutes");
+        stopCrafting(bot, tick, triptime::tradeStopText(bot.crafting->arrived));
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -3755,6 +3986,12 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     {
         walkTo(PChar, trip.spot, kStandNear, tick, "a guild", &bot, &packets);
         return true;
+    }
+    // S415 R51c: the first arrival at the stand point ends the walk allowance: 15 minutes from here.
+    if (!trip.arrived)
+    {
+        trip.arrived = true;
+        trip.until   = triptime::tradeWorkUntil(tick);
     }
     PChar->PAI->PathFind->Clear();
     PChar->PAI->PathFind->LookAt(trip.anchor);
@@ -3858,6 +4095,16 @@ auto pilotCraftName(const Bot& bot) -> const char*
     const auto [main, second] = craftsFor(bot);
     (void)second;
     return craftName(static_cast<uint8>(main));
+}
+
+auto craftMakesNamed(const std::string_view phrase) -> std::vector<CraftMake>
+{
+    return craftMakesNamedHere(phrase);
+}
+
+auto crafterBeginSynth(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 recipeId) -> bool
+{
+    return beginSynthById(bot, packets, PChar, recipeId);
 }
 
 } // namespace bots

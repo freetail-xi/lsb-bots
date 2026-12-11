@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 namespace bots
 {
@@ -275,6 +276,57 @@ inline auto inviterRowAlone(const int partyRows, const bool inviterBot) -> bool
 inline auto playerAcceptHeld(const JoinSide inviter) -> bool
 {
     return inviter.row && joinGuard(JoinSide{}, true, inviter, 0).step != JoinGuard::Accept;
+}
+
+// GP_SERV_COMMAND_PARTYREQ_STATUS::Stopped. The asker cancelled, or the request timed out.
+inline constexpr std::uint8_t kPartyReqStopped = 1;
+
+inline auto partyReqStopped(const std::uint8_t status) -> bool
+{
+    return status == kPartyReqStopped;
+}
+
+// In a party and not leading it: a join this bot held as leader is no longer its to answer.
+// No party: it can still invite. Leading: it answers.
+inline auto heldJoinUnanswerable(const bool inParty, const bool leading) -> bool
+{
+    return inParty && !leading;
+}
+
+// Replay one held join this tick. A fresh request this tick goes first. A zoning hold waits.
+inline auto replayHeldJoin(const bool freshRequest, const bool zoningHold) -> bool
+{
+    return !freshRequest && !zoningHold;
+}
+
+// The held list was for a party this bot led. Leaving that party, or no longer leading it, drops the rows.
+// A bot who was already solo still answers (wasInParty and wasLeading are both false).
+inline auto heldJoinsDropped(const bool wasInParty, const bool wasLeading, const bool inParty, const bool leading) -> bool
+{
+    if (wasLeading && !leading)
+    {
+        return true;
+    }
+    if (wasInParty && !inParty)
+    {
+        return true;
+    }
+    return heldJoinUnanswerable(inParty, leading);
+}
+
+// joinRequest holds one asker per tick. A second, different Requesting packet is kept on the held list.
+inline auto holdExtraJoin(const bool slotFull, const bool sameAsker) -> bool
+{
+    return slotFull && !sameAsker;
+}
+
+// Drop one asker. True when a row was removed. The in-tick request is the caller's to clear.
+template <typename Rows>
+inline auto eraseHeldJoin(Rows& rows, const std::uint32_t asker) -> bool
+{
+    const auto before = rows.size();
+    std::erase_if(rows, [&](const auto& row) { return row.first == asker; });
+    return rows.size() != before;
 }
 
 } // namespace bots

@@ -22,9 +22,12 @@
 
 #include "bots.h"
 
+#include "bot_artifact.h"
+#include "bot_qlog.h"
 #include "bot_job_data.h"
 #include "bot_mission_data.h"
 #include "bot_party_ready.h"
+#include "bot_quest_group.h"
 #include "bot_route.h"
 #include "bot_solo_pick.h"
 
@@ -50,6 +53,7 @@
 #include "map/items/item.h"
 #include "map/items/exdata/worn_item.h"
 #include "map/items/item_equipment.h"
+#include "map/items/transactions/item_claim.h"
 #include "map/packet_system.h"
 #include "map/status_effect.h"
 #include "map/packets/c2s/0x01a_action.h"
@@ -328,6 +332,34 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
         }
         return std::chrono::duration_cast<std::chrono::seconds>(slot - tick).count();
     };
+    // An artifact stop waits on afNext only, on the same 5/10/20/40 ladder as a nation step.
+    // missionNext would hold the nation walk, and the short job-quest gap would retry a hard fight too soon.
+    if (bot.mission && bot.mission->af)
+    {
+        const auto fact = bot.mission->fact;
+        if (bot.afFails > 0 && bot.afFailFact == fact)
+        {
+            bot.afFails = std::min<uint8>(static_cast<uint8>(bot.afFails + 1), 4);
+        }
+        else
+        {
+            bot.afFails    = 1;
+            bot.afFailFact = fact;
+        }
+        static constexpr uint8 kWaitMin[] = { 5, 10, 20, 40 };
+        const auto             minutes    = kWaitMin[bot.afFails - 1];
+        const auto             own        = tick + std::chrono::minutes(minutes);
+        extend(bot.afNext, own);
+        // Only a 5/10/20/40 wait is a ladder. A longer hop window already on afNext stays, and a gate must not clear it.
+        bot.afLadder = bot.afNext <= tick + std::chrono::minutes(40);
+        if (bot.afNext <= own)
+        {
+            ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
+            return;
+        }
+        ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, waited(bot.afNext));
+        return;
+    }
     // A subjob stop waits on subjobNext only. missionNext would also hold the nation walk.
     if (bot.mission && bot.mission->subjob)
     {
@@ -394,7 +426,11 @@ void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why
         bot.lbStop = std::string(why);
     }
     const char* what = "mission";
-    if (bot.mission && bot.mission->lb)
+    if (bot.mission && bot.mission->af)
+    {
+        what = "artifact";
+    }
+    else if (bot.mission && bot.mission->lb)
     {
         what = "limit break";
     }
@@ -418,8 +454,21 @@ void backoff(Bot& bot, const timer::time_point tick)
     {
         bot.lbStop = "player";
     }
+    // An artifact trip waits on its own clock. missionNext would hold the nation walk,
+    // and leaving afNext unset would walk back onto that player on the next tick.
+    if (bot.mission && bot.mission->af)
+    {
+        const auto own = tick + checkGap();
+        if (bot.afNext < own)
+        {
+            bot.afNext = own;
+        }
+    }
+    else
+    {
+        bot.missionNext = tick + checkGap();
+    }
     dropTrip(bot);
-    bot.missionNext = tick + checkGap();
     ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, missionCheckSeconds());
 }
 
@@ -868,6 +917,10 @@ auto factIndex(const ms::Fact* fact) -> uint16
             return static_cast<uint16>(2000 + i);
         }
     }
+    if (const auto af = afFactIndex(fact); af != 0xFFFF)
+    {
+        return af;
+    }
     return 0xFFFF;
 }
 
@@ -1181,7 +1234,7 @@ void noteMission(Bot& bot, CCharEntity* PChar)
 {
     // A job quest, a subjob quest, or a limit break is not a nation mission. Reading nation 0
     // would log a San d'Oria line and clear the mission fail counter.
-    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job || bot.mission->subjob || bot.mission->lb)
+    if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af)
     {
         return;
     }
@@ -1218,12 +1271,16 @@ void noteMission(Bot& bot, CCharEntity* PChar)
     }
 }
 
-void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 id, const uint16 targid, const ms::Fact& fact)
+// S415 R52 (4, bug fix, no switch): false when nothing was sent. holding() counts a worn item, but a worn item can't be
+// traded: the trade used to return silently while talkAt marked the talk acted, and the step ended "event not started"
+// (Orcish Axe, Bronze Sword, Parana Shield, Aspir Knife). Now the first worn piece is taken off (0x050, index 0, as a
+// client does) and the trade goes on a later tick.
+auto sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32 id, const uint16 targid, const ms::Fact& fact) -> bool
 {
     auto* bag = PChar->getStorage(xi::Container::Inventory);
     if (bag == nullptr)
     {
-        return;
+        return false;
     }
     auto  packet = makePacket<GP_CLI_COMMAND_ITEM_TRANSFER>();
     auto* trade  = packet->as<GP_CLI_COMMAND_ITEM_TRANSFER>();
@@ -1239,7 +1296,8 @@ void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32
     for (uint8 i = 0; i < fact.nItems && count < 8; ++i)
     {
         // Equipment does not stack, so two Parana Shields are two slots.
-        uint32 left = fact.counts[i];
+        uint32 left     = fact.counts[i];
+        int8   wornSlot = -1; // S415 R52c (review 10): this item's worn copy, not an earlier item's
         for (const auto slot : bag->SearchItems(fact.items[i]))
         {
             if (left == 0 || count >= 8)
@@ -1269,6 +1327,10 @@ void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32
                 if (static_cast<const CItem*>(PChar->getEquip(static_cast<SLOTTYPE>(eq))) == item)
                 {
                     worn = true;
+                    if (wornSlot < 0)
+                    {
+                        wornSlot = static_cast<int8>(eq);
+                    }
                 }
             }
             if (worn)
@@ -1284,15 +1346,26 @@ void sendTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint32
         }
         if (left != 0)
         {
-            return;
+            if (wornSlot >= 0)
+            {
+                auto  off  = makePacket<GP_CLI_COMMAND_EQUIP_SET>();
+                auto* gear = off->as<GP_CLI_COMMAND_EQUIP_SET>();
+                gear->PropertyItemIndex = 0;
+                gear->EquipKind         = static_cast<uint8>(wornSlot);
+                gear->Category          = static_cast<uint8>(xi::Container::Inventory);
+                send(bot, packets, *off);
+                ShowInfoFmt("bots: {} takes off item {} to trade it", bot.name, fact.items[i]);
+            }
+            return false;
         }
     }
     if (count == 0)
     {
-        return;
+        return false;
     }
     trade->ItemNum = count;
     send(bot, packets, *packet);
+    return true;
 }
 
 // Arena in the low nibble, menu index in bits 4-8. These mission battlefields are index 0.
@@ -1413,7 +1486,8 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
                 // Only the clock for this trip. A nation walk must not hold a job or subjob, or the reverse.
                 if (until != timer::time_point{} && until > tick)
                 {
-                    auto& slot = trip.subjob ? bot.subjobNext : (trip.job ? bot.jobNext : bot.missionNext);
+                    // An artifact hop waits on afNext. missionNext would hold the nation walk for the hop window.
+                    auto& slot = trip.af ? bot.afNext : trip.subjob ? bot.subjobNext : (trip.job ? bot.jobNext : bot.missionNext);
                     if (slot < until)
                     {
                         slot = until;
@@ -2519,7 +2593,7 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     // Chocobo's Wounds finishes its own cutscene. It runs from MOVE_SERVICES while MISSIONS is off.
     // Cancelling that scene sends an option other than 1, and the script records a decline.
     // Any other job trip still cancels while MISSIONS is off, before a battlefield entry can register.
-    if (!missionsOn() && !woundsTrip(bot) && !(bot.mission && bot.mission->subjob))
+    if (!missionsOn() && !woundsTrip(bot) && !(bot.mission && (bot.mission->subjob || bot.mission->af)))
     {
         // A limit break finishes its own cutscenes. MISSIONS does not have to be on for that.
         if (!(bot.mission && bot.mission->lb && limitBreaksOn()))
@@ -2908,11 +2982,21 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
         {
             trip.jobSeq = 0;
         }
-        if (trade)
+        if (trade && !sendTrade(bot, packets, PChar, npc, targid, fact))
         {
-            sendTrade(bot, packets, PChar, npc, targid, fact);
+            // S415 R52 (4): nothing was sent (a worn piece came off, or the items are gone). Not acted: the trade is sent
+            // on a later tick; the same 30 s clock as a missed talk bounds the wait.
+            if (trip.actedAt == timer::time_point{})
+            {
+                trip.actedAt = tick;
+            }
+            else if (tick - trip.actedAt > kEventWait)
+            {
+                return eventMissed(bot, tick, trip);
+            }
+            return true;
         }
-        else
+        if (!trade)
         {
             sendTalk(bot, packets, npc, targid);
         }
@@ -2967,10 +3051,15 @@ auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     trip.expectCsid = fact.csid;
     trip.option     = fact.option;
-    const auto within = fact.gate == 6 ? 0.8f : kStand;
+    const auto within = fact.stand > 0.f ? fact.stand : (fact.gate == 6 ? 0.8f : kStand);
     const auto* map   = mapFor(zone);
     const auto  step  = map != nullptr ? approachMap(bot, packets, PChar, tick, *map, at) : goTo(bot, packets, PChar, tick, zone, at, within);
     if (step != Step::Arrived)
+    {
+        return true;
+    }
+    // A grouped artifact pop stands on the point until the party is close. onArtifact clears afGather when it may click.
+    if (trip.af && trip.afGather)
     {
         return true;
     }
@@ -3024,6 +3113,14 @@ auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         return true;
     }
+    // S415 R52 (4, bug fix, no switch): goTo arrives within kStand (4 yalms), but a trigger area can be far smaller
+    // (Dangruf Wadi's I-8 geyser for Bastok 1-2 is a 0.8 x 1.2 yalm box around this point). The bot stood beside it, the
+    // zone's CheckTriggerAreas never fired event 10, and the step ended "event not started" after two retries. Step onto
+    // the point itself (flat); the retry clock below still bounds the attempt.
+    if (const auto point = spotAt(fact.x, fact.y, fact.z); distance(PChar->loc.p, point, true) > questgroup::kAreaStand)
+    {
+        walkTo(PChar, point, questgroup::kAreaStep, tick, "mission");
+    }
     if (trip.actedAt == timer::time_point{})
     {
         trip.actedAt = tick;
@@ -3031,6 +3128,9 @@ auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     else if (tick - trip.actedAt > kEventWait)
     {
+        // S415 R52 (4): a retry walks back out to the approach point and in again (the zone starts the event on entry
+        // only). Cleared before eventMissed: its stop resets the trip.
+        trip.registered = false;
         return eventMissed(bot, tick, trip);
     }
     return true;
@@ -3076,6 +3176,27 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         }
         approachMap(bot, packets, PChar, tick, *map, at);
         return true;
+    }
+    // S415 R52 (4, bug fix, no switch): Bastok 3-1's Pashhow cutscene (11) plays only on a zone-in from Beadeaux
+    // (3_1_The_Four_Musketeers.lua onZoneIn: prevZone == BEADEAUX). A bot anywhere else walks into Beadeaux first and
+    // crosses back; one already in Pashhow from another zone does not travel() in place (prevZone would be Pashhow).
+    constexpr auto kBeadeaux    = static_cast<xi::ZoneId>(147);
+    const bool     viaBeadeaux  = fact.nation == 1 && fact.zone == 109 && fact.csid == 11;
+    // S415 R52c (review 4, agy R52 #5): only a zone-in from Beadeaux made on this try counts; a prevzone left from an
+    // earlier walk (or the last try) would skip the walk and never start the cutscene.
+    if (viaBeadeaux && PChar->getZone() == kBeadeaux)
+    {
+        trip.beadeauxIn = true;
+    }
+    const bool     fromBeadeaux = trip.beadeauxIn && PChar->getZone() == dest && PChar->loc.prevzone == kBeadeaux;
+    if (viaBeadeaux && !zoning(PChar) && PChar->getZone() != kBeadeaux && !fromBeadeaux)
+    {
+        goTo(bot, packets, PChar, tick, 147, spotAt(-297.0f, 1.0f, 96.0f), 20.0f); // Beadeaux's Pashhow entrance (bastok 3-1 beadeaux)
+        return true;
+    }
+    if (viaBeadeaux && fromBeadeaux)
+    {
+        trip.looked = true;
     }
     if (!trip.looked)
     {
@@ -3126,6 +3247,7 @@ auto walkZoneIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     }
     else if (tick - trip.actedAt > kEventWait)
     {
+        trip.beadeauxIn = false; // S415 R52c: a retry walks out to Beadeaux and back in
         return eventMissed(bot, tick, trip);
     }
     return true;
@@ -3306,6 +3428,451 @@ auto fightCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     return true;
 }
 
+// S415 R52 (3) QUEST_GROUPS: a pool bot's nation step that stopped too hard solo is gated (bot_quest_group.h). The
+// gate holds the step while the bot is alone and under the level it needs (the goal ladder levels it meanwhile), and
+// the lowest-id bot gated on the same step invites the others through the invite queue when a group can take it.
+// S415 R52c (review 3): the end of a quest death guard's 2 h backoff per bot (noteErrandDeath). A gate that opens resets
+// missionNext to this, never below it.
+auto questDeathHold() -> std::map<uint32, timer::time_point>&
+{
+    static std::map<uint32, timer::time_point> rows;
+    return rows;
+}
+
+auto msOf(const timer::time_point at) -> std::int64_t
+{
+    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count());
+}
+
+// S415 R52c (review 3): the gate opened (the level, a group, a grant): the step may be tried now, unless a death guard
+// still holds it.
+void reopenStep(Bot& bot, const timer::time_point tick)
+{
+    timer::time_point held{};
+    if (const auto it = questDeathHold().find(bot.charId); it != questDeathHold().end())
+    {
+        if (it->second > tick)
+        {
+            held = it->second;
+        }
+        else
+        {
+            questDeathHold().erase(it);
+        }
+    }
+    bot.missionNext = questgroup::reopenAt(msOf(tick), msOf(held)) != 0 ? held : timer::time_point{};
+}
+
+void clearQuestGate(Bot& bot)
+{
+    bot.gateNeed   = 0;
+    bot.gateKind   = 0;
+    bot.gateFact   = 0xFFFF;
+    bot.gateSince  = {};
+    bot.gateLookAt = {};
+}
+
+void armQuestGate(Bot& bot, CCharEntity* PChar, const ms::Fact& fact, const questgroup::GateKind kind, const int floorOrMob, const timer::time_point tick)
+{
+    if (!questGroupsOn() || !bot.mission || !poolErrandBot(bot) || PChar == nullptr || PChar->PParty != nullptr)
+    {
+        return;
+    }
+    const auto& trip = *bot.mission;
+    if (trip.job || trip.subjob || trip.lb || trip.rank || trip.af) // Grok AF1: an artifact step is not a nation gate
+    {
+        return;
+    }
+    const auto index = factIndex(&fact);
+    if (index == 0xFFFF)
+    {
+        return;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto need  = questgroup::needLevel(kind, level, floorOrMob);
+    const bool same  = bot.gateNeed != 0 && bot.gateFact == index && bot.gateNation == trip.nation;
+    bot.gateNeed     = static_cast<uint8>(need);
+    bot.gateKind     = static_cast<uint8>(kind);
+    bot.gateNation   = trip.nation;
+    bot.gateFact     = index;
+    bot.gateLookAt   = {};
+    if (!same)
+    {
+        bot.gateSince = tick;
+        ShowInfoFmt("bots: {} quest gate: {} {} {} needs lv {} (now {}): levels first or groups up", bot.name, nationWord(trip.nation), trip.mission,
+                    questgroup::gateWord(kind), need, level);
+    }
+}
+
+// S415 R52c: per gated bot, the next questGroupTick run (kGateTickMs), the next farm grant try (kGrantRetryMs), whether
+// the full-inventory line was logged for this gate, and the bots it invited (kReinviteMs).
+struct GateClock
+{
+    timer::time_point                   nextRun{};
+    timer::time_point                   nextGrant{};
+    timer::time_point                   since{}; // the gate these rows belong to (gateSince)
+    bool                                fullSaid{};
+    std::map<uint32, timer::time_point> invited;
+};
+
+auto gateClocks() -> std::map<uint32, GateClock>&
+{
+    static std::map<uint32, GateClock> rows;
+    return rows;
+}
+
+// A cold cache stays cold when loadFoot is false. The shard offer runs on the map tick and must not load zone lines.
+auto footPair(const xi::ZoneId from, const xi::ZoneId to, const bool loadFoot) -> bool
+{
+    if (from == to)
+    {
+        return true;
+    }
+    if (!loadFoot && !footReachCached(from))
+    {
+        return false;
+    }
+    return onFootWithinCap(from, to);
+}
+
+// Expired rows do not count. The tick erases them; a read from the shard leaves them in the map.
+// A clock from an older gate (since does not match) is not this gate's reinvite list. The tick resets that clock
+// before it searches; the shard can look first, and must not treat the old rows as held.
+auto inviteHeld(const uint32 selfId, const uint32 otherId, const timer::time_point tick, const timer::time_point gateSince) -> bool
+{
+    const auto& clocks = gateClocks();
+    const auto row = clocks.find(selfId);
+    if (row == clocks.end() || row->second.since != gateSince)
+    {
+        return false;
+    }
+    const auto it = row->second.invited.find(otherId);
+    if (it == row->second.invited.end())
+    {
+        return false;
+    }
+    return tick - it->second < std::chrono::milliseconds(questgroup::kReinviteMs);
+}
+
+enum class GateStop : uint8
+{
+    None,
+    Artifact,
+    Expired,
+    Moved,
+};
+
+// The exits questGroupTick and the shard share. readStep false does not read the mission log, so a throttled tick stays cheap.
+auto questGateStop(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool readStep) -> GateStop
+{
+    if (afq::isAfGate(bot.gateFact))
+    {
+        return GateStop::Artifact;
+    }
+    const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count();
+    if (since >= questgroup::kGateMs)
+    {
+        return GateStop::Expired;
+    }
+    if (!readStep)
+    {
+        return GateStop::None;
+    }
+    if (PChar == nullptr)
+    {
+        return GateStop::Moved;
+    }
+    const auto* step = nextFact(const_cast<CCharEntity*>(PChar), bot.gateNation);
+    if (step == nullptr || factIndex(step) != bot.gateFact)
+    {
+        return GateStop::Moved;
+    }
+    return GateStop::None;
+}
+
+// The same free rows questGroupTick searches. The walk is judged from the higher id's zone to the lower id's, so both
+// bots of a pair agree on whether the other is free.
+auto groupSearchRows(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool loadFoot) -> std::vector<questgroup::GateRow>
+{
+    std::vector<questgroup::GateRow> rows;
+    auto* online = tickBots();
+    if (online == nullptr || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return rows;
+    }
+    const auto here = PChar->getZone();
+    for (const auto& other : *online)
+    {
+        if (other.gateNeed == 0 || other.gateFact != bot.gateFact || other.gateNation != bot.gateNation || other.haremBot || !poolErrandBot(other))
+        {
+            continue;
+        }
+        auto* ch = other.entity();
+        if (ch == nullptr || ch->loc.zone == nullptr)
+        {
+            continue;
+        }
+        auto walkable = ch->getZone() == here;
+        if (!walkable && other.charId > bot.charId)
+        {
+            walkable = footPair(ch->getZone(), here, loadFoot);
+        }
+        else if (!walkable)
+        {
+            walkable = footPair(here, ch->getZone(), loadFoot);
+        }
+        questgroup::GateRow row;
+        row.id     = other.charId;
+        row.nation = other.gateNation;
+        row.fact   = other.gateFact;
+        row.level  = static_cast<int>(ch->GetMLevel());
+        const auto held = other.charId != bot.charId && inviteHeld(bot.charId, other.charId, tick, bot.gateSince);
+        row.free        = ch->PParty == nullptr && ch->InvitePending.entity.UniqueNo == 0 && !other.withPlayer && !charZoning(ch) && !cohortErrand(other) &&
+                   !other.mission && walkable && !held;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+auto groupWouldInviteNow(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool loadFoot) -> bool
+{
+    if (bot.gateNeed == 0 || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (!questGroupsOn() || !poolErrandBot(bot) || bot.haremBot)
+    {
+        return false;
+    }
+    if (questGateStop(bot, PChar, tick, true) != GateStop::None)
+    {
+        return false;
+    }
+    auto* online = tickBots();
+    if (online == nullptr || bot.withPlayer || PChar->InvitePending.entity.UniqueNo != 0 || charZoning(PChar) || cohortErrand(bot) || !bot.invites.empty())
+    {
+        return false;
+    }
+    const int level = static_cast<int>(PChar->GetMLevel());
+    if (!questgroup::gateHolds(PChar->PParty != nullptr, level, static_cast<int>(bot.gateNeed)))
+    {
+        return false;
+    }
+    const auto kind = static_cast<questgroup::GateKind>(bot.gateKind);
+    const questgroup::GateRow self{ bot.charId, bot.gateNation, bot.gateFact, level, true };
+    return !questgroup::pickGroup(self, groupSearchRows(bot, PChar, tick, loadFoot), kind, static_cast<int>(bot.gateNeed), questgroup::kGroupCap).empty();
+}
+
+// True: the gated step is held this check (missionNext set). Runs only for a bot with no trip.
+auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (bot.gateNeed == 0)
+    {
+        gateClocks().erase(bot.charId);
+        return false;
+    }
+    if (!questGroupsOn() || !poolErrandBot(bot) || PChar == nullptr)
+    {
+        clearQuestGate(bot);
+        gateClocks().erase(bot.charId);
+        return false;
+    }
+    // An artifact fact is dropped before the throttle. Expiry and a moved step wait for the run, so a throttled tick
+    // does not read the mission log.
+    if (questGateStop(bot, PChar, tick, false) == GateStop::Artifact)
+    {
+        clearQuestGate(bot);
+        gateClocks().erase(bot.charId);
+        return false;
+    }
+    // S415 R52c (agy R52 #10): at most every kGateTickMs. Between runs the held step's missionNext (set below) holds it.
+    auto& clock = gateClocks()[bot.charId];
+    if (clock.since != bot.gateSince)
+    {
+        clock       = GateClock{};
+        clock.since = bot.gateSince;
+    }
+    if (clock.nextRun != timer::time_point{} && tick < clock.nextRun)
+    {
+        return false;
+    }
+    clock.nextRun = tick + std::chrono::milliseconds(questgroup::kGateTickMs);
+    if (questGateStop(bot, PChar, tick, true) != GateStop::None)
+    {
+        clearQuestGate(bot); // the step moved on, or the gate is old: the next try re-arms it if still too hard
+        gateClocks().erase(bot.charId);
+        return false;
+    }
+    const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count();
+    const auto* step = nextFact(PChar, bot.gateNation);
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    const auto kind  = static_cast<questgroup::GateKind>(bot.gateKind);
+    if (PChar->PParty != nullptr)
+    {
+        // A recruit row is a camp party forming. recruitFor follows a lead handover; recruitByLeader still names the
+        // previous leader until the row is rekeyed, and that used to let this tick turn the camp into a quest group.
+        if (PChar->PParty->GetLeader() == PChar && recruitFor(PChar) != nullptr)
+        {
+            return false;
+        }
+        // In a party whose pool errand bots on this same step can take it as a group: the party takes the step now (the
+        // party path). Any other party (a camp party levelling, a real player's, a group still forming): the gate stays.
+        // S415 R52c (agy R52 #1): mates are counted on the same step (their own next step, gated or not), and the group
+        // must pass groupCanTake: one same-nation camp mate, or the first joiner of a 3-bot farm invite, is not enough.
+        int mates    = 0;
+        int minLevel = level;
+        for (auto* member : PChar->PParty->members)
+        {
+            auto* ch = dynamic_cast<CCharEntity*>(member);
+            if (ch == nullptr || ch == PChar || ch->isDead())
+            {
+                continue;
+            }
+            const auto* other = missionBot(ch->id);
+            if (other == nullptr || !poolErrandBot(*other) || nationId(ch) != bot.gateNation)
+            {
+                continue;
+            }
+            if (const auto* theirs = nextFact(ch, bot.gateNation); theirs == nullptr || factIndex(theirs) != bot.gateFact)
+            {
+                continue;
+            }
+            ++mates;
+            minLevel = std::min(minLevel, static_cast<int>(ch->GetMLevel()));
+        }
+        if (mates > 0 && !bot.withPlayer && questgroup::partyTakes(kind, mates + 1, minLevel, bot.gateNeed))
+        {
+            ShowInfoFmt("bots: {} quest group: tries {} {} with {} more", bot.name, nationWord(step->nation), step->mission, mates);
+            bot.questGroupFact  = bot.gateFact; // read before clearQuestGate wipes it
+            bot.questGroupParty = PChar->PParty->GetPartyID();
+            bot.questGrouped    = true; // the camp hold must not drop this step, including a pause or a retry
+            clearQuestGate(bot);
+            gateClocks().erase(bot.charId);
+            reopenStep(bot, tick);
+        }
+        return false;
+    }
+    if (!questgroup::gateHolds(false, level, bot.gateNeed))
+    {
+        ShowInfoFmt("bots: {} quest gate open: {} {} (lv {})", bot.name, nationWord(step->nation), step->mission, level);
+        clearQuestGate(bot);
+        gateClocks().erase(bot.charId);
+        reopenStep(bot, tick); // S415 R52c (review 3): a death guard's backoff stays
+        return false;
+    }
+    // UNBLOCK_GRANTS (owner rule, Dec 8): a farm step gated this long with no group gets its missing item, then runs.
+    // S415 R52c (review 5, agy R52 #4): nothing short any more (the items came another way): the gate clears and the step
+    // runs. A grant that cannot be made is tried again after kGrantRetryMs; a full inventory is logged once per gate.
+    if (kind == questgroup::GateKind::Farm && step->kind == ms::Kind::Farm)
+    {
+        uint8 missing = 0;
+        for (uint8 i = 0; i < step->nItems; ++i)
+        {
+            missing += step->items[i] != 0 && inventoryCount(PChar, step->items[i]) < step->counts[i] ? 1 : 0;
+        }
+        if (missing == 0)
+        {
+            ShowInfoFmt("bots: {} quest gate open: {} {} (items in hand)", bot.name, nationWord(step->nation), step->mission);
+            clearQuestGate(bot);
+            gateClocks().erase(bot.charId);
+            reopenStep(bot, tick);
+            return false;
+        }
+        if (questgroup::farmGrantDue(unblockGrantsOn(), kind, since) && (clock.nextGrant == timer::time_point{} || tick >= clock.nextGrant))
+        {
+            clock.nextGrant  = tick + std::chrono::milliseconds(questgroup::kGrantRetryMs);
+            auto* bag        = PChar->getStorage(xi::Container::Inventory);
+            const auto slotsFree = bag != nullptr ? static_cast<int>(bag->GetFreeSlotsCount()) : 0;
+            if (slotsFree < static_cast<int>(missing))
+            {
+                if (!clock.fullSaid)
+                {
+                    clock.fullSaid = true;
+                    ShowInfoFmt("bots: {} grant waits: inventory full ({} free, {} needed) for {} {}", bot.name, slotsFree, missing, nationWord(step->nation),
+                                step->mission);
+                }
+            }
+            else
+            {
+                // Every missing piece in one claim (Bastok 1-3 wants four fetiches): one grant, not one per 2 h gate.
+                auto        claim = ItemClaimTransaction::start(PChar);
+                bool        ok    = claim != nullptr;
+                std::string what;
+                for (uint8 i = 0; ok && i < step->nItems; ++i)
+                {
+                    const uint32 have = inventoryCount(PChar, step->items[i]);
+                    const uint32 want = step->counts[i];
+                    if (step->items[i] == 0 || have >= want)
+                    {
+                        continue;
+                    }
+                    const uint32 qty = want - have;
+                    ok             = claim->give(xi::Container::Inventory, step->items[i], qty, Silence::Yes).has_value();
+                    what += fmt::format("{}item {} x{}", what.empty() ? "" : ", ", step->items[i], qty);
+                }
+                if (ok && !what.empty() && claim->commit())
+                {
+                    ShowInfoFmt("bots: {} granted {} (unblock: {} {} farm too hard solo for 2 h)", bot.name, what, nationWord(step->nation), step->mission);
+                    clearQuestGate(bot);
+                    gateClocks().erase(bot.charId);
+                    reopenStep(bot, tick);
+                    return false;
+                }
+                if (!clock.fullSaid)
+                {
+                    clock.fullSaid = true;
+                    ShowInfoFmt("bots: {} grant failed for {} {} ({}): tries again in {} min", bot.name, nationWord(step->nation), step->mission,
+                                what.empty() ? "nothing to give" : what, questgroup::kGrantRetryMs / 60'000);
+                }
+            }
+        }
+    }
+    bot.missionNext = partyready::extendTo<timer::time_point>(bot.missionNext, tick + checkGap());
+    // Group search: at most every kGroupLookMs; only the lowest id of the group invites. Real players first: a bot with
+    // a real player's company, or one already partied or invited, is never picked.
+    const auto lookedMs = std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateLookAt).count();
+    if (bot.gateLookAt != timer::time_point{} && lookedMs < questgroup::kGroupLookMs)
+    {
+        return true;
+    }
+    bot.gateLookAt = tick;
+    auto* online   = tickBots();
+    // S415 R52c (agy R52 #10): an outgoing invite still queued waits too.
+    // S415 R52c HAREM_ERRANDS: a Harem bot neither invites nor is invited for a quest group (a party it led would be a
+    // Harem party, which is its hunt); it levels first.
+    if (online == nullptr || bot.withPlayer || PChar->InvitePending.entity.UniqueNo != 0 || charZoning(PChar) || cohortErrand(bot) || !bot.invites.empty() ||
+        bot.haremBot)
+    {
+        return true;
+    }
+    std::erase_if(clock.invited, [&](const auto& row) { return tick - row.second >= std::chrono::milliseconds(questgroup::kReinviteMs); });
+    const auto rows = groupSearchRows(bot, PChar, tick, true);
+    questgroup::GateRow self{ bot.charId, bot.gateNation, bot.gateFact, level, true };
+    const auto ids = questgroup::pickGroup(self, rows, kind, bot.gateNeed, questgroup::kGroupCap);
+    if (ids.empty())
+    {
+        return true;
+    }
+    std::string names;
+    for (const auto id : ids)
+    {
+        if (const auto* other = missionBot(id); other != nullptr && std::ranges::find(bot.invites, other->name) == bot.invites.end())
+        {
+            bot.invites.push_back(other->name);
+            clock.invited[id] = tick; // S415 R52c (review 9)
+            names += names.empty() ? other->name : ", " + other->name;
+        }
+    }
+    if (names.empty())
+    {
+        return true;
+    }
+    noteInvitesChanged();
+    ShowInfoFmt("bots: {} quest group: invites {} for {} {} {} (needs lv {})", bot.name, names, nationWord(step->nation), step->mission,
+                questgroup::gateWord(kind), static_cast<int>(bot.gateNeed));
+    return true;
+}
+
 auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const std::vector<Peer>& peers) -> bool
 {
     auto&       trip   = *bot.mission;
@@ -3351,6 +3918,8 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             floorSaid[bot.charId] = static_cast<uint16>(circle->bcnmId + 1);
             ShowInfoFmt("bots: {} mission battlefield too hard solo: {} (lv {} < {}, needs a party)", bot.name, circle->name, static_cast<int>(PChar->GetMLevel()), floor);
         }
+        noteRescueStuck(bot, rescueStepKey(bot), "mission battlefield too hard solo", false);
+        armQuestGate(bot, PChar, fact, questgroup::GateKind::Battlefield, floor, tick); // S415 R52 (3)
         stopTrip(bot, tick, "battlefield too hard solo");
         return true;
     }
@@ -3506,7 +4075,9 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
             {
                 ShowInfoFmt("bots: {} mission farm too hard solo: {}", bot.name, look.tooHard);
             }
+            noteRescueStuck(bot, rescueStepKey(bot), "mission farm too hard solo", false);
             trip.mobId = 0;
+            armQuestGate(bot, PChar, fact, questgroup::GateKind::Farm, look.hardLevel, tick); // S415 R52 (3)
             stopTrip(bot, tick, "farm too hard solo");
             return true;
         }
@@ -3641,13 +4212,117 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         return true;
     }
+    // An artifact group fight waits until enough of the party is near. onArtifact sets afGather
+    // while members are still crossing this zone; walkHunt would otherwise count them as here.
+    if (trip.af && trip.afGather)
+    {
+        return true;
+    }
     if (mob != nullptr)
     {
         // S415 R10 (SAFE_SOLO_PICKS): an unpartied nation-mission bot does not take an Incredibly Tough mission fight
         // (Warchief Vatgit lv16 on L10-12 bots). The step stops like a battlefield below its solo floor: stopTrip and
         // the 5/10/20/40-minute backoff, so the bot levels or joins a party and comes back.
-        const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob));
-        if (missionFightRefused(safeSoloPicksOn(), PChar->PParty != nullptr, trip.job || trip.subjob || trip.lb, orderedThisMob(bot.orderedFocus, mob->id), con))
+        // S415 R52 (owner rule, Dec 8): an NM step (Kind::Nm) is judged by the NM's level and the party, never by con
+        // (any NM checks Incredibly Tough, even for a party of the right level). A slay count (ordinary mobs) keeps con.
+        const bool runner  = trip.job || trip.subjob || trip.lb;
+        const bool ordered = orderedThisMob(bot.orderedFocus, mob->id);
+        if (fact.kind == ms::Kind::Nm)
+        {
+            int  size     = 1;
+            int  minLevel = static_cast<int>(PChar->GetMLevel());
+            bool healer   = false;
+            const auto healerJob = [](const CCharEntity* ch)
+            {
+                const auto job = ch->GetMJob();
+                return job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH;
+            };
+            healer = healerJob(PChar);
+            // S415 R52c (review 2, agy R52 #6): members still zoning or in another zone are on their way (pfollow): the
+            // whole living party is judged, and the fight waits up to kBossGatherMs for them before it is judged on the
+            // members in the zone only.
+            int  awaySize     = 0;
+            int  awayMin      = minLevel;
+            bool awayHealer   = false;
+            if (PChar->PParty != nullptr)
+            {
+                for (auto* member : PChar->PParty->members)
+                {
+                    auto* ch = dynamic_cast<CCharEntity*>(member);
+                    if (ch == nullptr || ch == PChar || ch->isDead())
+                    {
+                        continue;
+                    }
+                    if (ch->loc.zone == nullptr || ch->getZone() != PChar->getZone() || charZoning(ch))
+                    {
+                        ++awaySize;
+                        awayMin    = std::min(awayMin, static_cast<int>(ch->GetMLevel()));
+                        awayHealer = awayHealer || healerJob(ch);
+                        continue;
+                    }
+                    ++size;
+                    minLevel = std::min(minLevel, static_cast<int>(ch->GetMLevel()));
+                    healer   = healer || healerJob(ch);
+                }
+            }
+            const int intended = static_cast<int>(mob->GetMLevel());
+            static std::map<uint32, timer::time_point> bossWait;
+            if (awaySize > 0 && !questgroup::bossFightRefused(safeSoloPicksOn(), runner, ordered, size + awaySize, healer || awayHealer,
+                                                               std::min(minLevel, awayMin), intended))
+            {
+                auto& since = bossWait[bot.charId];
+                if (since == timer::time_point{})
+                {
+                    since = tick;
+                }
+                if (tick - since < std::chrono::milliseconds(questgroup::kBossGatherMs))
+                {
+                    return true; // the party can take it once it is here
+                }
+            }
+            else
+            {
+                bossWait.erase(bot.charId);
+            }
+            if (questgroup::bossFightRefused(safeSoloPicksOn(), runner, ordered, size, healer, minLevel, intended))
+            {
+                bossWait.erase(bot.charId);
+                static std::map<uint32, uint32> bossSaid;
+                if (const auto said = bossSaid.find(bot.charId); said == bossSaid.end() || said->second != mob->id)
+                {
+                    bossSaid[bot.charId] = mob->id;
+                    ShowInfoFmt("bots: {} mission fight too hard {}: {} (lv {}; {} in zone, lowest lv {}{})", bot.name, size > 1 ? "for the party" : "solo",
+                                prettyName(mob->getName()), intended, size, minLevel, healer ? ", healer" : "");
+                }
+                noteRescueStuck(bot, rescueStepKey(bot), size > 1 ? "mission fight too hard for the party" : "mission fight too hard solo", false);
+                armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, intended - questgroup::bossSlack(1, false), tick); // solo need: lv + 2
+                const bool partied = PChar->PParty != nullptr;
+                const bool afTrip  = trip.af; // Grok AF1: read before stopTrip drops the trip
+                const auto afFact  = trip.fact;
+                // Grok AF2: an artifact group fight uses the same gate as a nation fight. armQuestGate skips af trips.
+                if (afTrip && !partied)
+                {
+                    noteAfFightGate(bot, PChar, afFact, intended, tick);
+                }
+                stopTrip(bot, tick, size > 1 ? "fight too hard for the party" : "fight too hard solo");
+                if (partied)
+                {
+                    // S415 R52c (review 2): a party gets no gate (armQuestGate is for a solo bot); its levels do not move in
+                    // 5-40 min, so the step waits kPartyBossWaitMs (never shortening a longer wait).
+                    // Grok AF1: an artifact step waits on afNext, so the nation walk is not held.
+                    auto& slot = afTrip ? bot.afNext : bot.missionNext;
+                    slot       = partyready::extendTo(slot, tick + std::chrono::milliseconds(questgroup::kPartyBossWaitMs));
+                    if (afTrip)
+                    {
+                        bot.afLadder = false; // an hour, not the 40-minute ladder a gate may release
+                    }
+                }
+                return true;
+            }
+            bossWait.erase(bot.charId);
+        }
+        else if (missionFightRefused(safeSoloPicksOn(), PChar->PParty != nullptr, runner, ordered,
+                                     static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob))))
         {
             static std::map<uint32, uint32> hardSaid;
             if (const auto said = hardSaid.find(bot.charId); said == hardSaid.end() || said->second != mob->id)
@@ -3656,6 +4331,8 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                 ShowInfoFmt("bots: {} mission fight too hard solo: {} (lv {}, Incredibly Tough, needs a party)", bot.name, prettyName(mob->getName()),
                             static_cast<int>(mob->GetMLevel()));
             }
+            noteRescueStuck(bot, rescueStepKey(bot), "mission fight too hard solo", false);
+            armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, static_cast<int>(mob->GetMLevel()), tick); // S415 R52 (3)
             stopTrip(bot, tick, "fight too hard solo");
             return true;
         }
@@ -3679,7 +4356,18 @@ auto walkNm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
 {
     return walkHunt(
         bot, packets, PChar, tick, fact,
-        [](CCharEntity* who, const ms::Fact& row) -> CBattleEntity* { return livingMob(who, row.npc); },
+        [](CCharEntity* who, const ms::Fact& row) -> CBattleEntity* {
+            if (auto* mob = livingMob(who, row.npc))
+            {
+                return mob;
+            }
+            // Grok AF2: The Doorman pops Gavotvut and Barakbok together. The row names one; the other is still this fight.
+            if (const auto ally = afAlly(row.npc); ally != 0)
+            {
+                return livingMob(who, ally);
+            }
+            return nullptr;
+        },
         true, false, nullptr);
 }
 
@@ -5923,7 +6611,201 @@ auto woundsGrassFarm(const Bot& bot, CCharEntity* PChar) -> bool
     return PChar != nullptr && bot.woundsFarm && bot.activity == Activity::Farm;
 }
 
-auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool licenceOnly = false) -> bool
+// Engaged with, or targeting, the trip's mob. A member joining must not drop that fight.
+// The mob is mission->mobId. Job kills and leeches write it when they choose a target.
+// A camp hunt's focus is some other prey and does not keep the trip.
+auto tripMobFight(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || !bot.mission)
+    {
+        return false;
+    }
+    const uint32 mob = bot.mission->mobId;
+    if (mob == 0)
+    {
+        return false;
+    }
+    if (bot.focusTarget == mob)
+    {
+        return true;
+    }
+    const auto* battle = PChar->GetBattleTarget();
+    return battle != nullptr && battle->id == mob;
+}
+
+// Members PopMember takes off the vector while they cross a zone line, or who are on another map. Their
+// accounts_parties row still carries this party id. A result that is larger than the vector is kept for
+// two seconds. A short result is not reused: a mate can join and zone before the next tick sees both.
+struct PartyAway
+{
+    uint32 size{};
+    bool   cohort[5]{};
+};
+
+auto partyAway(const CCharEntity* PChar, const timer::time_point tick) -> PartyAway
+{
+    PartyAway none;
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return none;
+    }
+    none.size = static_cast<uint32>(PChar->PParty->members.size());
+    struct Cached
+    {
+        timer::time_point at{};
+        PartyAway         roll{};
+    };
+    static std::map<uint32, Cached> seen;
+    const auto partyId = PChar->PParty->GetPartyID();
+    // The vector grew. A cached size of one must not be what the next zone-out reads.
+    if (none.size >= 2 || partyId == 0)
+    {
+        if (partyId != 0)
+        {
+            seen.erase(partyId);
+        }
+        if (seen.size() > 2048)
+        {
+            std::erase_if(seen, [&](const auto& one) { return tick - one.second.at > std::chrono::minutes(5); });
+        }
+        return none;
+    }
+    auto& row = seen[partyId];
+    if (row.at != timer::time_point{} && tick >= row.at && tick - row.at < std::chrono::seconds(2) && row.roll.size > none.size)
+    {
+        return row.roll;
+    }
+    row.at        = tick;
+    row.roll      = PartyAway{};
+    row.roll.size = none.size;
+    std::set<uint32> listed;
+        for (const auto* member : PChar->PParty->members)
+        {
+            if (member != nullptr)
+            {
+                listed.insert(member->id);
+            }
+        }
+        const auto rset = ([&]
+        {
+            BotDbTimer t;
+            return db::preparedStmt("SELECT charid FROM accounts_parties WHERE partyid = ?", partyId);
+        }());
+        if (rset)
+        {
+            uint32 n = 0;
+            while (rset->next())
+            {
+                const auto id = rset->get<uint32>("charid");
+                if (id == 0)
+                {
+                    continue;
+                }
+                ++n;
+                if (listed.contains(id))
+                {
+                    continue;
+                }
+                const auto side = poolCohort(id);
+                if (side < 5)
+                {
+                    row.roll.cohort[side] = true;
+                }
+            }
+            row.roll.size = n;
+        }
+    if (seen.size() > 2048)
+    {
+        std::erase_if(seen, [&](const auto& one) { return tick - one.second.at > std::chrono::minutes(5); });
+    }
+    return row.roll;
+}
+
+// Keystone, Yamato, or Famiglia, with a same-side mate listed or still in the party while they zone.
+// Vanadiel's Harem is cohort 4 and is not an endgame bot: a Harem camp party is a camp party.
+auto cohortPartyNow(const Bot& leaderBot, const CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!endgameBot(leaderBot) || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    if (holdsCohortParty(leaderBot, PChar))
+    {
+        return true;
+    }
+    if (PChar->PParty->members.size() >= 2)
+    {
+        return false;
+    }
+    const auto side = botCohort(leaderBot);
+    if (side == 0 || side >= 5)
+    {
+        return false;
+    }
+    return partyAway(PChar, tick).cohort[side];
+}
+
+// The party is walking or standing at this trip's circle together. A personal step that merely names a circle,
+// while the party is camped somewhere else, is not.
+auto partyAtTripCircle(const Bot& bot, const CCharEntity* PChar, const bool others) -> bool
+{
+    if (!others || !bot.mission || PChar == nullptr || PChar->loc.zone == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    const auto* circle = circleOfTrip(*bot.mission);
+    if (circle == nullptr)
+    {
+        return false;
+    }
+    const bool  zone     = static_cast<uint16>(PChar->getZone()) == circle->zone;
+    const float door     = zone ? distance(PChar->loc.p, spotAt(circle->ex, circle->ey, circle->ez)) : 0.0f;
+    const bool  standing = partyready::atCircle(zone, PChar->PBattlefield != nullptr, door);
+    const bool  campPull = hasPull(PChar) && !pullMadeOnTrip(PChar);
+    // In the circle's zone with the party, or at its door. A camp pull that is not the door is a camp.
+    // A trip that only names the circle, while the party is still in town, is not this.
+    if (!zone || (campPull && !standing))
+    {
+        return false;
+    }
+    if (PChar->PParty->members.size() < 2)
+    {
+        return true; // the other member is in transit or on another map; `others` already required that
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member == nullptr || member == PChar)
+        {
+            continue;
+        }
+        if (member->loc.zone == nullptr || member->status == xi::Status::Disappear)
+        {
+            return true;
+        }
+        if (static_cast<uint16>(member->getZone()) == circle->zone)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// LB2 in the old-school mountains, or Beyond Infinity. followLimitParty walks the members; the leader keeps the trip.
+auto limitPartyFightNow(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (!bot.mission || !bot.mission->lb || PChar == nullptr)
+    {
+        return false;
+    }
+    const auto here = PChar->loc.zone != nullptr ? static_cast<uint16>(PChar->getZone()) : static_cast<uint16>(0);
+    const auto trip = static_cast<uint16>(bot.mission->zone);
+    const bool oldSchool = settings::get<bool>("main.OLDSCHOOL_G2");
+    const bool mountains = oldSchool && bot.lbActive == 2 && (here == 112 || trip == 112);
+    const bool infinity  = bot.lbActive == 10 && (here == 139 || trip == 139);
+    return mountains || infinity;
+}
+
+auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool licenceOnly, const bool campLeaderHold) -> bool
 {
     if (bot.mission && bot.mission->subjob)
     {
@@ -5959,6 +6841,15 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     // Outside the meeting zone a solo cohort member walks home first. The job trip stays set.
     if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
+    // A camp party with members already in: do not start or walk a job trip this tick. onMission sets it aside and
+    // logs the hold. A cutscene, a battlefield, or a fight with this trip's mob keeps the trip. A shared circle,
+    // a limit-break party fight, and a cohort on its mission are not campLeaderHold.
+    // The grass farm owns this tick (it is not a trip to set aside).
+    if (!bot.woundsFarm && PChar->PBattlefield == nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear &&
+        !PChar->requestedZoneChange && !tripMobFight(bot, PChar) && campLeaderHold)
     {
         return false;
     }
@@ -6390,6 +7281,10 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    if (bot.mission && bot.mission->af)
+    {
+        return false;
+    }
     if (bot.mission && !bot.mission->job)
     {
         const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
@@ -6452,6 +7347,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     bot.mission->job       = true;
     bot.mission->subjob    = false;
     bot.mission->lb        = false;
+    bot.mission->af        = false;
     bot.mission->jobWin    = (step->flags & ju::kWin) != 0 ? step->arg : 0;
     bot.mission->jobUpdate = (step->flags & ju::kUpdate) != 0;
 
@@ -6619,9 +7515,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             held != nullptr && held->id == bot.focusTarget && !held->isDead() && held->PAI != nullptr && held->PAI->IsSpawned() &&
             realPlayerAt(static_cast<xi::ZoneId>(step->zone), held->loc.p, kPlayerGap) == nullptr)
         {
+            bot.mission->mobId = held->id;
             return false;
         }
         dropFocus(bot);
+        bot.mission->mobId = 0;
         CMobEntity* pick = nullptr;
         snapshotMobs(PChar->loc.zone, [&](CMobEntity* mob) {
             if (pick != nullptr || mob == nullptr || mob->isDead() || mob->PAI == nullptr || !mob->PAI->IsSpawned() || mob->m_Type != xi::MobType::Normal)
@@ -6639,7 +7537,8 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             goTo(bot, packets, PChar, tick, step->zone, spotAt(step->x, step->y, step->z), 30.0f);
             return true;
         }
-        bot.focusTarget = pick->id;
+        bot.focusTarget    = pick->id;
+        bot.mission->mobId = pick->id;
         return false;
     }
 
@@ -6699,10 +7598,12 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
                 goTo(bot, packets, PChar, tick, step->zone, live->loc.p, 20.0f);
                 return true;
             }
-            bot.focusTarget = live->id;
+            bot.focusTarget    = live->id;
+            bot.mission->mobId = live->id;
             return false;
         }
         dropFocus(bot);
+        bot.mission->mobId = 0;
         const std::vector<Peer> peers;
         return runFact(bot, packets, PChar, tick, stepFact, peers);
     }
@@ -6995,6 +7896,7 @@ void armSubjob(Bot& bot, const uint16 index)
     bot.mission->subjob = true;
     bot.mission->job    = false;
     bot.mission->lb     = false;
+    bot.mission->af     = false;
 }
 
 // 1: this tick is the walk. 0: a farm or a fight has the tick. -1: nothing loaded drops it.
@@ -7086,6 +7988,19 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
             goTo(bot, packets, PChar, tick, static_cast<uint16>(spot->zone), away, kStand);
             return 1;
         }
+        // S415 R52 (5, bug fix, SAFE_SOLO_PICKS): an unpartied runner does not take a Very Tough or worse farm mob (the
+        // tough-pick check exempts runners, and this pick had no con check). Vushili THF18 died 1010 times to a lv23-26
+        // Ghoul here. The trip stops and waits 30 min; the bot levels or groups meanwhile.
+        if (const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob));
+            questgroup::runnerFarmRefused(safeSoloPicksOn(), PChar->PParty != nullptr, con))
+        {
+            ShowInfoFmt("bots: {} subjob quest farm too hard solo: {} (lv {})", bot.name, prettyName(mob->getName()), static_cast<int>(mob->GetMLevel()));
+            noteRescueStuck(bot, rescueStepKey(bot), "subjob quest farm too hard solo", false);
+            trip.mobId = 0;
+            stopTrip(bot, tick, "farm too hard solo");
+            bot.subjobNext = partyready::extendTo<timer::time_point>(bot.subjobNext, tick + std::chrono::minutes(30));
+            return -1;
+        }
         trip.farmNoted  = false;
         bot.focusTarget = mob->id;
         trip.mobId      = mob->id;
@@ -7095,7 +8010,7 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     return 1;
 }
 
-auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
     // The grass farm owns the bot until it ends. Starting a subjob trip here would make travel() refuse the flies.
     if (bot.woundsFarm)
@@ -7116,6 +8031,13 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     }
     // Outside the meeting zone a solo cohort member walks home first. The subjob trip stays set.
     if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    {
+        return false;
+    }
+    // A camp party with members already in: do not start or walk a subjob trip this tick. onMission sets it aside.
+    // A fight with this trip's mob, a shared circle, and a limit-break party fight are not the hold.
+    if (PChar->PBattlefield == nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange &&
+        !tripMobFight(bot, PChar) && campLeaderHold)
     {
         return false;
     }
@@ -7225,6 +8147,10 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         return false;
     }
 
+    if (bot.mission && bot.mission->af)
+    {
+        return false;
+    }
     if (bot.mission && !bot.mission->subjob)
     {
         const bool field = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Battlefield);
@@ -7504,6 +8430,7 @@ void armLimit(Bot& bot)
     bot.mission->lb     = true;
     bot.mission->job    = false;
     bot.mission->subjob = false;
+    bot.mission->af     = false;
     bot.mission->rank   = false;
     // Only the LB10 merit talk sends an update. walkLimit sets it again after this.
     bot.mission->jobUpdate = false;
@@ -8532,7 +9459,7 @@ auto higherLimit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     }
 }
 
-auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
     // The grass farm owns the bot until it ends. A break started now cannot zone the farm, and its dropTrip
     // would clear the farm item while the hunt is still running.
@@ -8578,10 +9505,18 @@ auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         }
         return false;
     }
+    // A camp party with members already in: do not arm or walk a limit break. onMission sets it aside. A fight
+    // already under way (battlefield, cutscene, this trip's mob) keeps going. A limit-break party fight the members
+    // follow, and a cohort on its mission, are not campLeaderHold.
+    if (PChar->PBattlefield == nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange &&
+        !tripMobFight(bot, PChar) && campLeaderHold)
+    {
+        return false;
+    }
     // A job quest or a subjob quest owns this trip. Retargeting it onto a break clears the talk every tick.
     // A plain nation walk, including a pool errand, is still dropped below when this break starts.
     // onMission does not take the slot back while the trip is a limit break.
-    if (bot.mission && (bot.mission->job || bot.mission->subjob))
+    if (bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->af))
     {
         return false;
     }
@@ -9154,18 +10089,155 @@ auto limitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
 
 } // namespace
 
-auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto questGroupWouldInvite(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick, const bool loadFoot) -> bool
+{
+    return groupWouldInviteNow(bot, PChar, tick, loadFoot);
+}
+
+void reopenMissionAfterGrant(Bot& bot, const timer::time_point tick)
+{
+    reopenStep(bot, tick);
+}
+
+auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
     if (!limitBreaksOn())
     {
         return false;
     }
-    return limitBreak(bot, packets, PChar, withRealPlayer, tick);
+    return limitBreak(bot, packets, PChar, withRealPlayer, tick, campLeaderHold);
 }
 
 void dropMissionTrip(Bot& bot)
 {
     dropTrip(bot);
+}
+
+// S415 R52: errand deaths per bot by zone, for errandDeathZone.
+// S415 R52c (agy R52 #3): every zone keeps its own deaths (questgroup::ZoneDeaths); one book per bot used to start over
+// on a death in another zone, so a transit-zone death opened the warp back into the killer zone.
+static auto deathZones() -> std::map<uint32, questgroup::ZoneDeaths>&
+{
+    static std::map<uint32, questgroup::ZoneDeaths> rows;
+    return rows;
+}
+
+auto errandDeathZone(const uint32 charId, const xi::ZoneId zone, const timer::time_point tick) -> bool
+{
+    const auto it = deathZones().find(charId);
+    if (it == deathZones().end())
+    {
+        return false;
+    }
+    return it->second.count(static_cast<uint16>(zone), msOf(tick), questgroup::kDeathWindowMs) >= questgroup::kDeathZoneLimit;
+}
+
+// S415 R52 (5, bug fix, no switch): a bot homepointing while it holds an errand trip. Solo, the trip's rest-of-trip
+// instant fallback (gFallback rest, kept per trip) is dropped, so the trip walks back instead of travel()ing the dead
+// bot straight back to the mob that killed it (Vushili: homepointed, in Outer Horutoto 1-5 s later, 1010 times).
+// Any trip: kDeathLimit deaths on the same step inside an hour back that runner off kDeathBackoffMs, logged once.
+// S415 R52c (review 7, agy R52 #3): the Gobbiebag and hourglass errands are recorded too (they route as "bag" /
+// "hourglass", take the same rest-of-trip fallback and, with UNBLOCK_GRANTS, the same warp); their guard backs off
+// bagNext / hourglassNext and drops the errand. A nation guard's backoff is kept by a gate that opens (questDeathHold).
+void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr || (!bot.mission && !bot.bag && !bot.hourglass))
+    {
+        return;
+    }
+    // 0 nation, 1 subjob, 2 job, 3 limit break, 4 Gobbiebag, 5 hourglass, 6 artifact quest (Grok AF1: backs off afNext)
+    uint8  kind = 0;
+    uint16 step = 0;
+    if (bot.mission)
+    {
+        const auto& trip = *bot.mission;
+        kind             = trip.af ? 6 : trip.lb ? 3 : trip.job ? 2 : trip.subjob ? 1 : 0;
+        step             = trip.fact;
+    }
+    else
+    {
+        kind = bot.bag ? 4 : 5;
+    }
+    static std::map<uint32, questgroup::DeathBook> books;
+    const auto ms = msOf(tick);
+    if (PChar->loc.zone != nullptr)
+    {
+        deathZones()[bot.charId].note(static_cast<uint16>(PChar->getZone()), ms, questgroup::kDeathWindowMs);
+    }
+    const int n = questgroup::noteDeath(books[bot.charId], kind, step, ms);
+    if (n >= questgroup::kDeathLimit)
+    {
+        static constexpr const char* kWords[] = { "mission", "subjob quest", "job quest", "limit break", "Gobbiebag", "hourglass", "artifact quest" };
+        const timer::time_point until = tick + std::chrono::milliseconds(questgroup::kDeathBackoffMs);
+        ShowInfoFmt("bots: {} quest death guard: died {} times on its {} step in 1 h: backs off 2 h", bot.name, n, kWords[kind]);
+        {
+            std::string key;
+            if (bot.mission)
+            {
+                key = rescueStepKey(bot);
+            }
+            else if (kind == 4)
+            {
+                key = "errand:Gobbiebag:0";
+            }
+            else
+            {
+                key = kind == 5 ? "errand:hourglass:0" : fmt::format("errand:{}:{}", kWords[kind], step);
+            }
+            noteRescueStuck(bot, std::move(key), fmt::format("quest death guard: died {} times on its {} step", n, kWords[kind]), false);
+        }
+        books.erase(bot.charId);
+        if (kind == 4)
+        {
+            bot.bagNext = partyready::extendTo(bot.bagNext, until);
+            dropBagErrand(bot);
+            return;
+        }
+        if (kind == 5)
+        {
+            bot.hourglassNext = partyready::extendTo(bot.hourglassNext, until);
+            dropHourglassErrand(bot);
+            return;
+        }
+        // Grok AF1: an artifact trip waits on afNext only; missionNext would hold the nation walk.
+        // The death guard is stored on its own clock. releaseAfWait must not treat its last 40 minutes as a ladder.
+        if (kind == 6)
+        {
+            const uint8 deathJob = bot.afHoldJob != 0 ? bot.afHoldJob : bot.afJob;
+            bot.afDeathJob       = deathJob;
+            bot.afDeathUntil     = until;
+            if (bot.afHoldJob == deathJob || bot.afHoldJob == 0)
+            {
+                bot.afLadder = false;
+            }
+            if (bot.afParkJob == deathJob)
+            {
+                bot.afParkLadder = false;
+            }
+        }
+        auto& slot = kind == 6 ? bot.afNext : kind == 1 ? bot.subjobNext : kind == 2 ? bot.jobNext : bot.missionNext;
+        slot       = partyready::extendTo(slot, until);
+        if (kind == 0)
+        {
+            questDeathHold()[bot.charId] = until;
+        }
+        if (kind == 3)
+        {
+            bot.lbBlockUntil = partyready::extendTo(bot.lbBlockUntil, until);
+        }
+        dropTrip(bot);
+        return;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        endRoute(bot.charId);
+    }
+}
+
+auto walkMissionFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    const std::vector<Peer> peers;
+    return runFact(bot, packets, PChar, tick, fact, peers);
 }
 
 auto missionHoldsEntry(CCharEntity* PChar) -> bool
@@ -9281,7 +10353,7 @@ void holdWoundsTrip(Bot& bot, CCharEntity* PChar, const timer::time_point tick, 
     }
 }
 
-auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
     if (!moveServicesOn() || PChar == nullptr || PChar->loc.zone == nullptr)
     {
@@ -9385,7 +10457,7 @@ auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
         }
         return true;
     }
-    return jobUnlock(bot, packets, PChar, withRealPlayer, tick, true);
+    return jobUnlock(bot, packets, PChar, withRealPlayer, tick, true, campLeaderHold);
 }
 
 auto onOutpostSupply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
@@ -9417,14 +10489,14 @@ auto onOutpostSupply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const 
     return routeSupply(PChar, &bot, &packets, tick) == RouteMove::Moving;
 }
 
-auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
-    return jobUnlock(bot, packets, PChar, withRealPlayer, tick);
+    return jobUnlock(bot, packets, PChar, withRealPlayer, tick, false, campLeaderHold);
 }
 
-auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
-    return subjobWalk(bot, packets, PChar, withRealPlayer, tick);
+    return subjobWalk(bot, packets, PChar, withRealPlayer, tick, campLeaderHold);
 }
 
 // Once per character, when the party is on a Beadeaux step and this character's own next step is one too.
@@ -9485,16 +10557,279 @@ auto missionRemoteUnseen(const CCharEntity* PChar, const timer::time_point tick)
     return row.size > static_cast<uint32>(PChar->PParty->members.size());
 }
 
-auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick) -> bool
+// The typed-trip drop line, once per bot for this hold. think clears it when the hold is off, so the next party logs.
+auto typedDropSaid() -> std::set<uint32>&
+{
+    static std::set<uint32> said;
+    return said;
+}
+
+// "holds its mission trip", once per bot until the hold is off. A login clears it with the hold memory.
+auto missionHeldSaid() -> std::set<uint32>&
+{
+    static std::set<uint32> said;
+    return said;
+}
+
+void clearLeaderDropLog(const uint32 charId)
+{
+    typedDropSaid().erase(charId);
+}
+
+// Another member is still on this party: listed here, or still on the party id while they zone.
+auto partyMateAccounted(const CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    if (PChar->PParty->members.size() >= 2)
+    {
+        return true;
+    }
+    return partyAway(PChar, tick).size > static_cast<uint32>(PChar->PParty->members.size());
+}
+
+// The quest-group mark is read only while it is still this party on this fact. think calls this before the hold.
+void settleQuestGroup(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!bot.questGrouped)
+    {
+        return;
+    }
+    partyready::QuestMarkFacts mark;
+    mark.marked      = true;
+    mark.markParty   = bot.questGroupParty;
+    mark.missionsOn  = missionsOn();
+    mark.poolErrands = poolErrandBot(bot);
+    mark.questGroups = questGroupsOn();
+    mark.typedTrip   = bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af);
+    mark.tripSet     = bot.mission.has_value() && !mark.typedTrip;
+    mark.selfZoning  = PChar != nullptr && (PChar->status == xi::Status::Disappear || PChar->requestedZoneChange);
+    if (PChar != nullptr && PChar->PParty != nullptr)
+    {
+        mark.inParty = true;
+        mark.partyId = PChar->PParty->GetPartyID();
+        const bool listed = PChar->PParty->members.size() >= 2;
+        // A full vector drops the short-party cache. A short one counts a mate still on the party id.
+        mark.partyTogether = listed || partyAway(PChar, tick).size > static_cast<uint32>(PChar->PParty->members.size());
+        if (mark.partyId != mark.markParty && mark.markParty != 0)
+        {
+            for (const auto* member : PChar->PParty->members)
+            {
+                if (member != nullptr && member->id == mark.markParty)
+                {
+                    mark.handoverSame = true;
+                    break;
+                }
+            }
+            if (!mark.handoverSame && partyRowIdRecent(mark.markParty) == mark.partyId)
+            {
+                mark.handoverSame = true;
+            }
+        }
+    }
+    if (!mark.tripSet && !mark.selfZoning && PChar != nullptr)
+    {
+        const auto* step = nextFact(PChar, nationId(PChar));
+        mark.factMatches = step != nullptr && factIndex(step) == bot.questGroupFact;
+    }
+    else
+    {
+        mark.factMatches = true;
+    }
+    if (partyready::questMarkLive(mark))
+    {
+        if (mark.handoverSame && mark.partyId != 0)
+        {
+            bot.questGroupParty = mark.partyId;
+        }
+        return;
+    }
+    bot.questGrouped    = false;
+    bot.questGroupFact  = 0xFFFF;
+    bot.questGroupParty = 0;
+}
+
+// bot_ai.cpp, outside its anonymous namespace. Sky, Sea, and classic Dynamis.
+auto eventZone(const xi::ZoneId zone) -> bool;
+
+namespace
+{
+
+// The pure memory plus the tick it was written, so a second call this tick cannot advance it.
+struct LeaderHoldRow
+{
+    partyready::LeaderHoldMemory mem{};
+    timer::time_point            at{};
+    partyready::LeaderHoldView   view{};
+};
+
+auto leaderHoldMemory() -> std::map<uint32, LeaderHoldRow>&
+{
+    static std::map<uint32, LeaderHoldRow> rows;
+    return rows;
+}
+
+} // namespace
+
+void forgetLeaderHold(const uint32 charId)
+{
+    leaderHoldMemory().erase(charId);
+    missionHeldSaid().erase(charId);
+}
+
+// One update per bot per tick, from this function only. A second call this tick returns the
+// first view, so the stick count cannot advance twice. The hold and the reason come from decideLeaderHold.
+auto leaderHoldView(const Bot& bot, CCharEntity* PChar, const bool realParty, const timer::time_point tick) -> partyready::LeaderHoldView
+{
+    partyready::LeaderHoldWorld w;
+    w.partyLocal = partyLocalFirstOn();
+    if (!w.partyLocal)
+    {
+        leaderHoldMemory().erase(bot.charId);
+    }
+    else if (const auto remembered = leaderHoldMemory().find(bot.charId); remembered != leaderHoldMemory().end())
+    {
+        if (remembered->second.at == tick)
+        {
+            return remembered->second.view;
+        }
+        w.wasHeld    = remembered->second.mem.wasHeld;
+        w.wasLeader  = remembered->second.mem.wasLeader;
+        w.clearTicks = remembered->second.mem.clearTicks;
+    }
+    if (w.partyLocal && PChar != nullptr && PChar->PParty != nullptr)
+    {
+        w.party    = true;
+        w.leads    = PChar->PParty->GetLeader() == PChar;
+        w.listed    = static_cast<int>(PChar->PParty->members.size());
+        w.accounted = w.listed;
+        // Listed or not: partyAway drops a short cache once the vector is full, and reads the
+        // party id only while someone is off the vector.
+        const auto away = partyAway(PChar, tick);
+        if (w.listed < 2 && away.size > static_cast<uint32>(w.listed))
+        {
+            w.accounted = static_cast<int>(away.size);
+        }
+        const auto* rec    = recruitFor(PChar);
+        const Bot*  rowBot = &bot;
+        if (!w.leads)
+        {
+            if (const auto* lead = PChar->PParty->GetLeader(); lead != nullptr && lead != PChar)
+            {
+                if (const auto* other = missionBot(lead->id))
+                {
+                    rowBot = other;
+                }
+            }
+        }
+        w.recruit       = rec != nullptr && !rec->farm;
+        w.recruitOnTrip = rec != nullptr && rec->onTrip;
+        // The row's leader, not the caller: a pool member of a cohort party is not the one on the mission.
+        w.cohortLeader = endgameBot(*rowBot);
+        w.cohortParty  = cohortPartyNow(*rowBot, PChar, tick);
+        const auto* eventChar = PChar->PParty->GetLeader();
+        if (eventChar == nullptr)
+        {
+            eventChar = PChar;
+        }
+        const bool farmRow     = rec != nullptr && rec->farm;
+        const bool inField     = eventChar->PBattlefield != nullptr;
+        const bool inEventZone = eventChar->loc.zone != nullptr && eventZone(eventChar->getZone());
+        // A camp row opened while a nation trip was set is still a camp. The event is the farm, the
+        // event zone, or a battlefield, and only when this party's leader is a cohort.
+        const bool inEvent = farmRow || rowBot->egFarm || rowBot->egSit || inField || inEventZone;
+        w.cohortEvent      = w.cohortLeader && inEvent;
+        w.walking      = bot.returnUntil != timer::time_point{};
+        w.heading      = bot.headingOut;
+        if (rowBot != &bot)
+        {
+            if (rowBot->returnUntil != timer::time_point{})
+            {
+                w.walking = true;
+            }
+            if (rowBot->headingOut)
+            {
+                w.heading = true;
+            }
+        }
+        w.campPull     = hasPull(PChar) && !pullMadeOnTrip(PChar);
+        w.campInZone   = w.campPull && PChar->loc.zone != nullptr && pullZoneIs(PChar, PChar->getZone());
+        w.realPlayer   = realParty || bot.withPlayer;
+        w.questTogether = bot.afGrouped || bot.questGrouped;
+        const bool others = w.accounted >= 2;
+        if (w.leads && bot.mission && others)
+        {
+            w.sharedCircle    = partyAtTripCircle(bot, PChar, true);
+            w.limitPartyFight = limitPartyFightNow(bot, PChar);
+        }
+        if (w.leads)
+        {
+            w.engagedMob = tripMobFight(bot, PChar);
+        }
+        if (!w.leads)
+        {
+            w.leaderHasTrip = rowBot != &bot && rowBot->mission.has_value();
+            if (!w.leaderHasTrip)
+            {
+                w.leaderAtCircle = leaderAtCircle(PChar);
+            }
+        }
+    }
+    auto view = partyready::decideLeaderHold(w);
+    if ((view.hold || view.memberHeld) && splitMode() && PChar != nullptr)
+    {
+        w.remoteUnseen = missionRemoteUnseen(PChar, tick);
+        if (w.remoteUnseen)
+        {
+            view = partyready::decideLeaderHold(w);
+        }
+    }
+    const auto remembered = leaderHoldMemory().find(bot.charId);
+    const auto prior      = remembered != leaderHoldMemory().end() ? remembered->second.mem : partyready::LeaderHoldMemory{};
+    const auto next       = partyready::noteLeaderHold(prior, view);
+    if (!next.wasHeld && next.clearTicks == 0)
+    {
+        if (remembered != leaderHoldMemory().end())
+        {
+            leaderHoldMemory().erase(bot.charId);
+        }
+    }
+    else
+    {
+        leaderHoldMemory()[bot.charId] = LeaderHoldRow{ next, tick, view };
+    }
+    return view;
+}
+
+auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool nationRuns,
+               const partyready::LeaderHoldView& hold) -> bool
 {
     // The grass farm owns the bot until it ends. A nation step would call dropSide and leave the 534 want set.
     if (bot.woundsFarm)
     {
         return false;
     }
-    if (bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb))
+    // A job, subjob, limit break, or artifact trip never used to reach the hold below, so a camp leader kept it and
+    // sat (missionHolds skips the head-out). Set it aside here; the hold then logs once. A cohort or quest party
+    // that is on the trip together is hold.hold false and returns as before. A cutscene, a battlefield, or a fight
+    // with this trip's mob keeps it. The drop line is once per bot for this hold, including when MISSIONS is off.
+    if (bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af))
     {
-        return false;
+        const bool inFight = PChar != nullptr && (PChar->PBattlefield != nullptr || PChar->isInEvent() || PChar->status == xi::Status::Disappear ||
+                                                  PChar->requestedZoneChange || tripMobFight(bot, PChar));
+        if (inFight || !hold.hold)
+        {
+            return false;
+        }
+        if (typedDropSaid().insert(bot.charId).second)
+        {
+            const char* kind = bot.mission->job ? "job" : bot.mission->subjob ? "subjob" : bot.mission->lb ? "limit break" : "artifact";
+            const char* why  = hold.reason != nullptr ? hold.reason : "leading a party that is forming";
+            ShowInfoFmt("bots: {} drops its {} trip: leads a party ({}; resumes once the party ends)", bot.name, kind, why);
+        }
+        dropTrip(bot);
     }
     if (!missionsOn())
     {
@@ -9516,6 +10851,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     {
         return false;
     }
+    // The quest-group mark is settled in think, before this hold was computed. A zone crossing is not the party ending.
     // (S415 R28: ahead of the cohort walk and the recruiting hold below, which keep a trip set: a set trip is
     // missionHolds in think and stops the leader's recruit walk and head-out.)
     // S415 R23 (PARTY_LOCAL_FIRST): a member of a camped party starts no mission trip: after a homepoint it walks back
@@ -9527,59 +10863,30 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     // its leader starts no trip and drops one it is on (Natah walked a mission with 6 members); a member starts none
     // and drops its own unless the leader is on a mission. Missions resume once the party ends. A bot inside a
     // battlefield or an event keeps its trip.
-    static std::set<uint32> missionHeldSaid;
-    if (partyLocalFirstOn() && PChar->PParty != nullptr && !withRealPlayer)
+    // The hold was decided once this tick (leaderHoldView). A shared circle, a limit-break party fight, a fight
+    // with the trip's mob, an endgame cohort, and a live quest mark are already not a hold. A mate in transit counts
+    // as still in the party, so a zone line does not drop a cohort trip or clear the quest mark.
+    const bool leaderNow = PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
+    // No party: the one-tick gap keeps the leader hold. Do not log "partied" for a bot with no party.
+    // A stuck leader hold also blocks the trip when this bot is not GetLeader this tick.
+    const bool partyGap = PChar->PParty == nullptr && hold.stuck && hold.hold;
+    const bool heldNow  = leaderNow ? hold.hold : (partyGap || hold.memberHeld || (hold.stuck && hold.hold));
+    if (heldNow)
     {
-        const char* held    = nullptr;
-        const auto* PLead   = PChar->PParty->GetLeader();
-        const auto* leadBot = PLead != nullptr && PLead != PChar ? missionBot(PLead->id) : nullptr;
-        const bool  leader  = PLead == PChar;
-        const auto* rec     = recruitFor(PChar);
-        // S415 R29 (6): a recruit row or a Pull made while the leader bot was on its trip (a cohort party forming,
-        // autoCamp's Pull on a pause outdoors) is not a camp party's.
-        const bool  forming = rec != nullptr && !rec->farm && !rec->onTrip;
-        const bool  walking = bot.returnUntil != timer::time_point{} || (leadBot != nullptr && leadBot->returnUntil != timer::time_point{});
-        const bool  heading = bot.headingOut || (leadBot != nullptr && leadBot->headingOut);
-        const bool  camped  = hasPull(PChar) && !pullMadeOnTrip(PChar);
-        const bool  leaderTrip = leadBot != nullptr && leadBot->mission.has_value();
-        partyready::TripFacts facts{ leader, forming || walking || heading || camped, bot.withPlayer, leaderTrip, false };
-        // R25: a member is let through by a leader actually at its next mission's circle (looked up only when needed).
-        if (!leader && facts.campParty && !leaderTrip)
+        const char* held = hold.reason != nullptr ? hold.reason : (leaderNow ? "leading a party that is forming" : "party forming");
+        const bool inFight = PChar->PBattlefield != nullptr || PChar->isInEvent() || PChar->status == xi::Status::Disappear ||
+                             PChar->requestedZoneChange || tripMobFight(bot, PChar);
+        if (bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && !bot.mission->af && !inFight)
         {
-            facts.leaderAtCircle = leaderAtCircle(PChar);
-        }
-        // S415 R29 (6): a bot leader's trip for a cohort party, or one heading for a battlefield, is kept (its members
-        // follow it). Looked up only when the hold would apply. S415 R30 (3): the battlefield is the trip actually
-        // running (circleOfTrip: its fact, limit break, subjob), not the nation's next step.
-        // R30 audit: a cohort leader between two steps (no trip at this moment) is not held either.
-        if (leader && facts.campParty)
-        {
-            facts.leaderKeeps = holdsCohortParty(bot, PChar) || (bot.mission && circleOfTrip(*bot.mission) != nullptr);
-        }
-        // S415 R29 (7): split mode, members listed elsewhere (a real player or the bot leader on another map process):
-        // exempt, as pullcap::tooFewExempt. LoadPartySize is a query: read only when the hold would apply, once per 30 s.
-        if (facts.campParty && splitMode() && partyready::partyTripHeld(facts))
-        {
-            facts.remoteUnseen = missionRemoteUnseen(PChar, tick);
-        }
-        if (partyready::partyTripHeld(facts))
-        {
-            held = walking   ? "walking back to camp"
-                   : heading ? "heading out to camp"
-                   : camped  ? (pullZoneIs(PChar, PChar->getZone()) ? "party camped" : "party camped elsewhere (walking to it)")
-                   : leader  ? "leading a party that is forming"
-                             : "party forming";
-        }
-        const bool inFight = PChar->PBattlefield != nullptr || PChar->isInEvent() || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
-        if (held != nullptr && bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb &&
-            partyready::partyTripDrops(facts, true, inFight))
-        {
-            ShowInfoFmt("bots: {} drops its mission trip: {} ({}; resumes once the party ends)", bot.name, leader ? "leads a party" : "partied", held);
+            if (!partyGap)
+            {
+                ShowInfoFmt("bots: {} drops its mission trip: {} ({}; resumes once the party ends)", bot.name, leaderNow ? "leads a party" : "partied", held);
+            }
             dropTrip(bot);
         }
-        if (held != nullptr && !bot.mission)
+        if (!bot.mission)
         {
-            if (missionHeldSaid.insert(bot.charId).second)
+            if (!partyGap && missionHeldSaid().insert(bot.charId).second)
             {
                 ShowInfoFmt("bots: {} holds its mission trip: {} (waits until it leaves the party)", bot.name, held);
             }
@@ -9588,14 +10895,17 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             return false;
         }
     }
-    missionHeldSaid.erase(bot.charId);
+    missionHeldSaid().erase(bot.charId);
     // Outside the meeting zone a solo cohort member walks home first. The mission trip stays set.
     if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
     {
         return false;
     }
     // Still recruiting. The trip stays set and does not walk while invitees are on the way.
-    if (recruitByLeader(bot.charId) != nullptr && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
+    // recruitFor follows a lead handover; recruitByLeader can still name the previous leader for a tick.
+    const bool recruiting = recruitByLeader(bot.charId) != nullptr ||
+                            (PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && recruitFor(PChar) != nullptr);
+    if (recruiting && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
     {
         return false;
     }
@@ -9677,6 +10987,17 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    // A steered bot whose goal says no missions never starts one, including from a camp hold that did not consume the tick.
+    if (!nationRuns && !bot.mission)
+    {
+        return false;
+    }
+    // S415 R52 (3) QUEST_GROUPS: a gated step waits for the level or a group (and looks for one) instead of retrying solo.
+    // Quest groups start only here, after the guards above. A camp party is not turned into one.
+    if (!bot.mission && bot.gateNeed != 0 && questGroupTick(bot, PChar, tick))
+    {
+        return false;
+    }
     // No trip: one eligibility check per MISSION_CHECK_SECONDS. A party member's trip does not
     // pull this bot through the chain every tick. The leader's trip already owns that party's zoning.
     if (!bot.mission && bot.missionNext != timer::time_point{} && tick < bot.missionNext)
@@ -9684,6 +11005,11 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
     if (!bot.mission && poolStagger(bot, tick))
+    {
+        return false;
+    }
+    // Settled between party passes: wait one pass so the session's recruit row opens before this trip.
+    if (!bot.mission && cohortLoginGrace(bot, tick))
     {
         return false;
     }
@@ -9875,6 +11201,373 @@ auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int
         }
     });
     return overflow ? count + 1 : count;
+}
+
+// The fact the bot was walking. Nation rows, job rows (1000), limit breaks (2000), subjob (3000),
+// doors (4000) and expansion quests (5000) each keep their own name.
+auto activeFactName(const Bot& bot) -> const char*
+{
+    if (!bot.mission || bot.mission->fact == 0xFFFF)
+    {
+        return nullptr;
+    }
+    // Grok AF1: an artifact trip's rows live in bot_artifact.cpp; the quest log line names the quest instead.
+    if (bot.mission->af)
+    {
+        return nullptr;
+    }
+    const auto index = bot.mission->fact;
+    const auto pick  = [](const ms::Fact& fact) -> const char* {
+        return fact.name != nullptr && fact.name[0] != '\0' ? fact.name : nullptr;
+    };
+    if (bot.mission->subjob)
+    {
+        const auto& rows = subjobFacts();
+        if (index >= 3000)
+        {
+            const auto at = static_cast<std::size_t>(index - 3000);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        return nullptr;
+    }
+    if (bot.mission->lb && index >= 2000 && index < 2000 + kLbFactCount)
+    {
+        if (const auto* fact = lbFactAt(static_cast<std::size_t>(index - 2000)); fact != nullptr)
+        {
+            return pick(*fact);
+        }
+        return nullptr;
+    }
+    if (bot.mission->job)
+    {
+        if (index >= kExFactBase)
+        {
+            const auto& rows = exFactRows();
+            const auto  at   = static_cast<std::size_t>(index - kExFactBase);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        else if (index >= kDoorFactBase)
+        {
+            const auto& rows = doorFactRows();
+            const auto  at   = static_cast<std::size_t>(index - kDoorFactBase);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        else if (index >= 1000)
+        {
+            const auto& rows = jobFactRows();
+            const auto  at   = static_cast<std::size_t>(index - 1000);
+            if (at < rows.size())
+            {
+                return pick(rows[at]);
+            }
+        }
+        else if (index == 900)
+        {
+            if (const auto* fact = jobRainbow(); fact != nullptr)
+            {
+                return pick(*fact);
+            }
+        }
+        return nullptr;
+    }
+    if (index < std::size(ms::kFacts))
+    {
+        return pick(ms::kFacts[index]);
+    }
+    return nullptr;
+}
+
+struct QuestWatch
+{
+    bool              have{};
+    qlog::View        view{};
+    timer::time_point next{};
+    timer::time_point last{}; // Grok merge fix round (Claude #9): the last look, for the gap re-baseline
+    qlog::ActHint     hint{};
+    std::string       fact;
+    int64_t           questStart[qlog::kQuestCount]{};
+    int64_t           missionStart[3]{};
+    int64_t           jobStart[23]{};
+};
+
+auto questWatches() -> std::map<uint32, QuestWatch>&
+{
+    static std::map<uint32, QuestWatch> rows;
+    return rows;
+}
+
+auto questHour() -> qlog::Hour&
+{
+    static qlog::Hour hour;
+    return hour;
+}
+
+auto unixNow() -> int64_t
+{
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void rollQuestCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::hours(1);
+    ShowInfoFmt("{}", qlog::censusLine(questHour()));
+    questHour().clear();
+}
+
+// Stamps are whole seconds. A quest that is already accepted at the first look is stamped then,
+// so a later finish still has an hour count. A new mission id replaces the previous stamp.
+void rememberStarts(QuestWatch& watch, const qlog::View& view, const int64_t now)
+{
+    for (std::size_t i = 0; i < qlog::kQuestCount; ++i)
+    {
+        if (view.quests[i].status == 1)
+        {
+            if (watch.questStart[i] == 0)
+            {
+                watch.questStart[i] = now;
+            }
+            // The licence is not an unlock. Its accept must not start the beastmaster clock.
+            if (qlog::kQuests[i].track == qlog::Track::Unlock)
+            {
+                const auto job = qlog::kQuests[i].job;
+                if (job >= 1 && job <= 22 && watch.jobStart[job] == 0)
+                {
+                    watch.jobStart[job] = watch.questStart[i];
+                }
+            }
+            if (qlog::kQuests[i].track == qlog::Track::Subjob && watch.jobStart[0] == 0)
+            {
+                watch.jobStart[0] = watch.questStart[i];
+            }
+        }
+        else
+        {
+            watch.questStart[i] = 0;
+        }
+    }
+    for (uint8_t nation = 0; nation < 3; ++nation)
+    {
+        if (view.mission[nation].current < 64)
+        {
+            const bool changed = watch.view.mission[nation].current != view.mission[nation].current;
+            if (changed || watch.missionStart[nation] == 0)
+            {
+                watch.missionStart[nation] = now;
+            }
+        }
+        else
+        {
+            watch.missionStart[nation] = 0;
+        }
+    }
+}
+
+void captureAct(QuestWatch& watch, const Bot& bot)
+{
+    watch.hint = {};
+    watch.fact.clear();
+    if (!bot.mission)
+    {
+        return;
+    }
+    watch.hint.job     = bot.mission->job;
+    watch.hint.subjob  = bot.mission->subjob;
+    watch.hint.lb      = bot.mission->lb;
+    watch.hint.mission = !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && !bot.mission->af;
+    watch.hint.nation  = bot.mission->nation;
+    if (const auto* name = activeFactName(bot); name != nullptr)
+    {
+        watch.fact = name;
+    }
+}
+
+auto readQuestView(CCharEntity* PChar, const Bot& bot) -> qlog::View
+{
+    qlog::View view;
+    if (PChar == nullptr)
+    {
+        return view;
+    }
+    const auto nations = std::min<std::size_t>(3, std::size(PChar->m_missionLog));
+    for (std::size_t nation = 0; nation < nations; ++nation)
+    {
+        const auto& log  = PChar->m_missionLog[nation];
+        auto&       slot = view.mission[nation];
+        slot.current     = log.current;
+        slot.status      = (static_cast<uint32_t>(log.statusUpper) << 16) | log.statusLower;
+        uint64_t bits    = 0;
+        for (int bit = 0; bit < 64; ++bit)
+        {
+            if (log.complete[bit])
+            {
+                bits |= static_cast<uint64_t>(1) << bit;
+            }
+        }
+        slot.complete = bits;
+        if (nation < std::size(PChar->profile.rank))
+        {
+            slot.rank = PChar->profile.rank[nation];
+        }
+    }
+    if (bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && !bot.mission->af && bot.mission->nation < nations &&
+        bot.mission->fact < std::size(ms::kFacts))
+    {
+        const auto& fact = ms::kFacts[bot.mission->fact];
+        if (fact.var != nullptr)
+        {
+            auto& slot  = view.mission[bot.mission->nation];
+            slot.varKey = bot.mission->fact;
+            slot.var    = charVar(PChar, fact);
+        }
+    }
+    for (std::size_t i = 0; i < qlog::kQuestCount; ++i)
+    {
+        const auto& quest = qlog::kQuests[i];
+        if (quest.log >= std::size(PChar->m_questLog) || quest.stepVar == nullptr)
+        {
+            continue;
+        }
+        const auto status     = charutils::getQuestStatus(PChar, quest.log, quest.id);
+        view.quests[i].status = status;
+        // Accepted only. getCharVar hits the database on a cache miss, then stays in memory.
+        if (status == 1)
+        {
+            view.quests[i].step = PChar->getCharVar(quest.stepVar);
+        }
+    }
+    view.unlocked = PChar->jobs.unlocked;
+    view.genkai   = PChar->jobs.genkai == 0 ? static_cast<uint8_t>(50) : PChar->jobs.genkai;
+    return view;
+}
+
+void logQuestChange(const Bot& bot, const QuestWatch& watch, const qlog::Change& change, const int64_t now)
+{
+    const auto* happened = qlog::happenedWord(change, watch.hint, watch.fact.c_str());
+    switch (change.ev)
+    {
+        case qlog::Ev::QuestStep:
+            if (change.index < qlog::kQuestCount)
+            {
+                ShowInfoFmt("{}", qlog::questStepLine(bot.name, qlog::kQuests[change.index].name, change.from, change.to, happened));
+            }
+            break;
+        case qlog::Ev::QuestDone:
+            if (change.index < qlog::kQuestCount)
+            {
+                const auto hours = qlog::hoursSince(watch.questStart[change.index], now);
+                ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::kQuests[change.index].name, hours));
+            }
+            break;
+        case qlog::Ev::MissionStep:
+            ShowInfoFmt("{}", qlog::missionStepLine(bot.name, qlog::nationName(change.nation), change.index, change.from, change.to, happened));
+            break;
+        case qlog::Ev::MissionDone:
+        {
+            // The stamp belongs to the mission that was current. A bit that finished
+            // without that look uses 0 hours.
+            int64_t start = 0;
+            if (change.nation < 3 && watch.view.mission[change.nation].current == change.index)
+            {
+                start = watch.missionStart[change.nation];
+            }
+            ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::missionTitle(change.nation, change.index), qlog::hoursSince(start, now)));
+            break;
+        }
+        case qlog::Ev::Rank:
+            ShowInfoFmt("{}", qlog::rankStepLine(bot.name, qlog::nationName(change.nation), change.from, change.to));
+            break;
+        case qlog::Ev::Unlock:
+        {
+            const auto job   = static_cast<uint8_t>(change.index);
+            const auto hours = job <= 22 ? qlog::hoursSince(watch.jobStart[job], now) : 0;
+            ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::unlockTitle(job), hours));
+            break;
+        }
+        case qlog::Ev::Genkai:
+        {
+            const auto number = qlog::breakNumber(static_cast<uint8_t>(change.to));
+            int64_t    start  = 0;
+            for (std::size_t i = 0; i < qlog::kQuestCount; ++i)
+            {
+                if (qlog::kQuests[i].lb == number && watch.questStart[i] != 0)
+                {
+                    start = watch.questStart[i];
+                }
+            }
+            ShowInfoFmt("{}", qlog::doneLine(bot.name, qlog::limitTitle(number), qlog::hoursSince(start, now)));
+            break;
+        }
+    }
+}
+
+void forgetQuestLog(const uint32 charId)
+{
+    questWatches().erase(charId);
+    forgetGoalSeen(charId);
+}
+
+void noteQuestProgress(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    rollQuestCensus(tick);
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    auto& watch = questWatches()[bot.charId];
+    if (watch.have && tick < watch.next)
+    {
+        return;
+    }
+    // Grok merge fix round (Claude #9): a bot not looked at for several minutes (no think: zoning, held) starts a fresh
+    // baseline, so a step taken long ago is not printed as this minute's.
+    if (watch.have && qlog::rebaseline(std::chrono::duration_cast<std::chrono::seconds>(tick - watch.last).count()))
+    {
+        watch.have = false;
+    }
+    watch.last = tick;
+    watch.next = tick + std::chrono::seconds(60);
+    const auto nowView = readQuestView(PChar, bot);
+    const auto now     = unixNow();
+    if (!watch.have)
+    {
+        rememberStarts(watch, nowView, now);
+        watch.view = nowView;
+        watch.have = true;
+        captureAct(watch, bot);
+        return;
+    }
+    const auto changes = qlog::diff(watch.view, nowView);
+    for (const auto& change : changes)
+    {
+        if (qlog::genkaiEcho(changes, change))
+        {
+            continue;
+        }
+        logQuestChange(bot, watch, change, now);
+        questHour().add(change);
+    }
+    rememberStarts(watch, nowView, now);
+    watch.view = nowView;
+    captureAct(watch, bot);
 }
 
 namespace errand

@@ -121,6 +121,7 @@ struct Fact
     uint16_t    hintZone; // fork: zone of the leg's item or fight
     uint8_t     statusGe; // 0: ignore, else status must be at least this
     const char* name;
+    float       stand{ 0.f }; // 0: kStand. Else the walker stops within this many yalms of the point.
 };
 
 struct Gizmo

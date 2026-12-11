@@ -124,7 +124,9 @@ int main()
         check(!healerCapOver(compOf({ { kWAR, 12 }, { kWHM, 13 } })).has_value(), "WHM13 + WAR: not low (over 12): no cap");
         check(healerCapOver(compOf({ { kWAR, 12 }, { kWHM, 12 } })) == 1, "WHM12 + WAR tank: avg + 1");
         check(!healerCapOver(compOf({ { kPLD, 10 }, { kWAR, 10 }, { kMNK, 10 } })).has_value(), "PLD10 tank cures: a healer, not a melee tank: no cap");
-        check(!healerCapOver(compOf({ { kWHM, 10 }, { kBLM, 10 }, { kTHF, 10 } })).has_value(), "WHM10, no tank job: no melee tank, no cap");
+        // S415 R53 (41.5.32 Dramund: a no-tank party with a WHM11 pulled Hill_Lizard lv17 as Full, two wipes): no tank job
+        // counts as a melee tank, so the low healer caps it.
+        check(healerCapOver(compOf({ { kWHM, 10 }, { kBLM, 10 }, { kTHF, 10 } })) == 1, "R53 WHM10, no tank job: counts as a melee tank, avg + 1");
         check(healerCapOver(compOf({ { kRDM, 2 }, { kWAR, 10 } })) == 0, "RDM2 is no healer (Cure at 3): avg + 0");
         check(healerCapOver(compOf({ { kRDM, 10 }, { kNIN, 10 }, { kWAR, 12 } })) == 1, "NIN beats WAR for the tank: still melee");
         check(compOf({ { kPLD, 4 }, { kWAR, 10 } }).meleeTank && !compOf({ { kPLD, 4 }, { kWAR, 10 } }).healer,

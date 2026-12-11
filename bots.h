@@ -13,6 +13,8 @@
 #include "bot_join_words.h"
 #include "bot_party_local.h"
 #include "bot_party_comp.h"
+#include "bot_filler.h"
+#include "bot_party_ready.h"
 
 #include "common/cbasetypes.h"
 #include "common/database.h"
@@ -1375,10 +1377,52 @@ inline auto orbPilotModel() -> std::string
 }
 
 // Pilot requests per bot in an hour. 0 means the default, 90.
+// A rescue shard uses this same per-bot cap for its own model calls.
 inline auto orbPilotMaxPerHour() -> uint32
 {
     const auto cap = settingOr<uint32>("bots.ORB_PILOT_MAX_PER_HOUR", 90);
     return cap == 0 ? 90 : cap;
+}
+
+// SHARDS (default false). Off: no shard attaches, and the orb pilot is unchanged.
+inline auto shardsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SHARDS", false); });
+}
+
+// RESCUE_SHARDS (default false). Needs SHARDS. A stuck quest or mission step may get a rescue shard.
+inline auto rescueShardsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return shardsOn() && settingOr<bool>("bots.RESCUE_SHARDS", false); });
+}
+
+// Directory of a Chronicle checkout. Empty: the rescue shard has no walkthrough text.
+// Only progress/next/*.lua is read, and it is parsed as data, never run.
+inline auto shardChronicleDir() -> std::string
+{
+    return settingOr<std::string>("bots.SHARD_CHRONICLE_DIR", std::string{});
+}
+
+// How many shards may be attached on the server at once. 0 means 2.
+inline auto shardMaxAttached() -> int
+{
+    struct Tag;
+    return tickMemo<Tag, int>([] {
+        const auto n = settingOr<uint32>("bots.SHARD_MAX_ATTACHED", 2);
+        return static_cast<int>(n == 0 ? 2 : n);
+    });
+}
+
+// Rescue attaches in an hour, across the server. 0 means 6.
+inline auto rescueShardsPerHour() -> int
+{
+    struct Tag;
+    return tickMemo<Tag, int>([] {
+        const auto n = settingOr<uint32>("bots.RESCUE_SHARDS_PER_HOUR", 6);
+        return static_cast<int>(n == 0 ? 6 : n);
+    });
 }
 
 // JP bots' chat model on the router. Empty uses LLM_MODEL, and the request is unchanged.
@@ -1465,6 +1509,36 @@ inline auto sageBotsOn() -> bool
 inline auto sageBotsOnline() -> uint32
 {
     return std::clamp<uint32>(settingOr<uint32>("bots.SAGE_BOTS_ONLINE", 5), 4, 6);
+}
+
+// CRAFTER_BOTS: one master crafter per craft in Lower Jeuno. false: no row is flagged and nobody answers a shout.
+// FRESH_START does not force this on.
+inline auto crafterBotsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CRAFTER_BOTS", false); });
+}
+
+// While the crafters are on, materials for a shouted request are granted. false: the player trades them.
+// Default true. FRESH_START does not change it.
+inline auto crafterFree() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return crafterBotsOn() && settingOr<bool>("bots.CRAFTER_FREE", true); });
+}
+
+// FILLER_BOTS: a few WHM reserves in Lower Jeuno who fill a party that is short a healer.
+// false: no row is flagged and no party is offered one. FRESH_START does not force this on. Freetail leaves it off.
+inline auto fillerBotsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FILLER_BOTS", false); });
+}
+
+// How many fillers stay online. 1 to 8, default 4. They do not count toward MAX_ONLINE or MAP_CAP.
+inline auto fillerBotsOnline() -> uint32
+{
+    return filler::onlineWant(settingOr<uint32>("bots.FILLER_BOTS_ONLINE", 4));
 }
 
 // The placeholder linkshell every real player is given (server module player_linkshell.lua). Letters only.
@@ -1560,7 +1634,7 @@ inline constexpr uint8 kBstJob = 9;
 // Bots begin as new players. false leaves every path below as the individual keys set it.
 // On, it forces the player way: no creation at the pool level, no catch-up, no skill cap,
 // no granted spells or Corsair rolls, and the player-items, player-jobs, player-bags, subjob-quest,
-// pool-errands, limit-break, job-unlocks-ex, small-purse, and move switches below. It also forces NATURAL_MAGIC,
+// pool-errands, limit-break, job-unlocks-ex, small-purse, quest-trips, quest-groups and move switches below. It also forces NATURAL_MAGIC,
 // ENDGAME_WAKE and CROWD on. The card is bot_pool.card_*, copied once by fresh-start-reset.sql.
 inline auto freshStartOn() -> bool
 {
@@ -1591,6 +1665,16 @@ inline auto zonePresenceOn() -> bool
 inline auto poolErrandsOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.POOL_ERRANDS", false);
+}
+
+// S415 R52c HAREM_ERRANDS (default false; FRESH_START forces it on; needs POOL_ERRANDS and HAREM): a Vanadiel's Harem bot
+// (cohort 4) runs the pool errands (nation missions, job unlocks, Gobbiebag, the goal ladder's errands) while it is not
+// on a Harem hunt (haremHuntBusy), and drops the errand when one starts (haremErrandRecall). Off: Harem bots have no
+// errand runner, as before.
+inline auto haremErrandsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return poolErrandsOn() && haremOn() && (freshStartOn() || settingOr<bool>("bots.HAREM_ERRANDS", false)); });
 }
 
 // Six members of a cohort, at the duty's level, before that duty runs.
@@ -1866,8 +1950,28 @@ inline auto pullClockV2On() -> bool
     return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.PULL_CLOCK_V2", false); });
 }
 
+// S415 R53 (default false; read only with PARTY_LOCAL_FIRST on). On: a second wipe of one party in one zone within 60 min
+// marks that zone for the party for 3 h (pullcap::noteRepeatWipe); a party held over a low healer waits for 90% MP before
+// a pull; the link rule counts linkers along the pull's path, whatever way they face. Off: as before.
+inline auto wipeGuardOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.WIPE_GUARD", false); });
+}
+
+// WALKS2 A (default false; read only with PARTY_LOCAL_FIRST on). On: a bot member in another zone does not hold a
+// camped party's pull once 4 members stand at camp and one of them can heal (bot_party_ready.h farMemberFree). Off: the
+// 5-minute away hold per member, as before.
+inline auto pullWithoutFarOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.PULL_WITHOUT_FAR", false); });
+}
+
 // S415 R16 PARTY_LOCAL_FIRST: prune startHeadOut's apart tables and the drop holds / invite origins (once a minute).
 void prunePartyLocal(timer::time_point tick);
+// S415 R51e: drop expired farm route holds (R51d B), once a minute.
+void pruneFarmRouteHolds(timer::time_point now);
 
 // The clock bot_party_local.h's walk-trouble table and fight counter use.
 inline auto partyLocalMs(const timer::time_point tick) -> std::int64_t
@@ -1898,6 +2002,39 @@ inline auto moveHopMinutes() -> uint32
 {
     const auto minutes = settingOr<uint32>("bots.MOVE_HOP_MINUTES", 30);
     return minutes == 0 ? 1 : minutes;
+}
+
+// S415 R52 (1) QUEST_TRIPS (default false; FRESH_START forces it on): mission, bag and hourglass walks plan with
+// QUEST_TRIP_MINUTES (default 90) instead of MOVE_HOP_MINUTES, and their wall clock runs per zone leg (bot_quest_group.h).
+inline auto questTripsOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.QUEST_TRIPS", false);
+}
+inline auto questTripMinutes() -> uint32
+{
+    return settingOr<uint32>("bots.QUEST_TRIP_MINUTES", 90);
+}
+// S415 R52 (3) QUEST_GROUPS (default false; FRESH_START forces it on): a nation step too hard solo holds until the bot
+// levels or groups with bots gated on the same step (bot_quest_group.h, bot_mission.cpp questGroupTick).
+inline auto questGroupsOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.QUEST_GROUPS", false);
+}
+struct Bot;
+// True when questGroupTick would send at least one invite now. loadFoot false does not load a cold foot cache.
+auto questGroupWouldInvite(const Bot& bot, const CCharEntity* PChar, timer::time_point tick, bool loadFoot) -> bool;
+// Owner rule (Dec 8) UNBLOCK_GRANTS (default false; FRESH_START forces it on): a stuck errand may be warped or granted
+// what unblocks it, logged "bots: <name> warped to <zone> (unblock: <why>)" / "bots: <name> granted <thing> (unblock: <why>)".
+// S415 R52: an errand road over the cap travels; a farm step gated too hard solo for 2 h gets its item.
+inline auto unblockGrantsOn() -> bool
+{
+    return freshStartOn() || settingOr<bool>("bots.UNBLOCK_GRANTS", false);
+}
+// S415 R51d GATHER_INTENT (default false): a bot whose gathering tool was queued free or is being bought goes gathering
+// on its next activity pick (bot_unblock.h intentStep) instead of rolling seeking or farm.
+inline auto gatherIntentOn() -> bool
+{
+    return settingOr<bool>("bots.GATHER_INTENT", false);
 }
 
 // How many route searches may start on one think. Sized for about 550 bots, and cut off by the time wall.
@@ -2148,6 +2285,8 @@ struct PoolEntry
     uint8       cohort{}; // key_bot column: 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia
     uint8       nation{ 255 }; // chars.nation. 0 San d'Oria, 1 Bastok, 2 Windurst. 255 unknown
     bool        sage{};        // bot_pool.sage, read by flagSages only while SAGE_BOTS is on
+    uint8       crafter{};     // bot_pool.crafter, 1..8 woodworking..cooking. 0 is not a crafter. Read only while CRAFTER_BOTS is on
+    bool        filler{};      // bot_pool.filler, read by flagFillers only while FILLER_BOTS is on
 };
 
 // One true thing that happened to a bot. Newest last in the diary, at most 8.
@@ -2360,6 +2499,7 @@ struct FishTrip
     uint16            rodId{};      // the rod this trip last cast with; a break buys this one, or the next the level can use
     uint8             guideArea{};  // fishing_area.areaid, for the crowd cap
     uint8             guideNudges{}; // times the stand point moved off a real fisher
+    bool              arrived{};     // S415 R51c: reached the water once; until is then 15 min from there
 };
 
 // A crafting trip. phase: 0 walking to the guild, 1 a synth in flight, 2 between synths.
@@ -2376,6 +2516,7 @@ struct CraftTrip
     uint16            skillBefore{}; // tenths, so a skill-up is visible when the synth ends
     timer::time_point until{};
     timer::time_point next{};
+    bool              arrived{}; // S415 R51c: reached the stand point once; until is then 15 min from there
 };
 
 // One purchase on a shop trip. qty is how many to ask for, already capped to a stack.
@@ -2554,6 +2695,7 @@ struct MissionTrip
     bool              acted{};
     bool              looked{};
     bool              registered{}; // 0x05C has been sent for this entrance menu
+    bool              beadeauxIn{}; // S415 R52c: Bastok 3-1, this try has been in Beadeaux (a stale prevzone does not count)
     bool              bcnmLogged{}; // the win or loss line for this entry has been printed
     bool              farmNoted{};
     bool              rank{};          // crystal donation, not a mission step
@@ -2561,6 +2703,8 @@ struct MissionTrip
     bool              job{};           // a job-unlock quest, not a nation mission
     bool              subjob{};        // The Old Lady or Elder Memories, not a nation mission and not a job unlock
     bool              lb{};            // a limit break, not a nation mission and not a job unlock
+    bool              af{};            // an artifact quest, not a nation mission and not a job unlock
+    bool              afGather{};      // at a grouped pop: walk there, do not click or trade until the party is close
     bool              jobUpdate{};     // send 0x05B update before the event end
     bool              jobUpdated{};    // that update has been sent for the open event
     uint32            jobWin{};        // battlefield win option, when the script reads it
@@ -2692,7 +2836,9 @@ struct Bot
     uint32                      playerFollowDrop{};  // mob it was already fighting at that join; dropped once, then fights again
     timer::time_point           followStallAt{};     // cross-zone follow with no zone-line hop yet; the 60s walk fallback
     bool                        followFellBack{};    // that fallback already logged once for this join
-    uint8                       preparedLevel{}; // level its spells and gear were set for
+    uint8                       preparedLevel{}; // level its spells and gear were set for. GetMLevel, so a level sync moves it
+    uint8                       preparedJob{};   // last jobs.job[main] prepare saw. 0 until then. A level sync does not move it
+    uint8                       preparedJobId{}; // the main job preparedJob belongs to. A job change is not a level-up
     bool                        levelSeenSet{};  // the main job's level has been read on a tick; that first read is not a level-up
     uint8                       levelSeen{};     // last jobs.job level for levelJob, read on a tick
     uint8                       levelJob{};      // main job levelSeen belongs to
@@ -2721,10 +2867,18 @@ struct Bot
     bool                        goalMission{};   // appetite and level say the nation runner may take this tick
     bool                        goalMissionNoted{};
     bool                        goalBagNoted{};
+    // S415 R52 (3) QUEST_GROUPS: a nation step too hard solo (bot_quest_group.h). gateNeed 0: no gate.
+    uint8                       gateNeed{};      // level the step needs alone
+    uint8                       gateKind{};      // questgroup::GateKind
+    uint8                       gateNation{};
+    uint16                      gateFact{ 0xFFFF }; // factIndex of the gated step
+    timer::time_point           gateSince{};
+    timer::time_point           gateLookAt{};    // last group search
     GoalKind                    goalKind{ GoalKind::None };
     uint8                       goalJob{};       // level or unlock job the current goal names
     uint8                       goalAt{ 0xFF };  // index in goals. 0xFF when there is no current goal
     uint8                       goalLoggedAt{ 0xFF };
+    uint8                       goalSeenAt{ 0xFE }; // last index the goal-change line named. 0xFE has not been named
     uint8                       goalStyle{ 1 };  // play_style 0 casual, 1 regular, 2 hardcore. NULL reads as regular
     uint8                       goalAppetite{ 2 }; // 0 none, 1 some (1-1 through 1-3), 2 all
     position_t                  home{};          // where it logged in, for idle wandering
@@ -2745,7 +2899,10 @@ struct Bot
     std::vector<std::string>    invites;         // people to invite, one per tick: players who asked, or bots it's grouping with
     // S415 R26: /prcmd join requests that came in while this leader held its invites (zoning, or within 3 s of a zone-in):
     // asker char id and when it asked. Replayed one per tick through the join-request handling once the hold ends.
+    // Cleared when the asker stops, when this bot leaves or stops leading, and when the party is gone.
     std::vector<std::pair<uint32, timer::time_point>> heldJoins;
+    uint32 heldJoinParty{}; // party id at the last held-join look; 0 when that look was solo
+    bool   heldJoinLed{};   // leading at that look
     std::vector<std::string>    pearlFor;        // players who asked it for a linkpearl
     uint32                      entranceId{};    // the battlefield entrance the leader last opened, to follow them in by
     uint16                      entranceTargid{};
@@ -2795,6 +2952,27 @@ struct Bot
     bool                        subjobStarted{}; // the starts line has been printed
     bool                        subjobNoted{};   // the unlock line has been printed
     timer::time_point           subjobNext{};    // no new subjob check before this
+    timer::time_point           afNext{};        // no new artifact check before this, or the 5/10/20/40 backoff
+    uint8                       afJob{};         // the job whose start line was printed. 0 after the complete line
+    uint8                       afHoldJob{};     // the job afNext is waiting on. A different main job does not wait
+    uint8                       afParkJob{};     // Grok merge fix round (agy #12): another job's wait, kept while afNext serves this one
+    timer::time_point           afParkUntil{};   // that parked wait's end
+    bool                        afLadder{};      // the live clock is a 5/10/20/40 ladder wait. An hour or a death guard is not
+    bool                        afParkLadder{};  // the parked clock is a ladder wait
+    timer::time_point           afDeathUntil{};  // quest death guard for afDeathJob. A gate opening does not clear it
+    uint8                       afDeathJob{};    // the job that guard belongs to. 0: none
+    bool                        afGrouped{};     // this bot took a group artifact step in a quest party. A broken party then leaves
+    bool                        questGrouped{};  // this party took a gated nation step together. Stays set across a pause
+    uint16                      questGroupFact{ 0xFFFF }; // that step. Cleared when the party or the fact no longer matches
+    uint32                      questGroupParty{}; // party id the mark was taken in. A lead handover updates it; another party clears it
+    uint8                       afGateNeed{};    // artifact QUEST_GROUPS gate. Separate from gateNeed, so a nation walk is not held
+    uint16                      afGateFact{ 0xFFFF };
+    timer::time_point           afGateSince{};
+    timer::time_point           afGateLookAt{};
+    uint8                       afFails{};       // failed attempts on this artifact step, capped at 4
+    uint8                       afNote{};        // 1 real player, 2 party, 3 inventory full, 4 not free for errands. 0 once the walk resumes
+    uint16                      afStep{ 0xFFFF }; // step already logged
+    uint16                      afFailFact{};    // fact index the fail count belongs to
     uint8                       lbActive{};      // 1-10 while that limit break is the one being walked. 0 when none is
     uint8                       lbJob{};         // main job that break started on. A continued Maat trip uses this, not the job worn now
     uint8                       lbBlockLogged{}; // the break whose blocked line was printed for lbReason
@@ -2822,6 +3000,7 @@ struct Bot
     uint8                       bstCharmHold{};  // wearOwned skips this many passes so a charm piece stays on for the attempt
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
     bool                        poolSpread{};    // this login already applied the pool errand start delay
+    bool                        cohortGrace{};   // this login already waited one party pass before a nation trip
     uint8                       poolMission{ 255 }; // last mission id this pool bot logged; 255 has not been logged
     uint8                       poolMissionNation{ 255 }; // nation that id belongs to. 0 San d'Oria, 1 Bastok, 2 Windurst
     uint8                       missionFails{};   // failures of missionFailFact: wait 5, 10, 20, then 40 minutes
@@ -2858,6 +3037,9 @@ struct Bot
     uint16                      wantItem{};      // PLAYER_ITEMS: the item the current trip is after
     uint32                      wantRecipe{};    // PLAYER_ITEMS: the synth to run once its materials are held
     uint16                      wantTool{};      // PLAYER_ITEMS: a gathering tool to buy instead of granting
+    uint16                      freeTool{};      // S415 R51b: a gathering tool restock adds once (gil short or no vendor), then 0. R51c: the 6-h stamp is per charId (gFreeTools, bot_ai.cpp)
+    timer::time_point           gatherIntentUntil{}; // S415 R51d GATHER_INTENT: a tool was queued or is being bought; the next pick gathers
+    timer::time_point           gatherIntentArmed{}; // S415 R51e: when a vendor-trip intent was last armed (one per kGatherIntentFor)
     uint16                      wantNoted[kWantNoted]{}; // items already logged as having no source
     timer::time_point           wantNotedAt[kWantNoted]{};
     uint8                       prevFightJob{};  // main job before the last change, so a bot with no weapon can go back
@@ -2960,6 +3142,7 @@ struct Bot
     timer::time_point           wageUntil{};     // that answer, cached so the shop table is not walked every tick. Cleared when the earmark is
     timer::time_point           wageReadyUntil{}; // a full bag already passed wageSellReady. The vendor walk waits out one stagger
     timer::time_point           wageAttemptAt{};  // when that ready answer asked the wage to start. One window, then one window of the ordinary sell, then it resets
+    timer::time_point           wageSellHoldUntil{}; // a GIL_WAGE sell that earned nothing. Sells wait. A buy does not. A not-worth or worth scan does not clear it
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
     bool                        bazaarOffer{};   // the last fish, craft, or gather trip left something a bazaar can list
@@ -3066,10 +3249,32 @@ inline auto poolBot(const Bot& bot) -> bool
     return bot.cohort == 0;
 }
 
-// A pool bot who may walk missions, job unlocks, and Gobbiebag. Citizens stay in town.
+// S415 R52c (bot_harem.cpp): this Harem bot is on a Harem hunt, or due at one: its cohort's scheduled meet or run
+// (EVENT_SCHEDULE) that it attends, or a party led by a Harem bot (hunts, king camps and the meet's party all run there).
+auto haremHuntBusy(const Bot& bot) -> bool;
+
+// S415 R52c HAREM_ERRANDS: a Harem bot that has the pool's errand runners (busy or not). Its goal ladder does not note
+// "goal blocked" for them.
+inline auto haremErrandCohort(const Bot& bot) -> bool
+{
+    return haremErrandsOn() && bot.haremBot && !bot.citizen;
+}
+
+// S415 R52c HAREM_ERRANDS: a Harem bot free for errands now (no hunt on or due for it). formParties treats its errand like
+// a pool bot's (not seeded or invited into a Harem party while on it); a hunt makes it busy and the party takes it.
+inline auto haremErrandFree(const Bot& bot) -> bool
+{
+    return haremErrandCohort(bot) && !haremHuntBusy(bot);
+}
+
+auto crafterBot(const Bot& bot) -> bool; // CRAFTER_BOTS on and this bot is a crafter. Declared here so errands can see it.
+auto fillerBot(const Bot& bot) -> bool;   // FILLER_BOTS on and this bot is a filler. Declared here so errands can see it.
+
+// A pool bot who may walk missions, job unlocks, and Gobbiebag. Citizens and crafters stay in town.
+// S415 R52c HAREM_ERRANDS: a Harem bot too, while it is not on a Harem hunt.
 inline auto poolErrandBot(const Bot& bot) -> bool
 {
-    return poolErrandsOn() && poolBot(bot) && !bot.citizen;
+    return poolErrandsOn() && !bot.citizen && !crafterBot(bot) && !fillerBot(bot) && (poolBot(bot) || haremErrandFree(bot));
 }
 
 // The first errand this login waits, once. Later checks use the normal gap. False when there is nothing to wait.
@@ -3097,6 +3302,26 @@ inline auto poolStagger(Bot& bot, const timer::time_point tick) -> bool
     if (bot.bagNext < until)
     {
         bot.bagNext = until;
+    }
+    return true;
+}
+
+// formParties: one invite, or one new party. A cohort login waits this long before a nation trip.
+inline constexpr auto kGroupingInterval = std::chrono::seconds(4);
+
+// The first nation check this login waits one party pass. formParties runs before think on that
+// pass, so a session recruit row is open before the trip can be armed. Later checks use the normal gap.
+inline auto cohortLoginGrace(Bot& bot, const timer::time_point tick) -> bool
+{
+    if (!endgameBot(bot) || bot.cohortGrace)
+    {
+        return false;
+    }
+    bot.cohortGrace = true;
+    const auto until = tick + kGroupingInterval;
+    if (bot.missionNext < until)
+    {
+        bot.missionNext = until;
     }
     return true;
 }
@@ -3130,9 +3355,10 @@ struct PartyRecruit
     bool              atCamp{};
     bool              depart{}; // a player said to leave, or the average has outgrown the camp
     bool              farm{};   // an endgame farm party: formParties does not fill or disband it
-    bool              onTrip{}; // S415 R29: begun while the leader bot was on a mission trip (not a camp party's row)
+    bool              onTrip{}; // opened while a trip was set. The camp hold still applies. clearTripMarks clears it
     timer::time_point since{};
     timer::time_point nextInvite{};
+    uint32            dryHolder{}; // leader id the party's bound-dry rows are stored under; 0 until one is noted
 };
 
 // Medicines every bot carries, restocked like ammunition.
@@ -3297,6 +3523,60 @@ auto shellLeaderName(uint8 group) -> std::string; // 1 Keystone, 2 Yamato, 3 Fam
 auto sageFull(const Bot& bot) -> bool;           // a Sage at 75: a helper, kept out of pool parties and the party meet
 auto sageLoginPlace(const std::vector<Bot>& online, uint8 level) -> std::optional<Place>; // a city no other Sage stands in; empty below 75
 void noteSageChat(std::vector<Bot>& online);     // the players' linkshell and tells to a Sage. Taken lines leave bot.heard
+
+// One synth a crafter can run. Filled from synth_recipes (ResultName) when trade data loads.
+struct CraftMake
+{
+    uint32      id{};
+    uint16      result{};
+    uint16      crystal{};
+    uint16      ingredient[8]{};
+    uint8       need[8]{}; // Wood..Cook, the recipe's skill columns
+    uint8       main{};    // 0..7, the craft that owns the recipe
+    uint8       mainNeed{};
+    uint32      keyItem{};
+    std::string name; // ResultName, as the table stores it
+};
+
+// bot_crafter.cpp (CRAFTER_BOTS). Pool rows (key_bot 0) with bot_pool.crafter = 1..8.
+void flagCrafters(std::vector<PoolEntry>& pool);
+auto isCrafterChar(uint32 charId) -> bool;
+auto crafterLoginPlace(uint8 craft) -> std::optional<Place>; // craft is 1..8. Empty when Lower Jeuno is not on this map
+auto crafterKeepsTrade(const Bot& bot) -> bool;              // a hand-over is in the trade window; do not cancel it
+void crafterForget(Bot& bot);                                // logout: tell the waiting players and drop the queue
+void crafterSupply(Bot& bot, sol::state& lua, timer::time_point tick); // kit once, then materials for the active request
+void noteCrafterChat(std::vector<Bot>& online);              // shouts. A handled line leaves bot.heard
+void noteCrafterTrade(CCharEntity* PChar, CBasicPacket* packet); // the other side's trade slots, from the packets pushed to the crafter
+void crafterHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+
+// bot_filler.cpp (FILLER_BOTS). Pool rows (key_bot 0) with bot_pool.filler = 1. WHM at the level cap, Lower Jeuno.
+void flagFillers(std::vector<PoolEntry>& pool);
+auto isFillerChar(uint32 charId) -> bool;
+auto fillerLoginPlace(const std::vector<Bot>& online) -> std::optional<Place>;
+auto fillerInviteFrom(uint32 fillerId, uint32 fromId) -> bool; // the pending invite is the party this filler was called for
+auto fillerOnCall(uint32 fillerId) -> bool;                     // a party has already taken this filler
+auto fillerServing(uint32 leaderId) -> bool;                   // this leader's current party has a filler (not a mark left on an old leader)
+auto fillerUnsynced(const CBattleEntity* member) -> bool;     // a filler with no Level Sync effect: left out of level math
+auto memberBandLevel(const CBattleEntity* member) -> std::optional<int>; // nullopt for an unsynced filler
+auto fillerHeadingHome(uint32 charId) -> bool;                 // walking back to Lower Jeuno after a call
+auto fillerSyncedCall(const Bot& bot) -> bool;                 // on a call and Level Sync is on. Uses the bot's entity, not a zone scan
+auto fillerAnnounced(uint32 fillerId) -> bool;                 // the fills line was said: follow the leader, do not warp again
+void fillerRelease(std::vector<Bot>& online, Bot& bot, PacketSystem& packets, timer::time_point now); // end the call before a hand-off, while the party is still here
+// true when a filler is assigned, or one was just taken. false: none, or this party cannot take one.
+auto fillerConsider(Bot& leader, PacketSystem& packets, timer::time_point now, bool lowHealer, bool disbandingShort) -> bool;
+void fillerSupply(Bot& bot, sol::state& lua, timer::time_point tick); // WHM and level cap, once
+void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
+void fillerHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+void fillerForget(uint32 charId);
+void fillerHour(timer::time_point now, const std::vector<Bot>& online);
+
+// Recipes whose result name matches this folded phrase (articles already removed, plural stems allowed).
+auto craftMakesNamed(std::string_view phrase) -> std::vector<CraftMake>;
+// The same synth packet a craft trip sends, for this recipe id, when the materials are in the bag.
+auto crafterBeginSynth(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint32 recipeId) -> bool;
+// Quantity of this item the crafter is holding for players. A synth must not consume it.
+// The active paid job's own materials are not included: that synth is what they were traded for.
+auto crafterOwedQty(CCharEntity* PChar, uint16 itemId) -> uint32;
 
 // 0 pool, 1 Keystone, 2 Yamato, 3 Famiglia. A switch that is off makes that group look like the pool.
 inline auto poolCohort(const uint32 charId) -> uint8
@@ -3659,6 +3939,9 @@ auto haremRoomWaitOver(uint32 charId) -> bool;           // that wait has reache
 void haremClearRoom(uint32 charId);
 auto haremSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool attacked) -> bool;
 auto haremLeading(uint32 charId) -> bool; // this leader still has a field, HNM, or king hunt
+// S415 R52c HAREM_ERRANDS: a Harem bot whose hunt started drops its errand (mission, job, subjob, limit break, Gobbiebag),
+// logged once per hunt. Called each tick before the errand runners; cheap when the switch is off.
+void haremErrandRecall(Bot& bot, CCharEntity* PChar);
 auto haremFocus(uint32 charId) -> uint32;  // the NM this leader's hunt is aimed at, or 0. Does not change the hunt.
 
 // An active Harem HNM or king walk into `zone` that this character is on: their party or alliance
@@ -3749,20 +4032,57 @@ auto seekPlayerItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, uint16 
 auto itemHasPlayerSource(CCharEntity* PChar, uint16 itemId) -> bool;
 
 // bot_mission.cpp. True while the trip owns this tick. missionFinish claims a mission cutscene before finishEvent.
-auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+// nationRuns: the appetite gate (goalMissionRuns). A camp hold still drops a personal trip; it does not start one.
+// hold: this tick's leader-hold decision, computed once in think.
+auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool nationRuns,
+               const partyready::LeaderHoldView& hold) -> bool;
+// A leader of a forming or formed camp party holds a personal trip. realParty: a real player is in the party.
+// A cohort endgame event, a quest group, or a shared battlefield does not hold. A cohort camp does.
+// A pool party keeps the pool rules in a battlefield. This is the only writer of the hold memory, once per tick.
+auto leaderHoldView(const Bot& bot, CCharEntity* PChar, bool realParty, timer::time_point tick) -> partyready::LeaderHoldView;
+// Drop a questGrouped mark whose party or fact no longer matches, before the hold is computed.
+void settleQuestGroup(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+// Another member is still on this party: listed here, or still on the party id while they zone.
+auto partyMateAccounted(const CCharEntity* PChar, timer::time_point tick) -> bool;
+// The typed-trip drop line is once per bot per hold. Cleared when the hold is off.
+void clearLeaderDropLog(uint32 charId);
+// A new login. The previous session's hold must not stick when think did not see the logout.
+void forgetLeaderHold(uint32 charId);
 void dropMissionTrip(Bot& bot);   // a real player's party: end the nation or job trip and its walk
+void noteErrandDeath(Bot& bot, CCharEntity* PChar, timer::time_point tick); // S415 R52 (5): homepointing on an errand trip
+auto errandDeathZone(uint32 charId, xi::ZoneId zone, timer::time_point tick) -> bool; // S415 R52: 2+ errand deaths there in the last hour: no warp into it
 void dropHourglassErrand(Bot& bot); // same, for the vial or the hourglass purchase
 void dropBagErrand(Bot& bot);     // same, for the Gobbiebag walk
-auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
+namespace ms
+{
+struct Fact;
+}
+// AF_QUESTS. Messenger from Beyond, Ghosts of the Past, Sin Hunting, and the AF2 four
+// (Painful Memory, Dark Legacy, The Tenshodo Showdown, The Doorman). False drops a leftover trip.
+auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
+auto afFactIndex(const ms::Fact* fact) -> uint16;
+// The other NM of a two-NM artifact fight (Gavotvut / Barakbok). 0 when this mob is not one of those.
+auto afAlly(uint32 npc) -> uint32;
+// QUEST_GROUPS: a solo artifact fight that is too hard arms the artifact gate (afGate*), not the nation gate.
+void noteAfFightGate(Bot& bot, CCharEntity* PChar, uint16 fact, int nmLevel, timer::time_point tick);
+// Invites for an artifact gate. Called from onArtifact, so MISSIONS off still forms the party. It does not hold a nation walk.
+void artifactGroupTick(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+auto walkMissionFact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, const ms::Fact& fact) -> bool;
 // Chocobo's Wounds, once, when a route wanted a rental and this bot is level 20 or more. The quest script grants the licence.
-auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
 // Supply run for an outpost a route wanted and this nation owns. The overseer script sets the teleport bit.
 auto onOutpostSupply(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
 // The Old Lady or Elder Memories. True while the walk owns this tick. Job GB's planner calls this for goal step 2
 // from the start of think (bot_ai.cpp, the same arguments as onJobUnlock) and returns when this returns true.
 // think already calls it while SUBJOB_QUEST is on, so the quest runs without the planner.
-auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
-auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick) -> bool;
+auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
+auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
+// Once a minute per bot: log a quest or mission step, a finish, or a rank change. The hourly census is in here too.
+void noteQuestProgress(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+// Grok merge fix round (Claude #9): logout drops the bot's quest snapshot and last goal label; the next login re-baselines.
+void forgetQuestLog(uint32 charId);
+void forgetGoalSeen(uint32 charId); // bot_goals.cpp
 
 // bot_bst.cpp. BST_SOLO false: bstSoloer is false and the fight hooks do nothing.
 auto bstSoloer(const CCharEntity* PChar) -> bool; // BST main, level 30+, job unlocked, switch on
@@ -3785,6 +4105,7 @@ struct MissionFarmLook
 {
     bool        capped{};
     std::string tooHard;
+    int         hardLevel{}; // S415 R52: the lowest level among the refused droppers (0: none)
 };
 auto missionFarmSpot(CCharEntity* PChar, uint16 itemId, MissionFarmLook* look = nullptr) -> std::optional<MissionFarmSpot>;
 // The capped leg's check on the mob it is about to focus (the same checks as the pick). Not capped: true.
@@ -3841,7 +4162,7 @@ void disbandParty(Bot& bot, PacketSystem& packets); // leader breaks the party u
 auto partyHasRealPlayer(const CParty* PParty) -> bool;
 // Once per party: "bots: <leader>'s party keeps <player> (<why>)".
 void notePartyKeeps(CParty* PParty, const char* why);
-// A new login. An invite clock or a deferred lead handoff from the previous session does not carry over.
+// A new login. An invite clock, a deferred lead handoff, or a mission-trip hold from the previous session does not carry over.
 void forgetPartyHolds(uint32 charId);
 void sendAllianceInvite(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId); // 0x06E Kind Alliance, the same solicit as a party invite
 auto inspect(const Bot& bot) -> std::vector<std::string>;
@@ -3869,6 +4190,7 @@ void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
 void followStep(CCharEntity* PChar, timer::time_point tick); // walk the path already on the bot. No navmesh query
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
+void stand(CCharEntity* PChar); // drop the current path. Defined in bot_route.cpp. Do not name a local stand.
 // queried: a path query actually ran. deferred: the query waited. A follow memo is stamped only when queried.
 struct MoveTry
 {
@@ -3884,6 +4206,7 @@ auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate dec
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
+auto routeDropsParty(uint32 charId) -> bool;                   // that walk is a party route an instant hop should end (dropsPartyRoute)
 auto routeSearching(uint32 charId) -> bool;                     // a route search is still running for that walk
 auto routeMeetServed(uint32 charId) -> bool;                    // that search has had a plan slot at least once
 // S415 R5: the minute's route-plan share (bot_route.cpp). plannerWaited: route searches refused a plan slot (one per
@@ -3982,9 +4305,25 @@ void supplyCensus(timer::time_point tick);                               // the 
 // bot_shop.cpp — buy supplies before a fish or craft, and sell loot when the bag is nearly full.
 void loadShopData();
 auto shopForFishing(Bot& bot, CCharEntity* PChar, uint16 preferRod = 0, uint16 preferBait = 0) -> bool; // true when a buy trip started
+// S415 R51d (UNBLOCK_GRANTS): a usable rod and/or one stack of bait when the bot holds none and could not buy them,
+// once per 6 h per charId. True when the kit landed. Logs "bots: <name> granted <thing> (unblock: <why>)".
+// S415 R51e: a non-zero preferBait means the bot holds none of that bait and the trip needs exactly it (the guide):
+// that bait is granted or nothing is.
+auto grantFishingKit(Bot& bot, CCharEntity* PChar, uint16 preferRod, uint16 preferBait, const char* why) -> bool;
 // spendAtLeast, when not 0 and larger than the share, is the budget for this call (a bait buy may use the floor).
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, bool playerWant = false, bool ownGil = false, bool hereOnly = false, bool early = false, uint32 spendAtLeast = 0) -> bool;
 auto shopSells(uint16 itemId) -> bool; // an NPC in the shop table stocks it
+// BOT_FOOD, default off. Freetail leaves it off. Each entry returns before any food work while the switch is off.
+auto foodOn() -> bool;
+auto foodKept(CCharEntity* PChar, const CItem* PItem) -> bool; // about one stack of the food this job eats; false while the switch is off
+auto foodReserve(CCharEntity* PChar, uint16 id) -> uint32;      // how many of this id to leave; 0 when it is not that food
+auto holdsTableFood(CCharEntity* PChar) -> bool;
+auto eatBeforeFight(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool partyFight, bool huntPull, CBattleEntity* PThreat, timer::time_point tick) -> bool;
+void considerFoodGrant(Bot& bot, CCharEntity* PChar, timer::time_point tick);
+void noteFoodCensus(timer::time_point tick);
+void noteFoodBought(uint16 qty);
+void noteFoodSkipped();
+void noteFoodGrant();
 // Best vendor weapon for this job and level. prefer is the job's weapon skills, best first.
 // ownGil on shopForSupplies spends the bot's gil, not the shop reserve, for this urgent buy.
 // cap 0 uses the gil they may spend. A non-zero cap is the ceiling itself, so a caller can ask above the purse.
@@ -4306,6 +4645,11 @@ auto tableStayTier(const CCharEntity* PChar) -> std::optional<StayTier>;
 // S415 R21: the mark is the asking party's own only (its leader's row, and the marks its own bots carry).
 // S415 R22: a carried mark counts only when the leader it was set under leads this party or is still a member.
 auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer::time_point tick) -> std::int64_t;
+// S415 R53 (PARTY_LOCAL_FIRST): ms left on this bot's party's wipe mark for `zone` (its leader, the party average; 0: none),
+// for the wipe return. wipeMarkCampLeft: the same for the leader's own Pull zone, only on a bot-only camp (not a set_camp
+// order, a farm, a mission-trip stop, or a real player's party; 0 otherwise), for the camp drop.
+auto wipeMarkLeft(const CCharEntity* PChar, xi::ZoneId zone, timer::time_point tick) -> std::int64_t;
+auto wipeMarkCampLeft(const CCharEntity* PLeader, timer::time_point tick) -> std::int64_t;
 // S415 R36 (PARTY_LOCAL_FIRST): a partied bot died (killer: the mob that killed it, or null). bot_party_deaths.h.
 void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, timer::time_point tick);
 // S415 R36: the mob families this party may not pull or hunt in its zone now (2 deaths to it here in 15 min).
@@ -4326,8 +4670,8 @@ auto pullZoneIs(const CCharEntity* PChar, xi::ZoneId zone) -> bool; // the party
 auto hasPull(const CCharEntity* PChar) -> bool;                // the party has a Pull, whether or not anyone is pulling
 auto pullMadeOnTrip(const CCharEntity* PChar) -> bool;         // S415 R29: that Pull was made by autoCamp while the leader bot was on a mission trip
 void clearPullTripMark(uint32 leaderId);                      // S415 R30: that leader's trip ended (the Pull is a camp now)
-// S415 R30 (5): a bot with no mission trip: its Pull's madeOnTrip and its recruit row's onTrip are cleared (they stood
-// for the trip that made them; kept, a later trip would skip the camp-party hold for a party that really camped).
+// S415 R30 (5): a bot with no mission trip clears its Pull's madeOnTrip and its recruit row's onTrip.
+// A cohort party between steps keeps the marks. onTrip does not change the camp hold.
 void clearTripMarks(uint32 leaderId);
 auto autoCamp(CCharEntity* PLeader, bool withPlayer) -> bool;
 // Split: a party just logged in from a handoff into a camp zone. Logs as members land.
@@ -4477,6 +4821,12 @@ void clearPartyMeet(Bot& bot);
 void beginRecruit(CCharEntity* PLeader, timer::time_point now);
 void endRecruit(uint32 leaderId, timer::time_point now); // disband: the leader waits before starting another
 void dropRecruit(uint32 charId);                         // logout, no cooldown
+// The leader is about to leave or log out. Every other member is noted. takeLeadDryStay moves this leader's
+// dry camp rows once that leader is someone else. A member who is between zones is not in a zone list;
+// their accounts_parties.partyid is the new leader after SetLeader. dropIfUnmoved: the party change has
+// already been attempted, so a note that did not move is dropped. A note that could not be read is kept.
+void noteLeaderDryStay(const CCharEntity* PChar);
+void takeLeadDryStay(uint32 leaderId, bool dropIfUnmoved);
 auto leaderCooling(uint32 charId, timer::time_point now) -> bool;
 auto recruitLeaderIds() -> std::vector<uint32>;
 auto recruitByLeader(uint32 leaderId) -> PartyRecruit*;
@@ -4900,6 +5250,7 @@ auto pickSupport(uint32 hash, uint8 home, uint8 race) -> uint8;
 auto nextGearBuy(CCharEntity* PChar) -> uint16; // first planned piece it does not hold; the ammo slot is a separate bid
 void playerPlan(const Bot& bot, CCharEntity* PChar, uint16* out); // 16 slots. PLAYER_ITEMS applies skips and a no-ammo ranged weapon
 void prepare(Bot& bot, sol::state& lua);
+void teachSpells(CCharEntity* PChar);
 void equipLearnedBlue(Bot& bot, CCharEntity* PChar); // learned blue spells only, within set points and level
 void notePrepareRun(bool fromRegear, bool fromLevel, const char* why); // one prepare that just started
 void reportPrepareRuns();                                              // minute line, then the counters clear
@@ -4913,6 +5264,10 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool
 // A party idle in town buys a weapon from a vendor in that town. True when the caller should run the trip.
 auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 void grantGatherTool(Bot& bot, sol::state& lua); // the trip's tool, on the tick it is waiting, ahead of the routine clock
+// S415 R51c (PLAYER_ITEMS): the free gathering tool's 6-hour limit is kept by charId in bot_ai.cpp, so a login does not reset it.
+void noteFreeToolGiven(uint32 charId, timer::time_point tick); // restock, once the tool is in the bag
+auto gatherToolsHeld(CCharEntity* PChar, uint16 tool) -> int32; // PLAYER_ITEMS: main inventory only; off: getItemCount
+auto keepsGatherTool(CCharEntity* PChar, const CItem* PItem) -> bool; // PLAYER_ITEMS: this slot is within the tool keep cap
 void restock(Bot& bot, sol::state& lua, timer::time_point tick);
 void sortBags(Bot& bot, PacketSystem& packets, timer::time_point tick);
 auto freshStartJob(uint8 cardJob, uint8 race) -> uint8; // jobs 1-6, or the race default for an advanced card
@@ -5028,9 +5383,41 @@ auto pilotHoldsStay(const Bot& bot) -> bool;
 // Drop this bot's pilot state and any queued result. A later login starts clean.
 void pilotOnLogout(uint32 charId);
 
+// The pilot's worker also runs shard asks. kind 1 on that queue. A pilot result is never this.
+struct ShardReply
+{
+    bool        ok{};
+    std::string tool;
+    std::string args;
+    std::string reason;
+    int         status{};
+    uint32      epoch{};
+};
+
+void enqueueShardJob(uint32 charId, uint32 epoch, std::string body, std::string walk);
+// The worker reads the chronicle file named in walk and splices it into the ask. The tick does not.
+void shardSpliceWalk(std::string& body, const std::string& walk);
+auto takeShardReply(uint32 charId, uint32 epoch) -> std::optional<ShardReply>;
+void dropShardJobs(uint32 charId);
+
+// The step key the stuck hooks share, from the trip still on the bot. "step" when there is no trip.
+auto rescueStepKey(const Bot& bot) -> std::string;
+// SHARDS and RESCUE_SHARDS off: returns without recording. excluded: the step's switch leaves it unbuilt.
+void noteRescueStuck(Bot& bot, std::string step, std::string line, bool excluded);
+void shardThink(Bot& bot, PacketSystem& packets, timer::time_point tick);
+void shardOnChat(const Bot& bot, const Heard& heard);
+void shardOnLogout(Bot& bot);
+
+// The goal card's own done check (level reached, subjob bit, job open, genkai). False when PChar is null.
+auto goalStepDone(const CCharEntity* PChar, const GoalStep& step) -> bool;
+// A farm grant finished the step. missionNext reopens unless a quest death guard still holds it.
+void reopenMissionAfterGrant(Bot& bot, timer::time_point tick);
+
 // The existing camp choice, the head-out walk, and a gather trip. A reason is why it was refused.
 // Why think would refuse this accept. Null when the invite may be taken.
 auto pilotInviteBlock(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> const char*;
+// Why this bot cannot leave for a camp. Null when a hunt can start. The reason is a fixed literal.
+auto pilotMoveBlock(const Bot& bot, const CCharEntity* PChar) -> const char*;
 auto pilotCamp(Bot& bot, CCharEntity* PChar, timer::time_point tick, uint8 asked) -> const char*;
 // Keep a pilot walk or solo activity running until the lease ends.
 void pilotStretch(Bot& bot, CCharEntity* PChar, timer::time_point until);

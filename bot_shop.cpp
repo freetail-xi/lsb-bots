@@ -12,6 +12,9 @@
 #include "bot_meet.h"
 #include "bot_route.h"
 #include "bot_wage.h"
+#include "bot_trip_time.h"
+#include "bot_unblock.h"
+#include "bot_food.h"
 #include "bot_idle_party.h"
 #include "bot_shops_data.h"
 
@@ -34,6 +37,8 @@
 #include "map/items.h"
 #include "map/items/item.h"
 #include "map/items/item_weapon.h"
+#include "map/items/transactions/item_claim.h"
+#include "map/status_effect_container.h"
 #include "map/spell.h"
 #include "map/packet_system.h"
 #include "map/packets/c2s/0x01a_action.h"
@@ -55,6 +60,7 @@
 #include "map/zone.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -686,11 +692,20 @@ auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
         return true;
     }
     const auto id = PItem->getID();
+    if (foodKept(PChar, PItem))
+    {
+        return true;
+    }
     if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == 18731 || id == static_cast<uint16>(ITEMID::SHIHEI))
     {
         return true;
     }
     if (tradeKept(id) || wageKeepsCraft(bot, PChar, PItem) || id == bot.wantedItem || id == bot.farmItem)
+    {
+        return true;
+    }
+    // S415 R51: a gathering tool bought before the walk is not junk. R51c: up to kGatherToolKeep of each.
+    if (keepsGatherTool(PChar, PItem))
     {
         return true;
     }
@@ -1256,6 +1271,15 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         }
         ShowInfoFmt("bots: {} buys {} {} from {} at {} for {}g", bot.name, qty, itemLabel(line.item), prettyName(trip.npcName),
                     zoneLabel(PChar->getZone()), cost);
+        if (foodReserve(PChar, line.item) != 0)
+        {
+            noteFoodBought(qty);
+        }
+        // S415 R51c: the tool buyGatherTool set out for ("heads to buy a <tool>"), now actually bought.
+        if (line.item == bot.wantTool && triptime::isGatherTool(line.item))
+        {
+            ShowInfoFmt("bots: {} buys a {} before gathering ({}g)", bot.name, triptime::gatherToolName(line.item), cost);
+        }
         // Cure, Dia, Banish, and the six elementals. Read within a minute; a five-minute skip used to outlast the bag.
         switch (line.item)
         {
@@ -1624,6 +1648,31 @@ void releaseShop(Bot& bot, const char* why)
     {
         waitEarly(bot, timer::now(), started ? std::chrono::minutes(5) : std::chrono::minutes(1));
     }
+    // A GIL_WAGE sell that earned nothing would start again on the next stagger. The wait is
+    // wageSellHoldUntil. shopSellAfter stays the "not worth it" clock. This does not move it,
+    // so the scan stamp stays and a later worth scan can still clear that wait.
+    if (bot.shop)
+    {
+        WageSellFail fail;
+        fail.wage    = bot.shop->wage;
+        fail.selling = bot.shop->selling;
+        fail.started = started;
+        fail.earned  = bot.shop->earned;
+        fail.fundMet = fundMet;
+        const auto plan = releaseHoldPlan(fail);
+        if (plan.holdMin > 0)
+        {
+            const auto until = timer::now() + std::chrono::minutes(plan.holdMin);
+            if (bot.wageSellHoldUntil < until)
+            {
+                bot.wageSellHoldUntil = until;
+            }
+        }
+        if (plan.clearScan)
+        {
+            bot.shopSellScan = {};
+        }
+    }
     bot.shop = std::nullopt;
     if (fundMet)
     {
@@ -1847,6 +1896,206 @@ auto vendorRankSig(const CCharEntity* PChar) -> VendorRankSeen
 }
 } // namespace
 
+namespace
+{
+
+struct FoodPick
+{
+    uint16 id{};
+    bool   unaffordable{};
+};
+
+// One note per bot per five minutes, so a supply pass that tries several shelves counts once.
+void noteFoodUnaffordable(const Bot& bot)
+{
+    static std::unordered_map<uint32, timer::time_point> next;
+    const auto now = timer::now();
+    auto&      at  = next[bot.charId];
+    if (at != timer::time_point{} && now < at)
+    {
+        return;
+    }
+    at = now + std::chrono::minutes(5);
+    noteFoodSkipped();
+}
+
+auto foodForTrip(CCharEntity* PChar, const uint32 share) -> FoodPick
+{
+    FoodPick out;
+    if (!foodOn() || PChar == nullptr || holdsTableFood(PChar))
+    {
+        return out;
+    }
+    const auto role  = food::roleOf(static_cast<uint8>(PChar->GetMJob()));
+    const auto level = static_cast<uint8>(PChar->GetMLevel());
+    std::array<food::Food, 8> sold{};
+    std::size_t               n = 0;
+    for (const auto& row : food::foodsFor(role))
+    {
+        if (!shopSells(row.id) || n >= sold.size())
+        {
+            continue;
+        }
+        sold[n] = row;
+        ++n;
+    }
+    if (n == 0)
+    {
+        return out;
+    }
+    const auto pick = food::pickBuy(std::span<const food::Food>(sold.data(), n), level, share);
+    if (pick.id == 0)
+    {
+        out.unaffordable = true;
+        return out;
+    }
+    out.id = pick.id;
+    return out;
+}
+
+// The best food this counter actually sells, priced the way the buy will charge. 0 when it sells none the share can pay.
+auto foodThisVendor(CCharEntity* PChar, const shops::Vendor& vendor, const uint32 share) -> uint16
+{
+    if (!foodOn() || PChar == nullptr || holdsTableFood(PChar) || !openNow(vendor))
+    {
+        return 0;
+    }
+    const auto role  = food::roleOf(static_cast<uint8>(PChar->GetMJob()));
+    const auto level = static_cast<uint8>(PChar->GetMLevel());
+    std::array<food::Food, 8> here{};
+    std::size_t               n = 0;
+    for (const auto& item : food::foodsFor(role))
+    {
+        const auto* offer = offerOn(vendor, item.id);
+        if (offer == nullptr || !rankOk(PChar, *offer) || offer->price == 0 || n >= here.size())
+        {
+            continue;
+        }
+        auto priced = item;
+        priced.price = nationBuyPrice(PChar, vendor, offer->price);
+        here[n]      = priced;
+        ++n;
+    }
+    if (n == 0)
+    {
+        return 0;
+    }
+    return food::pickBuy(std::span<const food::Food>(here.data(), n), level, share).id;
+}
+
+// A food NPC in another zone must not steal a supply trip. The same counter, or an equal-or-cheaper
+// one in this zone that still sells every line this trip would buy, may. The food is paid from what remains.
+auto foodSameZone(CCharEntity* PChar, const int chosen, const std::vector<ShopBuy>& wants, const uint32 share) -> int
+{
+    if (PChar == nullptr || chosen < 0)
+    {
+        return chosen;
+    }
+    const auto  zone      = static_cast<uint16>(PChar->getZone());
+    const auto& chosenRow = shops::kVendors[static_cast<uint16>(chosen)];
+    if (chosenRow.zone != zone)
+    {
+        return chosen;
+    }
+
+    struct Bought
+    {
+        uint16 item{};
+        uint16 qty{};
+        uint32 pay{};
+    };
+    constexpr auto kTripLines = sizeof(ShopTrip::line) / sizeof(ShopTrip::line[0]);
+    std::array<Bought, kTripLines> bought{};
+    std::size_t                                    nBought = 0;
+    uint32                                         left    = share;
+    for (const auto& want : wants)
+    {
+        if (nBought >= bought.size())
+        {
+            break;
+        }
+        const auto* had = offerOn(chosenRow, want.item);
+        if (had == nullptr || !rankOk(PChar, *had) || had->price == 0)
+        {
+            continue;
+        }
+        const auto pay = nationBuyPrice(PChar, chosenRow, had->price);
+        if (pay == 0 || pay > left)
+        {
+            continue;
+        }
+        auto qty = want.qty;
+        const auto affordable = static_cast<uint16>(left / pay);
+        if (qty > affordable)
+        {
+            qty = affordable;
+        }
+        if (qty == 0)
+        {
+            continue;
+        }
+        bought[nBought] = Bought{ want.item, qty, pay };
+        ++nBought;
+        left -= static_cast<uint32>(static_cast<uint64>(pay) * qty);
+    }
+    if (nBought == 0)
+    {
+        return chosen;
+    }
+
+    int  best    = -1;
+    int  nearest = 0;
+    bool found   = false;
+    for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
+    {
+        const auto& row = shops::kVendors[vendor];
+        if (row.zone != zone || pastShop(row.zone) || vendorUnreached(PChar, row) || !openNow(row))
+        {
+            continue;
+        }
+        std::array<food::ZoneLine, kTripLines> lines{};
+        bool                                                   priced = true;
+        for (std::size_t i = 0; i < nBought; ++i)
+        {
+            const auto* offer = offerOn(row, bought[i].item);
+            uint32      other = 0;
+            if (offer != nullptr && rankOk(PChar, *offer) && offer->price != 0)
+            {
+                other = nationBuyPrice(PChar, row, offer->price);
+            }
+            if (other == 0 || other > bought[i].pay)
+            {
+                priced = false;
+                break;
+            }
+            lines[i] = food::ZoneLine{ bought[i].pay, other, bought[i].qty };
+        }
+        if (!priced)
+        {
+            continue;
+        }
+        const auto remain = food::sameZoneLeft(std::span<const food::ZoneLine>(lines.data(), nBought), share);
+        if (!remain.has_value() || foodThisVendor(PChar, row, *remain) == 0)
+        {
+            continue;
+        }
+        const auto score = vendorScore(PChar, row);
+        if (!found || score < nearest)
+        {
+            found   = true;
+            best    = static_cast<int>(vendor);
+            nearest = score;
+        }
+    }
+    if (!found)
+    {
+        return chosen;
+    }
+    return best;
+}
+
+} // namespace
+
 auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& wants, uint16& unsold, const bool playerWant, const bool ownGil, const bool hereOnly, const bool early, const uint32 spendAtLeast) -> bool
 {
     unsold = 0;
@@ -1886,9 +2135,19 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     {
         budget = std::min(gilOf(PChar), spendAtLeast);
     }
+    // The share, not a raised bait or tool budget, and not an own-gil or early buy.
+    const bool shareTrip = !ownGil && !early && spendAtLeast == 0;
     if (budget == 0)
     {
         noteNoGil(bot);
+        if (shareTrip)
+        {
+            const auto food = foodForTrip(PChar, budget);
+            if (food.unaffordable)
+            {
+                noteFoodUnaffordable(bot);
+            }
+        }
         return false;
     }
 
@@ -2061,6 +2320,19 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         }
     }
 
+    if (shareTrip && best >= 0)
+    {
+        const auto food = foodForTrip(PChar, budget);
+        if (food.unaffordable)
+        {
+            noteFoodUnaffordable(bot);
+        }
+        else if (food.id != 0)
+        {
+            best = foodSameZone(PChar, best, wants, budget);
+        }
+    }
+
     if (best < 0)
     {
         if (anyClosed && nobody.empty())
@@ -2172,6 +2444,42 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         }
         trip.line[trip.count++] = ShopBuy{ want.item, qty };
         left -= static_cast<uint32>(static_cast<uint64>(pay) * qty);
+    }
+    if (shareTrip && trip.count > 0 && trip.count < std::size(trip.line))
+    {
+        const auto foodId = foodThisVendor(PChar, row, left);
+        if (foodId != 0)
+        {
+            bool listed = false;
+            for (uint8 slot = 0; slot < trip.count; ++slot)
+            {
+                if (trip.line[slot].item == foodId)
+                {
+                    listed = true;
+                }
+            }
+            if (!listed)
+            {
+                const auto* offer = offerOn(row, foodId);
+                uint32      pay   = 0;
+                if (offer != nullptr)
+                {
+                    pay = nationBuyPrice(PChar, row, offer->price);
+                }
+                if (offer != nullptr && rankOk(PChar, *offer) && offer->price != 0 && pay != 0 && pay <= left)
+                {
+                    const auto stack = food::stackOf(foodId);
+                    const auto qty   = food::buyQty(pay, left, stack);
+                    const auto room  = static_cast<uint16>(std::size(trip.line) - trip.count);
+                    const auto lines = food::foodLines(stack, qty, room);
+                    for (uint16 i = 0; i < lines.count; ++i)
+                    {
+                        trip.line[trip.count++] = ShopBuy{ foodId, lines.each };
+                    }
+                    left -= static_cast<uint32>(static_cast<uint64>(pay) * lines.each * lines.count);
+                }
+            }
+        }
     }
     if (trip.count == 0)
     {
@@ -3616,7 +3924,17 @@ auto surplusValue(const Bot& bot, CCharEntity* PChar) -> uint32
 // Sell loot and crystals until the purse can pay `need`, even when the bag is not full.
 auto fundCoreSell(Bot& bot, CCharEntity* PChar, const uint32 need, const uint16 item, const bool here, const timer::time_point tick) -> bool
 {
-    if (PChar == nullptr || need == 0 || sellableSlots(bot, PChar) < 1)
+    if (PChar == nullptr || need == 0)
+    {
+        return false;
+    }
+    // shopSmallPurse sells through here. A purchase does not. The hold blocks the sell only,
+    // and the bag is not scanned while it runs.
+    if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false))
+    {
+        return false;
+    }
+    if (sellableSlots(bot, PChar) < 1)
     {
         return false;
     }
@@ -3699,6 +4017,10 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     {
         return false;
     }
+    // A failed wage sell. fundCoreSell also refuses. Skipping the sell here, and not arming
+    // earlyBuyAt for that skip, leaves a purchase free to start on this tick or the next.
+    const bool sellHeld = wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false);
+    bool       skippedSell = false;
     clearStaleCoreFund(bot, PChar, tick);
     // A party stays in the town it is idle in. Walking it to another zone would leave the party.
     const bool here = PChar->PParty != nullptr;
@@ -3769,7 +4091,12 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         }
         // Gil from a crystal or a drop, then the buy. One stack is enough to start when GIL_WAGE is off.
         // On, the pile has to be a share of the price before the walk. The trip stops once it covers the scroll.
-        if (core.price > 0 && fundCoreSell(bot, PChar, core.price, core.item, here, tick))
+        // sellHeld: do not start that sell, and do not treat the skip as a failed buy.
+        if (core.price > 0 && sellHeld)
+        {
+            skippedSell = true;
+        }
+        else if (core.price > 0 && fundCoreSell(bot, PChar, core.price, core.item, here, tick))
         {
             if (PSpell != nullptr)
             {
@@ -3826,14 +4153,20 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     if (bot.coreFundItem != 0)
     {
-        waitEarly(bot, tick, std::chrono::minutes(1));
+        if (!skippedSell)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+        }
         return false;
     }
 
     // The scroll is still owed. Armour would spend the gil the fund sell is waiting on.
     if (oweCore && holdsMainWeapon(PChar))
     {
-        waitEarly(bot, tick, std::chrono::minutes(1));
+        if (!skippedSell)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+        }
         return false;
     }
 
@@ -3874,7 +4207,11 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     if (item == 0 && gilWageOn() && poor && !focus && !oweCore)
     {
         const auto gap = unpaidBronze(PChar, here);
-        if (gap.item != 0 && fundCoreSell(bot, PChar, gap.price, gap.item, here, tick))
+        if (gap.item != 0 && sellHeld)
+        {
+            skippedSell = true;
+        }
+        else if (gap.item != 0 && fundCoreSell(bot, PChar, gap.price, gap.item, here, tick))
         {
             stretchForeignTrip(bot, PChar, tick);
             return true;
@@ -3882,7 +4219,10 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
     if (item == 0)
     {
-        waitEarly(bot, tick, std::chrono::minutes(1));
+        if (!skippedSell)
+        {
+            waitEarly(bot, tick, std::chrono::minutes(1));
+        }
         return false;
     }
 
@@ -3907,7 +4247,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
 
 auto playerHelpRole(const Bot& bot) -> bool
 {
-    if (sageBot(bot) || isSageChar(bot.charId) || huntHelpActive(bot.charId) || bot.helpMob != 0)
+    if (sageBot(bot) || isSageChar(bot.charId) || crafterBot(bot) || fillerBot(bot) || huntHelpActive(bot.charId) || bot.helpMob != 0)
     {
         return true;
     }
@@ -4067,6 +4407,11 @@ auto startCorePartyTrip(Bot& bot, CCharEntity* PChar, const timer::time_point ti
             return false;
         }
     }
+    else if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false))
+    {
+        // The sell waits. Do not arm earlyBuyAt, or the scroll buy waits with it.
+        return false;
+    }
     else if (!fundCoreSell(bot, PChar, core.price, core.item, false, tick))
     {
         waitEarly(bot, tick, std::chrono::minutes(1));
@@ -4205,14 +4550,41 @@ auto replacementRod(CCharEntity* PChar, const uint16 broken) -> uint16
     return bestId;
 }
 
+// S415 R51: why shopForFishing bought nothing, once per bot per reason per 30 minutes. 240 "has no usable rod or
+// bait" lines in 16 h could not be told apart.
+static void noteFishShop(Bot& bot, const uint32 reason, const std::string_view why, const uint32 price = 0)
+{
+    if (!throttle(bot, 0xB2200u, reason, std::chrono::minutes(30), timer::now()))
+    {
+        return;
+    }
+    if (auto* PChar = bot.entity(); price != 0 && PChar != nullptr)
+    {
+        ShowInfoFmt("bots: {} skips the fishing shop: {} (price {}, gil {})", bot.name, why, price, gilOf(PChar));
+        return;
+    }
+    ShowInfoFmt("bots: {} skips the fishing shop: {}", bot.name, why);
+}
+
 auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait) -> bool
 {
-    if (shutOut(bot))
+    if (PChar == nullptr)
     {
         return false;
     }
-    if (!shoppingOn() || PChar == nullptr || bot.shop)
+    if (shutOut(bot))
     {
+        noteFishShop(bot, 1, "shut out");
+        return false;
+    }
+    if (!shoppingOn())
+    {
+        noteFishShop(bot, 2, "SHOPPING off");
+        return false;
+    }
+    if (bot.shop)
+    {
+        noteFishShop(bot, 3, "already on a shop trip");
         return false;
     }
     const auto level = PChar->GetMLevel();
@@ -4269,15 +4641,18 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
 
     std::vector<ShopBuy> wants;
     // A spare usable rod is enough. The broken id is gone, and that used to buy another anyway.
-    if (!holdingFishing(PChar, true))
+    const bool holdsRod = holdingFishing(PChar, true);
+    uint16     rod      = 0;
+    if (!holdsRod)
     {
-        uint16 rod = 0;
         if (preferRod != 0)
         {
             // Same rod when a vendor sells it. Otherwise the cheapest this purse can cover.
             rod = replacementRod(PChar, preferRod);
         }
-        else
+        // S415 R51: replacementRod is capped by the 30% share. A purse the share cannot cover still tries the
+        // cheapest rod; the gil above the floor decides below.
+        if (rod == 0)
         {
             rod = cheapestFishing(PChar, true);
             if (rod == 0 && fishingPiece(kWillowRod, level, true))
@@ -4312,8 +4687,16 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
             wants.push_back(ShopBuy{ bait, qty });
         }
     }
+    // S415 R51c: ahead of the stocked check. A rodless bot with a stack of bait and no rod for its level had an
+    // empty list and logged "rod and bait stocked".
+    if (!holdsRod && rod == 0)
+    {
+        noteFishShop(bot, 5, "no rod for this level in reach");
+        return false;
+    }
     if (wants.empty())
     {
+        noteFishShop(bot, 4, "rod and bait stocked");
         return false;
     }
     // The share of the gil left after the early buy can be less than one lugworm. This trip may spend the floor.
@@ -4326,8 +4709,222 @@ auto shopForFishing(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const 
             atLeast = floor;
         }
     }
+    // S415 R51: a bot with no rod bought bait alone when the share could not cover the rod (Willow 71-360 gil
+    // needs 240+ gil at 30%), and still had no rod. The rod must fit the gil above SHOP_GIL_FLOOR; then the
+    // trip may spend the rod plus the bait, up to that gil. It does not fit: nothing is bought.
+    if (!holdsRod)
+    {
+        uint32 rodPrice = 0;
+        uint16 rodZone  = 0;
+        if (!supplyShelf(PChar, rod, rodPrice, rodZone))
+        {
+            noteFishShop(bot, 6, "no open rod vendor in reach");
+            return false;
+        }
+        uint32 baitCost = 0;
+        for (const auto& want : wants)
+        {
+            uint32 price = 0;
+            uint16 zone  = 0;
+            if (want.item != rod && supplyShelf(PChar, want.item, price, zone))
+            {
+                baitCost += price * want.qty;
+            }
+        }
+        const auto gil   = gilOf(PChar);
+        const auto floor = shopGilFloor();
+        const auto spend = triptime::firstRodSpend(false, rodPrice, baitCost, gil > floor ? gil - floor : 0, atLeast);
+        if (!spend.fits)
+        {
+            noteFishShop(bot, 7, "rod too dear", rodPrice);
+            return false;
+        }
+        atLeast = spend.atLeast;
+    }
     uint16 unsold = 0;
-    return shopForSupplies(bot, PChar, wants, unsold, false, false, false, false, atLeast);
+    if (!shopForSupplies(bot, PChar, wants, unsold, false, false, false, false, atLeast))
+    {
+        noteFishShop(bot, 8, "vendor trip refused (see 'skips shopping')");
+        return false;
+    }
+    return true;
+}
+
+// S415 R51d (D, UNBLOCK_GRANTS, owner rule Dec 8): 61 "has no usable rod or bait" lines on 41.5.33, 59 of them "rod too
+// dear" (rods 73-1287 gil, bot gil median 122), 0 fish. A bot that holds no usable rod in the bag or the ranged slot,
+// or no bait, and could not buy them, gets a rod (the guide's, else the cheapest sold, else Willow) and/or one stack of
+// bait (the guide's, else the cheapest sold, else Lugworm), at most once per 6 h per charId. True when it landed.
+auto grantFishingKit(Bot& bot, CCharEntity* PChar, const uint16 preferRod, const uint16 preferBait, const char* why) -> bool
+{
+    static unblock::GrantLedger<timer::time_point> grants;
+    const auto                                     now = timer::now();
+    if (!unblockGrantsOn() || PChar == nullptr || PChar->loc.zone == nullptr || !grants.due(PChar->id, unblock::GrantKind::FishingKit, now))
+    {
+        return false;
+    }
+    const auto level = PChar->GetMLevel();
+    // S415 R51e: a named bait (the guide passes it only when the bot holds none of it) is the bait need, whatever other
+    // bait the bot holds, and only that bait is granted (unblock::kitBait).
+    const auto need  = unblock::fishingKitNeed(holdingFishing(PChar, true), preferBait != 0 || !holdingFishing(PChar, false) ? 0u : 1u);
+    uint16     rod   = 0;
+    uint16     bait  = 0;
+    if (need.rod)
+    {
+        rod = fishingPiece(preferRod, level, true) ? preferRod : cheapestFishing(PChar, true);
+        rod = rod != 0 ? rod : (fishingPiece(kWillowRod, level, true) ? kWillowRod : 0);
+    }
+    if (need.bait)
+    {
+        uint16 fallback = 0;
+        if (preferBait == 0)
+        {
+            fallback = cheapestFishing(PChar, false);
+            fallback = fallback != 0 ? fallback : (fishingPiece(kLugworm, level, false) ? kLugworm : 0);
+        }
+        bait = unblock::kitBait(preferBait, fishingPiece(preferBait, level, false), fallback);
+    }
+    if ((need.rod && rod == 0) || (need.bait && bait == 0) || (rod == 0 && bait == 0))
+    {
+        return false;
+    }
+    auto* PInv = PChar->getStorage(xi::Container::Inventory);
+    if (PInv == nullptr || PInv->GetFreeSlotsCount() < (rod != 0 ? 1u : 0u) + (bait != 0 ? 1u : 0u))
+    {
+        return false;
+    }
+    // A rod the evidence counted in another container (35 of 51 bots): the check reads the bag and the ranged slot only.
+    const bool elsewhere = rod != 0 && charutils::getItemCount(PChar, rod) > 0;
+    // S415 R51e: one stack of it (a lure: 1).
+    const auto* PBaitRow = bait != 0 ? xi::items::lookup(bait) : nullptr;
+    const auto  baitQty  = unblock::kitBaitQty(PBaitRow != nullptr ? PBaitRow->getStackSize() : 1u);
+    auto       claim     = ItemClaimTransaction::start(PChar);
+    bool       ok        = claim != nullptr;
+    ok = ok && (rod == 0 || claim->give(xi::Container::Inventory, rod, 1, Silence::Yes).has_value());
+    ok = ok && (bait == 0 || claim->give(xi::Container::Inventory, bait, baitQty, Silence::Yes).has_value());
+    if (!ok || !claim->commit())
+    {
+        return false;
+    }
+    grants.stamp(PChar->id, unblock::GrantKind::FishingKit, now);
+    std::string what;
+    if (rod != 0)
+    {
+        what = itemLabel(rod);
+    }
+    if (bait != 0)
+    {
+        what += fmt::format("{}{} x{}", what.empty() ? "" : " and ", itemLabel(bait), baitQty);
+    }
+    ShowInfoFmt("bots: {} granted {} (unblock: {}{}, gil {})", bot.name, what, why != nullptr ? why : "no rod or bait",
+                elsewhere ? "; holds that rod outside the bag" : "", gilOf(PChar));
+    return true;
+}
+
+// UNBLOCK_GRANTS only. A party bot with no table food and no share that buys one, for 2 hours, once per 6 hours.
+void considerFoodGrant(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!foodOn() || !unblockGrantsOn() || PChar == nullptr || PChar->PAI == nullptr)
+    {
+        return;
+    }
+
+    static std::unordered_map<uint32, timer::time_point>                        nextLook;
+    static std::unordered_map<uint32, std::pair<uint32, timer::time_point>>     dry;
+    static food::GrantLedger<timer::time_point>                                 ledger;
+
+    auto& next = nextLook[bot.charId];
+    if (next != timer::time_point{} && tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::seconds(10);
+
+    const auto inParty = PChar->PParty != nullptr;
+    const auto hasFood = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Food);
+    if (!inParty || hasFood || PChar->isDead() || holdsTableFood(PChar))
+    {
+        dry.erase(bot.charId);
+        return;
+    }
+    if (charZoning(PChar) || PChar->isInEvent())
+    {
+        return;
+    }
+
+    const auto partyId = static_cast<uint32>(PChar->PParty->GetPartyID());
+    const auto role    = food::roleOf(static_cast<uint8>(PChar->GetMJob()));
+    const auto level   = static_cast<uint8>(PChar->GetMLevel());
+    std::array<food::Food, 8> sold{};
+    std::size_t               n = 0;
+    for (const auto& item : food::foodsFor(role))
+    {
+        if (!shopSells(item.id) || n >= sold.size())
+        {
+            continue;
+        }
+        sold[n] = item;
+        ++n;
+    }
+    if (n == 0)
+    {
+        dry.erase(bot.charId);
+        return;
+    }
+    const auto rows   = std::span<const food::Food>(sold.data(), n);
+    const auto afford = food::pickBuy(rows, level, budgetOf(PChar));
+    // The two hours are time they could not pay, not time they merely held no food.
+    if (afford.id != 0)
+    {
+        dry.erase(bot.charId);
+        return;
+    }
+    auto& row = dry[bot.charId];
+    if (row.second == timer::time_point{} || row.first != partyId)
+    {
+        row.first  = partyId;
+        row.second = tick;
+        return;
+    }
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(tick - row.second).count();
+    food::GrantFacts facts;
+    facts.grantsOn        = unblockGrantsOn();
+    facts.inParty         = true;
+    facts.hasFood         = false;
+    facts.holdsFood       = false;
+    facts.canAfford       = false;
+    facts.drySeconds      = secs;
+    facts.grantedRecently = !ledger.due(bot.charId, tick);
+    if (!food::shouldGrant(facts))
+    {
+        return;
+    }
+    const auto give = food::grantOf(rows, level);
+    if (give.id == 0 || give.qty == 0)
+    {
+        return;
+    }
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
+    {
+        return;
+    }
+    auto claim = ItemClaimTransaction::start(PChar);
+    if (claim == nullptr)
+    {
+        return;
+    }
+    if (!claim->give(xi::Container::Inventory, give.id, give.qty, Silence::Yes).has_value())
+    {
+        return;
+    }
+    if (!claim->commit())
+    {
+        return;
+    }
+    ledger.stamp(bot.charId, tick);
+    dry.erase(bot.charId);
+    noteFoodGrant();
+    ShowInfoFmt("bots: {} granted {} x{} (unblock: food)", bot.name, itemLabel(give.id), give.qty);
 }
 
 // Inside the mart. kShopNear (5.5) is still at the doorway: the door is about 8 yalms from her counter.
@@ -5064,9 +5661,16 @@ auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
-    // A failed wage trip waits like any other: a failed early buy (earlyBuyAt, releaseShop) or a stuck or
-    // refused sell (shopSellAfter, abandonStuck). Without this the same trip restarts at the next 30 s slot.
-    if (bot.wageAfford ? tick < bot.earlyBuyAt : tick < bot.shopSellAfter)
+    // A failed early buy waits on earlyBuyAt. A refused or "not worth it" sell waits on shopSellAfter.
+    // A dry wage sell waits on wageSellHoldUntil. The buy branch does not read that hold.
+    if (bot.wageAfford)
+    {
+        if (tick < bot.earlyBuyAt)
+        {
+            return false;
+        }
+    }
+    else if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false) || tick < bot.shopSellAfter)
     {
         return false;
     }
@@ -5254,6 +5858,12 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    // The wage hold is its own clock. Do not scan the bag, and do not fall through to an ordinary
+    // sell. The fingerprint shortcut above still covers an unchanged "not worth it" bag.
+    if (wageHoldBlocksSell(tick < bot.wageSellHoldUntil, false))
+    {
+        return false;
+    }
     const auto freeing = sellableSlots(bot, PChar);
     if (freeing < 0)
     {
@@ -5271,6 +5881,7 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         bot.shopSellScan = tick;
         return false;
     }
+    // The ordinary backoff ends. wageSellHoldUntil is a different clock; a scan does not clear it.
     bot.shopSellAfter = {};
     bot.shopSellScan  = {};
 
@@ -5582,6 +6193,10 @@ auto listsItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
         return false;
     }
     const auto id = PItem->getID();
+    if (foodKept(PChar, PItem))
+    {
+        return false;
+    }
     if (id == kEchoDrops || id == kSilentOil || id == kPrismPowder || id == kAutomatonOil || id == static_cast<uint16>(ITEMID::SHIHEI))
     {
         return false;

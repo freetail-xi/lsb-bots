@@ -229,6 +229,24 @@ int main()
               "a stale clock starts over");
     }
 
+    // A stopped join (cancel or timeout) leaves the queue. The asker behind them is invited, not blocked.
+    {
+        std::vector<std::pair<std::uint32_t, std::int64_t>> held{ { 11, 1 }, { 22, 2 } };
+        check(partyReqStopped(kPartyReqStopped) && !partyReqStopped(0), "Stopped is the cancel and the timeout");
+        check(eraseHeldJoin(held, 11) && held.size() == 1 && held.front().first == 22, "a stopped asker leaves; the next join stays");
+        check(!eraseHeldJoin(held, 11) && held.size() == 1, "stopping twice does not drop the next asker");
+        check(heldJoinUnanswerable(true, false), "a member is not the one who answers a held join");
+        check(!heldJoinUnanswerable(true, true) && !heldJoinUnanswerable(false, false), "a leader and a solo bot still answer");
+        check(!replayHeldJoin(true, false) && !replayHeldJoin(false, true) && replayHeldJoin(false, false),
+              "a fresh request or a zoning hold is not replayed over the invite queue");
+        check(!heldJoinsDropped(false, false, false, false), "a solo bot who was already solo still answers");
+        check(heldJoinsDropped(true, true, false, false), "leaving the party drops held joins");
+        check(heldJoinsDropped(true, true, true, false), "stopping leading drops held joins");
+        check(!heldJoinsDropped(true, true, true, true), "still leading keeps held joins");
+        check(holdExtraJoin(true, false) && !holdExtraJoin(false, false) && !holdExtraJoin(true, true),
+              "a second asker this tick is held; the first and a repeat are not");
+    }
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";

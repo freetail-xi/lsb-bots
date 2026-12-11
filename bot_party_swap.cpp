@@ -330,7 +330,7 @@ auto onPlayerOrder(const Bot& bot) -> bool
 
 auto helperRole(const Bot& bot) -> bool
 {
-    return sageBot(bot) || sageFull(bot) || huntHelpActive(bot.charId) || bot.helpMob != 0;
+    return sageBot(bot) || sageFull(bot) || crafterBot(bot) || fillerBot(bot) || huntHelpActive(bot.charId) || bot.helpMob != 0;
 }
 
 auto hasErrand(const Bot& bot) -> bool

@@ -28,6 +28,7 @@
 
 #include "bot_route.h"
 #include "bot_path_share.h"
+#include "bot_quest_group.h"
 #include "bot_stall.h"
 
 #include "common/earth_time.h"
@@ -237,6 +238,14 @@ struct Search
     // S415 R46c/R48: the landing door is refused (partylocal::ZoneEntryClock: within 5 min of the last zone-in), fixed when
     // the search begins; the dungeon pass keeps the first pass's decision.
     bool                    landingRefused{ true };
+    // Seconds since zone-in at beginSearch. -1: no stamp. The detour line prints this, not the clock at the hop.
+    // The dungeon pass keeps the first pass's value, with landingRefused.
+    int32                   landingAgoSec{ -1 };
+    // Zone the start node's landing door enters, when this search skipped that door. 0: it did not. Recorded at the
+    // skip; installHops copies it onto the walk only when the first hop is the Valkurm <-> Konschtat pair.
+    uint16                  refusedDoorTo{};
+    // Log only. This search started in Konschtat and deadLine dropped z304 -> Valkurm before the door check.
+    bool                    valkurmLineDead{};
     // S415 R29: the node layout (zones on layer 0 and, with warps, layer 1, then North Gustaberg's terrace nodes).
     partylocal::NgNodes     nodes{ MAX_ZONEID, false };
     std::vector<float>      dist;
@@ -361,6 +370,12 @@ struct Walk
     timer::time_point       dockApproach{}; // clock for the walk toward a ride that is still ahead
     bool                    rideCounted{}; // this walk's Ride hop is already in gRidesPlanned
     bool                    announced{};
+    // First hop of this plan is a landing-door detour (partylocal::landingDetour). 0: it is not. Cleared with the plan.
+    uint16                  detourDoor{};
+    // landingAgoSec from the search that set detourDoor. -1: no stamp. Cleared with the plan.
+    int32                   detourAgoSec{ -1 };
+    // Log only. The search that built this plan dropped Konschtat z304. Cleared with the plan.
+    bool                    valkurmLineDead{};
     bool                    replanned{};
     bool                    hadFailure{};
     HopKind                 failedKind{HopKind::Line};
@@ -369,6 +384,7 @@ struct Walk
     bool                    backing{};
     std::unique_ptr<Search> search;
     bool                    serviceOver{}; // resume copied this before resetting an over-cap search
+    float                   overSec{};     // S415 R52: the goal's price when the search went over the cap
     Touch                   touch{};
     WarpRun                 warp{};
     RideRun                 ride{};
@@ -458,6 +474,8 @@ struct Walk
     bool                    pastOut{};      // already asked to leave a [S] zone on this walk
     timer::time_point       holdFallback{};
     xi::ZoneId              holdZone{};
+    float                   hopFromFlat{ -1.0f }; // WALKS2 fix: flat distance to this hop's line when the hop was announced
+    std::int64_t            deadRefusedMs{};      // WALKS2 fix: the dead line's crossing was first refused then (0: not waiting)
     uint16                  deckZone{}; // voyage zone this walk is waiting out; 0 when not aboard without a ride hop
     timer::time_point       deckSince{}; // when deckZone was first set
     bool                    deckGaveUp{}; // the voyage cap elapsed; the old fallback may run
@@ -1245,10 +1263,12 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     }
     walk.planGate    = false;
     walk.meetServed  = false;
+    walk.overSec     = 0.0f; // S415 R52c (review 11): no price carried over from an earlier search
     walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
     const bool keepCount = dungeonPass && walk.search ? walk.search->countDungeons : false;
     const auto keepRefused = dungeonPass && walk.search ? std::optional<bool>(walk.search->landingRefused) : std::nullopt; // R46c
+    const auto keepAgo     = dungeonPass && walk.search ? std::optional<int32>(walk.search->landingAgoSec) : std::nullopt;
     auto search    = std::make_unique<Search>();
     search->goal   = static_cast<uint16>(walk.goal);
     search->countDungeons = dungeonPass ? keepCount
@@ -1257,11 +1277,20 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     if (keepRefused)
     {
         search->landingRefused = *keepRefused;
+        search->landingAgoSec  = keepAgo.value_or(-1); // the first pass fixed the door; keep its seconds with it
     }
     else
     {
         // S415 R48: the landing door is refused within 5 min of the bot's last zone-in (any cause), then a normal road.
-        search->landingRefused = zoneEntries().refused(PChar->id, steadyMs(timer::now()));
+        // The seconds are taken on this same clock read, so the line cannot cross 300 s between the decision and the hop.
+        const auto nowMs       = steadyMs(timer::now());
+        search->landingRefused = zoneEntries().refused(PChar->id, nowMs);
+        search->landingAgoSec  = -1;
+        if (const auto stamp = zoneEntries().at.find(PChar->id); stamp != zoneEntries().at.end())
+        {
+            const auto sec        = (nowMs - stamp->second) / 1000;
+            search->landingAgoSec = static_cast<int32>(sec < 0 ? 0 : sec);
+        }
     }
     // S415 R29: North Gustaberg's terrace is a node of its own (one per layer) after the zone nodes. A bot standing in
     // North Gustaberg starts on the node it entered the zone on (S415 R30: ngStandY, not its y mid-zone, so an in-zone
@@ -1330,7 +1359,10 @@ void resetHop(Walk& walk, const HopClear clear)
     {
         walk.at = 0;
     }
-    walk.announced = false;
+    walk.announced       = false;
+    walk.detourDoor      = 0; // a new hop is not the plan's landing-door detour until installHops (or adoptLine) says so
+    walk.detourAgoSec    = -1;
+    walk.valkurmLineDead = false;
     walk.refusals  = 0;
     walk.backing   = false;
     if (clear.mesh)
@@ -1449,6 +1481,27 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
     }
     walk.hadFailure = false;
     walk.hops       = std::move(hops);
+    // Read before resetHop: it drops the search, and it clears the log fields. They are set again just after.
+    // refusedDoorTo is only kept when the first hop is the Valkurm <-> Konschtat pair (landingDetour).
+    uint16 detourTo = 0;
+    int32  detourAgo = -1;
+    bool   deadNoted = false;
+    if (walk.search)
+    {
+        // Party trips only. A presence, mission or shop walk that also drops z304 is not the H2 pace.
+        deadNoted = walk.search->valkurmLineDead && partylocal::partyTypeTrip(walk.tripWhat);
+        if (!walk.hops.empty() && walk.hops.front().kind == HopKind::Line && walk.hops.front().line < gEdges.size())
+        {
+            const auto hopTo   = static_cast<uint16>(gEdges[walk.hops.front().line].to);
+            const auto hopFrom = static_cast<uint16>(gEdges[walk.hops.front().line].from);
+            if (partylocal::landingDetour(partyLocalFirstOn(), partylocal::partyTypeTrip(walk.tripWhat), walk.search->landingRefused, walk.search->refusedDoorTo,
+                                          hopTo, hopFrom))
+            {
+                detourTo  = walk.search->refusedDoorTo;
+                detourAgo = walk.search->landingAgoSec;
+            }
+        }
+    }
     noteNonFootPlan(walk);
     // A stuck replan and a refusal both call installHops again. Count the ride once per walk.
     bool hasRide = false;
@@ -1466,6 +1519,9 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
         walk.rideCounted = true;
     }
     resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true });
+    walk.detourDoor      = detourTo; // resetHop clears it; an escape or a fallback that skips installHops stays clear
+    walk.detourAgoSec    = detourAgo;
+    walk.valkurmLineDead = deadNoted;
     // A stuck replan keeps the clock. A homepoint clears it before the new search.
     if (walk.started == timer::time_point{})
     {
@@ -1763,6 +1819,13 @@ auto pairedArrival(const CCharEntity* PChar, const Edge& out) -> bool
 // time, budget, a file read or a refused slot), so the same think may run another one (resume).
 bool gSliceFull = false;
 
+// WALKS2 C: the planner's dead-line test. The setting is read only for a dead line (one edge in the graph), never per edge.
+auto planLineDead(const Edge& edge) -> bool
+{
+    const auto from = static_cast<uint16>(edge.from);
+    return partylocal::deadLine(from, edge.tag, edge.lineId) && partylocal::deadLineClosed(unblockGrantsOn(), from, edge.tag, edge.lineId);
+}
+
 auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, const bool extra = false) -> PlanResult
 {
     gSliceFull = false;
@@ -1832,7 +1895,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     [[maybe_unused]] pathbudget::RouteCharge routeSpent;
     tickprof::Span          routeSpan(tickprof::Part::Route);
     const bool rental = rentalChocobo(PChar);
-    const auto cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
+    // S415 R52 (1) QUEST_TRIPS: a mission, bag or hourglass walk prices its road against QUEST_TRIP_MINUTES.
+    const auto cap    = static_cast<float>(questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes())) * 60.0f;
     const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
     // A citizen trip never prices a dungeon as a road, on either leg and on every replan.
     // A shop trip is the same: King Ranperre's Tomb and Inner Horutoto look short and then stall.
@@ -1940,6 +2004,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             if (search.dist[u] > allow && (search.bestGoal < 0 || search.bestGoalTime > allow))
             {
                 search.overAt = u;
+                walk.overSec  = search.dist[u]; // S415 R52: the price the "over the hop cap" line names
                 const bool service = moveShipsOn() && chainHasService(search, u);
                 if (service)
                 {
@@ -2046,26 +2111,23 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             // S415 R34c: any other walk counts the dungeons it crosses (not the goal, nor what the goal lies behind): none
             // on the first pass, up to kMaxRoadDungeons on the dungeon pass (lineTarget moves up a tier, or refuses).
-            const bool counted = countDungeons && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
-            if (counted && !search.dungeonPass)
+            // The Oldton seal, a dead line, a zone with no index, and a North Gustaberg line off the walker's level
+            // are shared rejects. They are not a dungeon skip: pass 2 would refuse them too, and skippedDungeon
+            // would send the search around again for nothing. Which lines are accepted does not change.
+            const bool counted  = countDungeons && dungeonZone(out.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal));
+            const bool oldton   = partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), static_cast<uint16>(out.from));
+            const bool dead     = planLineDead(out); // WALKS2 C: open with UNBLOCK_GRANTS (deadLineCross crosses the stall)
+            const auto dest     = zoneIndex(out.to);
+            const bool offLevel = partylocal::ngLineOffLevel(search.nodes.zone(u), out.tag, search.nodes.isTerrace(u));
+            switch (partylocal::roadLineReject(oldton || dead || dest < 0 || offLevel, counted, search.dungeonPass))
             {
-                search.skippedDungeon = true;
-                return false;
-            }
-            // S415 R31: Oldton Movalpolos is a road only to itself (partylocal::oldtonThrough).
-            if (partylocal::oldtonThrough(static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), static_cast<uint16>(out.from)))
-            {
-                return false;
-            }
-            // S415 R34: a line known unwalkable this way (Konschtat z304 -> Valkurm) is not a walk edge.
-            if (partylocal::deadLine(static_cast<uint16>(out.from), out.tag, out.lineId))
-            {
-                return false;
-            }
-            const auto dest = zoneIndex(out.to);
-            if (dest < 0)
-            {
-                return false;
+                case partylocal::RoadLine::Shared:
+                    return false;
+                case partylocal::RoadLine::Dungeon:
+                    search.skippedDungeon = true;
+                    return false;
+                case partylocal::RoadLine::Open:
+                    break;
             }
             // S415 R29: a North Gustaberg line leaves only from its own level (lowland / plateau or terrace).
             const auto target = search.nodes.lineTarget(u, out.tag, static_cast<uint16>(dest), out.destination.y, counted);
@@ -2112,24 +2174,29 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             {
                 continue;
             }
-            const bool counted = countDungeons && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
-            if (counted && !search.dungeonPass)
+            const bool counted  = countDungeons && dungeonZone(edge.to).value_or(false) && !partylocal::dungeonFree(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal));
+            const bool oldton   = partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from));
+            const bool dead     = planLineDead(edge); // WALKS2 C
+            const auto dest     = zoneIndex(edge.to);
+            const bool offLevel = partylocal::ngLineOffLevel(search.nodes.zone(u), edge.tag, search.nodes.isTerrace(u));
+            // Shared rejects first (exitOpen uses the same order). A dead, sealed, or off-level line is not a dungeon skip.
+            switch (partylocal::roadLineReject(oldton || dead || dest < 0 || offLevel, counted, search.dungeonPass))
             {
-                search.skippedDungeon = true;
-                continue;
-            }
-            if (partylocal::oldtonThrough(static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), static_cast<uint16>(edge.from)))
-            {
-                continue;
-            }
-            if (partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
-            {
-                continue;
-            }
-            const auto  dest = zoneIndex(edge.to);
-            if (dest < 0)
-            {
-                continue;
+                case partylocal::RoadLine::Shared:
+                    // Log only. z304 is dropped here, before the landing-door check, so refusedDoorTo cannot name Valkurm.
+                    // The walk line says so when this search started on that line (u == start: standing in Konschtat).
+                    // An Oldton seal on the same edge continues without the log, as the seal check used to come first.
+                    if (dead && !oldton && partyLocalFirstOn() && u == search.start &&
+                        partylocal::valkurmDeadSkip(static_cast<uint16>(edge.from), static_cast<uint16>(edge.to)))
+                    {
+                        search.valkurmLineDead = true;
+                    }
+                    continue;
+                case partylocal::RoadLine::Dungeon:
+                    search.skippedDungeon = true;
+                    continue;
+                case partylocal::RoadLine::Open:
+                    break;
             }
             // S415 R29: North Gustaberg is two nodes (R28's blanket terrace-line skip is gone). A line leaves only from its
             // own level, and one into the zone lands on the node its landing y picks: lowland -> z2y2 -> South Gustaberg
@@ -2151,6 +2218,12 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             const bool onLanding = u < search.entry.size() && distance(search.entry[u], edge.origin, true) <= kReturnLanding && pairedArrival(PChar, edge);
             if (partylocal::returnDoorSkipped(reverse, onLanding, search.landingRefused, edge.to == walk.goal, openExits, partyLocalFirstOn()))
             {
+                // The door the bot is standing on, at the start node only (a later node's entry is not this landing).
+                const bool landingSkip = onLanding && (search.landingRefused || !partyLocalFirstOn());
+                if (landingSkip && u == search.start && search.refusedDoorTo == 0 && edge.to != walk.goal)
+                {
+                    search.refusedDoorTo = static_cast<uint16>(edge.to);
+                }
                 continue;
             }
             relaxLine(search, PChar, u, v, edge, ei, rental, cap, tie);
@@ -2340,14 +2413,6 @@ auto replan(const uint32 id, const std::string_view name, const position_t& at, 
     resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true, .ride = true });
     ShowInfoFmt("bots: {} route replanned", name);
     return RouteMove::Moving;
-}
-
-void stand(CCharEntity* PChar)
-{
-    if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
-    {
-        PChar->PAI->PathFind->Clear();
-    }
 }
 
 void stepBack(CCharEntity* PChar, const position_t& origin, const timer::time_point tick, const std::string_view what)
@@ -4897,6 +4962,11 @@ auto restOfTrip(Walk& walk, CCharEntity* PChar, Fallback& fb, const std::string_
     {
         return failRoute(PChar->id, PChar->getName(), "no path");
     }
+    // S415 R52 (5): no instant move into a zone that has killed this bot on an errand twice in the last hour.
+    if (questgroup::errandTrip(walk.tripWhat) && errandDeathZone(PChar->id, walk.goal, timer::now()))
+    {
+        return failRoute(PChar->id, PChar->getName(), "no path (died there)");
+    }
     fb.rest = true;
     const auto from    = PChar->getZone();
     const auto elapsed = stallSeconds(walk);
@@ -5631,8 +5701,28 @@ void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
     {
         return;
     }
+    // resetHop clears the log fields. A next-best line at hop 0 is still the plan made in this zone: keep the detour
+    // when the new line is still the Valkurm <-> Konschtat pair, and keep the dead-line mark either way.
+    uint16 keepDoor = 0;
+    int32  keepAgo  = -1;
+    bool   keepDead = false;
+    if (walk.at == 0)
+    {
+        const auto hopTo   = static_cast<uint16>(gEdges[index].to);
+        const auto hopFrom = static_cast<uint16>(gEdges[index].from);
+        if (walk.detourDoor != 0 &&
+            partylocal::landingDetour(partyLocalFirstOn(), partylocal::partyTypeTrip(walk.tripWhat), true, walk.detourDoor, hopTo, hopFrom))
+        {
+            keepDoor = walk.detourDoor;
+            keepAgo  = walk.detourAgoSec;
+        }
+        keepDead = walk.valkurmLineDead;
+    }
     walk.hops[walk.at].line = index;
     resetHop(walk, HopClear{ .mesh = true });
+    walk.detourDoor      = keepDoor;
+    walk.detourAgoSec    = keepAgo;
+    walk.valkurmLineDead = keepDead;
     clearStuck(PChar->id);
     const auto& edge = gEdges[index];
     if (routeNoted(PChar->id, 'n', index))
@@ -7194,6 +7284,55 @@ void logPartyStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const std::s
     }
 }
 
+// WALKS2 C (UNBLOCK_GRANTS): the walk to a dead line gave up (Konschtat z304 -> Valkurm: the mesh ends 1100 yalms short
+// of it, most of the time). Called at every give-up exit of the line walk: the two no-progress stalls, guardWalk's Stop
+// and the "no path" exit. A bot that walked to the end of what the mesh allows (bot_stall.h deadEndReached) is moved to
+// the line's landing by travel(), and the next call plans on from Valkurm.
+// - Zoning: crossed (TravelResult::Moved, a queued handoff to another map process included), logged.
+// - Moving: travel() refused (a zone-loop hold, a priced bazaar): the 5 s fallback hold runs and the next give-up tick
+//   tries again, for kDeadRefusedMs. No line penalty and no fallback meanwhile.
+// - nullopt: not that line, grants off, the bot has not walked there, or the refusals ran out: handled as before.
+// The plan is dropped only after travel() has moved the bot (doFallback and the R52 warp drop theirs before travelHop):
+// a refused crossing must leave the hop as it is for the retry.
+auto deadLineCross(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick, const bool standReached,
+                   const bool guardStuck) -> std::optional<RouteMove>
+{
+    if (PChar == nullptr || !partylocal::deadLineWarps(unblockGrantsOn(), static_cast<uint16>(hop.from), hop.tag, hop.lineId) || !spotSet(hop.destination))
+    {
+        return std::nullopt;
+    }
+    const float  flat = distance(PChar->loc.p, hop.origin, true);
+    DeadEndFacts facts;
+    facts.nearLine     = flat <= kMeshResnapFar;
+    facts.standReached = standReached;
+    facts.farFinal     = walk.farLine == lineIndex && walk.farHop == walk.at && walk.farPlanAt != timer::time_point{} && walk.farKind == FarRoute::Partial &&
+                         !walk.farChainOn && !walk.farRoute.empty();
+    facts.toFarEnd     = facts.farFinal ? distance(PChar->loc.p, walk.farRoute.back(), true) : -1.0f;
+    facts.guardStuck   = guardStuck;
+    facts.gained       = walk.hopFromFlat >= 0.0f ? walk.hopFromFlat - flat : 0.0f;
+    if (!deadEndReached(facts))
+    {
+        return std::nullopt;
+    }
+    const auto to   = hop.to;
+    const auto land = hop.destination;
+    if (travel(PChar, to, land, tripLiteral(walk.tripWhat)) == TravelResult::Moved)
+    {
+        gCityStuck.erase(PChar->id);
+        walk.deadRefusedMs = 0;
+        dropPaidPlan(walk);
+        ShowInfoFmt("bots: {} warped to {} (unblock: {})", PChar->getName(), zoneLabel(to), partylocal::kDeadLineWhy);
+        return RouteMove::Zoning;
+    }
+    if (deadRefusedStep(walk.deadRefusedMs, std::max<std::int64_t>(1, tickMs(tick))) == DeadRefused::Wait)
+    {
+        walk.holdFallback = tick + std::chrono::seconds(5);
+        walk.holdZone     = PChar->getZone();
+        return RouteMove::Moving;
+    }
+    return std::nullopt;
+}
+
 // S415 R12: one stall (the 60 s clock on a line hop, any trip) toward the line's learned planner penalty
 // (bot_stall.h LineStall). Counted once per stall window, like the "stalled at" line.
 // Line: "bots: zone line <tag> <id> <from>-><to> penalised (<k> stalls, +<s>s; <n> counted, last <bot> (<trip>))".
@@ -7662,6 +7801,14 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
 
 } // namespace
 
+void stand(CCharEntity* PChar)
+{
+    if (PChar != nullptr && PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+}
+
 // S415 R49 item 1: the ms a camp head-out waits so the planner's landing door is open (partylocal::headOutHoldMs). On a
 // landing = the planner's onLanding test at the start node: within kReturnLanding (flat) of a line out of this zone that
 // pairs with the line the bot came in by (m_PrevZonelineID). ms 0: not on a landing, no stamp, or the hold is over.
@@ -7948,6 +8095,38 @@ auto routeHopUntil(const uint32 charId, const xi::ZoneId from, const xi::ZoneId 
         return {};
     }
     return it->second;
+}
+
+// WALKS2 fix round (item 5): recruitFootHops for a leader's own camp walk. Where the reach table says "no foot road" and
+// this bot's walk to `camp` stands on the dead line's hop with UNBLOCK_GRANTS on, the line counts as one hop
+// (partylocal::deadLineHops). Read by the head-out's last leg and progress test only; the reach tables are untouched.
+auto campWalkFootHops(const CCharEntity* PChar, const xi::ZoneId camp) -> int
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return -1;
+    }
+    const int hops = recruitFootHops(camp, PChar->getZone(), ngStandY(PChar));
+    if (hops >= 0)
+    {
+        return hops;
+    }
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || it->second.goal != camp || it->second.at >= it->second.hops.size())
+    {
+        return hops;
+    }
+    const auto& planned = it->second.hops[it->second.at];
+    if (planned.kind != HopKind::Line || planned.line >= gEdges.size())
+    {
+        return hops;
+    }
+    const auto& edge = gEdges[planned.line];
+    if (edge.from != PChar->getZone() || !partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
+    {
+        return hops;
+    }
+    return partylocal::deadLineHops(unblockGrantsOn(), true, edge.to == camp ? 0 : recruitFootHops(camp, edge.to));
 }
 
 auto routeHopHeld(const uint32 charId, const xi::ZoneId from, const xi::ZoneId zone, const timer::time_point tick) -> bool
@@ -8309,12 +8488,18 @@ auto nearestZoneLine(const CCharEntity* PChar) -> std::optional<position_t>
 
 auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to) -> bool
 {
+    return onFootWithinCap(from, to, false);
+}
+
+// S415 R51e: dungeons open or not (the default caller keeps the citizen/shop rule: no dungeon road).
+auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to, const bool dungeons) -> bool
+{
     if (from == to)
     {
         return true;
     }
     const auto  id   = static_cast<uint16>(to);
-    const auto& dist = footReach(from).dist;
+    const auto& dist = footReach(from, dungeons).dist;
     const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
     return id < dist.size() && dist[id] <= cap;
 }
@@ -8422,6 +8607,17 @@ auto footReachCached(const xi::ZoneId from) -> bool
     }
     // The default key: the one ZONE_PRESENCE and warmFootReachFrom use.
     return footCache().contains(FootKey{ start, moveHopMinutes(), false, false });
+}
+
+// S415 R51e: the dungeons-open key (farmZoneBlocked).
+auto footReachCached(const xi::ZoneId from, const bool dungeons) -> bool
+{
+    const auto start = static_cast<uint16>(from);
+    if (start >= MAX_ZONEID)
+    {
+        return true;
+    }
+    return footCache().contains(FootKey{ start, moveHopMinutes(), dungeons, false });
 }
 
 void warmFootReachFrom(const xi::ZoneId from)
@@ -8731,6 +8927,12 @@ auto routeNamed(const uint32 charId, const std::string_view what) -> bool
 {
     const auto it = gWalks.find(charId);
     return it != gWalks.end() && it->second.tripWhat == what;
+}
+
+auto routeDropsParty(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    return it != gWalks.end() && dropsPartyRoute(it->second.tripWhat);
 }
 
 auto partyRouteOn(const CCharEntity* PChar, const timer::time_point tick) -> bool
@@ -9381,9 +9583,38 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         {
             // Land route past the cap, and no ship was the crossing. Do not instant-hop a boat.
             // This start zone only. A later plan from a closer zone is not refused.
+            // UNBLOCK_GRANTS (owner rule, Dec 8): an errand road over the cap travels instead of failing, never into a zone
+            // that has killed this bot twice in the last hour.
+            // S415 R52c (review 1): "warped" only once travel() has started the zone change. A refused travel (a zone-loop
+            // hold, a move swap) used to log the line, wait 5 s and plan the whole 90-min search again; now it is a hop
+            // deny and a failed route like any other refusal (the errand's backoff, then a fresh try).
+            if (unblockGrantsOn() && questgroup::errandTrip(walk.tripWhat) && spotSet(walk.goalAt) && !errandDeathZone(PChar->id, walk.goal, tick))
+            {
+                const auto goalZone = walk.goal;
+                const auto goalSpot = walk.goalAt;
+                const auto overMin  = walk.overSec / 60.0f;
+                const auto from     = PChar->getZone();
+                const std::string what{ walk.tripWhat };
+                dropPaidPlan(walk);
+                if (const auto moved = travelHop(walk, PChar, goalZone, goalSpot); moved == RouteMove::Zoning || moved == RouteMove::Failed)
+                {
+                    if (moved == RouteMove::Zoning)
+                    {
+                        ShowInfoFmt("bots: {} warped to {} (unblock: {} over the hop cap, {:.0f} min)", PChar->getName(), zoneLabel(goalZone), what, overMin);
+                    }
+                    return moved;
+                }
+                noteHopDeny(PChar->id, from, goalZone);
+                return failRoute(PChar->id, PChar->getName(), fmt::format("over the hop cap ({} -> {}, warp refused)", zoneLabel(from), zoneLabel(goalZone)));
+            }
             noteHopDeny(PChar->id, PChar->getZone(), walk.goal);
             noteOverPair(PChar, walk);
-            return failRoute(PChar->id, PChar->getName(), "over the hop cap");
+            // S415 R52: the pair and the price (the evidence had no goal for the refusals). The prefix is unchanged.
+            const auto capMin = questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes());
+            // S415 R52c (review 11): overSec is the goal's price from this search (beginSearch clears it); 0 means the search
+            // ended over the cap without reaching the goal, so the line says "> cap".
+            const auto price = walk.overSec > 0.0f ? fmt::format("{:.0f} min > {} min", walk.overSec / 60.0f, capMin) : fmt::format("over {} min", capMin);
+            return failRoute(PChar->id, PChar->getName(), fmt::format("over the hop cap ({} -> {}, {})", zoneLabel(PChar->getZone()), zoneLabel(walk.goal), price));
         }
         if (result == PlanResult::Same)
         {
@@ -9517,6 +9748,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         if (PChar->getZone() == hop.to)
         {
             advanceHop(walk, {});
+            // S415 R52 (1) QUEST_TRIPS: an errand's wall clock is per zone leg. The next hop's announce starts it again.
+            if (questgroup::legClock(questTripsOn(), walk.tripWhat))
+            {
+                walk.started = {};
+            }
             continue;
         }
         if (PChar->getZone() != hop.from)
@@ -9528,8 +9764,37 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
 
         if (!walk.announced)
         {
-            ShowInfoFmt("bots: {} walks to zone line {} toward {}", PChar->getName(), hop.tag, zoneLabel(hop.to));
-            walk.announced = true;
+            const std::string deadClause = walk.at == 0 && walk.valkurmLineDead ? partylocal::valkurmDeadClause(zoneLabel(hop.from), zoneLabel(walk.goal)) : std::string{};
+            ShowInfoFmt("bots: {} walks to zone line {} toward {}{}", PChar->getName(), hop.tag, zoneLabel(hop.to), deadClause);
+            // Once per first hop, and not again for the same line and goal inside 5 min (a stuck replan). A different
+            // line (the walk turning around) is said at once. The seconds are the ones beginSearch stored.
+            if (walk.at == 0 && walk.detourDoor != 0)
+            {
+                using DetourKey = std::tuple<uint32, uint32, uint16>;
+                static std::map<DetourKey, timer::time_point> said;
+                const DetourKey key{ PChar->id, lineIndex, static_cast<uint16>(walk.goal) };
+                const auto      prior = said.find(key);
+                if (prior == said.end() || tick - prior->second >= std::chrono::minutes(5))
+                {
+                    said[key] = tick;
+                    const std::string ago  = walk.detourAgoSec < 0 ? std::string("no zone-in stamp") : std::to_string(walk.detourAgoSec) + " s after zone-in";
+                    const auto*       lead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+                    std::string       role = partylocal::detourRole(true, {});
+                    if (lead != nullptr && lead != PChar)
+                    {
+                        role = partylocal::detourRole(false, lead->getName());
+                    }
+                    ShowInfoFmt("bots: {} takes zone line {} toward {} with the landing door refused ({}, trip {}, {}, goal {}, refused door to {})",
+                                PChar->getName(), hop.tag, zoneLabel(hop.to), ago, walk.tripWhat, role, zoneLabel(walk.goal),
+                                zoneLabel(static_cast<xi::ZoneId>(walk.detourDoor)));
+                }
+                if (said.size() > 4096)
+                {
+                    std::erase_if(said, [&](const auto& row) { return tick - row.second >= std::chrono::minutes(5); });
+                }
+            }
+            walk.announced   = true;
+            walk.hopFromFlat = distance(PChar->loc.p, hop.origin, true); // WALKS2 fix: deadLineCross' "gained"
             if (walk.started == timer::time_point{})
             {
                 walk.started = tick;
@@ -9763,6 +10028,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             {
                 if (progressStalled(walk, PChar, hop.origin, tick))
                 {
+                    if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, false, false)) // WALKS2 C
+                    {
+                        return *crossed;
+                    }
                     noteLineStall(walk, PChar, hop, lineIndex, tick);
                     if (anotherExit())
                     {
@@ -9783,6 +10052,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 }
                 moveToward(PChar, hop.origin, kLineRange, tick);
                 return RouteMove::Moving;
+            }
+            // WALKS2 fix: no stand, judged from beside the line: the dead line is crossed here too.
+            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, false, false))
+            {
+                return *crossed;
             }
             if (takeNextLine(walk, PChar, hop, lineIndex))
             {
@@ -9819,6 +10093,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const bool stepOnLine = walk.stepOn && walk.stepOnLine == lineIndex && walk.stepOnHop == walk.at;
         if (progressStalled(walk, PChar, stepOnLine ? hop.origin : walk.meshAt, tick, true))
         {
+            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, atStand || stepOnLine, false)) // WALKS2 C
+            {
+                return *crossed;
+            }
             noteLineStall(walk, PChar, hop, lineIndex, tick);
             if (anotherExit())
             {
@@ -9839,6 +10117,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const auto goal = guardWalk(PChar, walk.meshAt, kLineStand, tick, label);
         if (goal.take == WalkTake::Stop)
         {
+            // WALKS2 fix: guardWalk gives up at ~30 s, before the 60 s clock above: the dead line is crossed here too.
+            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, atStand, true))
+            {
+                return *crossed;
+            }
             if (anotherExit())
             {
                 continue;

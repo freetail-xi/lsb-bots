@@ -151,9 +151,15 @@ inline auto kneels(const Hold h) -> bool
 // wiped. hard: the next pull checks Very Tough or harder against the party. Tough and easier keep kHealerFloorMPP.
 inline constexpr int kHardHealerFloorMPP = 70;
 
-inline constexpr auto healerFloorFor(const bool hard) -> int
+// S415 R53 (WIPE_GUARD): a party held by the composition cap over a low healer (an RDM10-14 or WHM10-12 with a melee
+// tank, the Ghelsba orc wipes: 21 of 60 wipes on 41.5.32 were "healer out of MP") waits for kLowHealerFloorMPP. Its
+// pool is small (60% of an RDM10 is ~4 Cures), so the next fight starts with what one Tough fight plus an add needs;
+// the same small pool refills those extra points in a tick or two of rest. lowHealer false: the R36 floors.
+inline constexpr int kLowHealerFloorMPP = 90;
+
+inline constexpr auto healerFloorFor(const bool hard, const bool lowHealer = false) -> int
 {
-    return hard ? kHardHealerFloorMPP : kHealerFloorMPP;
+    return lowHealer ? kLowHealerFloorMPP : hard ? kHardHealerFloorMPP : kHealerFloorMPP;
 }
 
 // S415 R36b: whether the R36 range hold (a healer off the camp anchor: NotAtCamp) applies to this member. Never the
@@ -302,6 +308,40 @@ inline auto memberHoldCapped(const MemberHold h, const bool realPlayerParty, con
     return h == MemberHold::Away && !realPlayerParty && !realPlayer;
 }
 
+// WALKS2 A (PULL_WITHOUT_FAR, default false): an away member the cap could run out on (memberHoldCapped: alive, a bot,
+// no real player in the party) does not hold the pull at all once kFarFreeAtCamp members stand at camp and one of those
+// can heal. 41.5.38: Yajhi's party, 5 at camp, stopped for 300 s (and its camp clock with it) the second Torgar joined
+// from Southern San d'Oria; each later far joiner is a new hold key and a new 5 minutes. The pull is already sized by
+// who stands at camp (pullLevels' present), and the member is waited on like any arrival once it is in the camp zone
+// (the ready check's NotAtCamp / Settling). Off, or fewer at camp, or no healer there: the R25/R26 hold as before.
+inline constexpr int kFarFreeAtCamp = 4;
+
+inline constexpr auto farMemberFree(const bool on, const MemberHold h, const bool holdCapped, const int atCamp, const bool healerAtCamp) -> bool
+{
+    return on && h == MemberHold::Away && holdCapped && atCamp >= kFarFreeAtCamp && healerAtCamp;
+}
+
+// Fix round. Who counts toward kFarFreeAtCamp: a bot member standing at camp (a trust does not). Which of those is the
+// healer at camp: the party's chosen healer, or a WHM, RDM or SCH with MP. A PLD alone is not one (castsCure counts it;
+// the module never takes a PLD as the party's healer).
+inline constexpr auto farCounts(const bool atCamp, const bool bot) -> bool
+{
+    return atCamp && bot;
+}
+
+inline constexpr auto farHealerCounts(const bool chosenHealer, const bool whmRdmSch, const bool hasMP) -> bool
+{
+    return hasMP && (chosenHealer || whmRdmSch);
+}
+
+// Fix round: a far member that DIED on the road. Its "dead:" hold is untimed, and nobody at camp can raise it in another
+// zone. In another zone it is treated as the away member it was (farMemberFree with the Away hold's cap test); a dead
+// member in the camp zone, a real player's party and the switch-off path keep the untimed hold.
+inline constexpr auto farDeadFree(const bool on, const bool otherZone, const bool awayHoldCapped, const int atCamp, const bool healerAtCamp) -> bool
+{
+    return otherZone && farMemberFree(on, MemberHold::Away, awayHoldCapped, atCamp, healerAtCamp);
+}
+
 // S415 R25: a member the ready cap waived (R26: alive and away at the cap) is waited on again once it stands at camp
 // alive, in the zone and without weakness.
 inline auto waiverEnds(const bool gone, const bool atCamp, const bool weak) -> bool
@@ -392,6 +432,59 @@ inline auto linkRule(const int present, const int linkers, const int mobLevel, c
         return LinkRule::Pack;
     }
     return mobLevel > maxPull - kPackTopUnder ? LinkRule::High : LinkRule::Ok;
+}
+
+// ---- S415 R53 (WIPE_GUARD): links along the pull ----
+// The server links for the whole fight, not at the pick: CMobController::DoCombatTick calls TryLink every combat tick
+// (the party scan every other tick), from the pulled mob's position at that moment, and CMobEntity::CanLink's facing
+// test (sight-only linkers) is re-run each time a roaming mate turns. The pick's linkersBeside asks once, at the
+// target's spawn spot, with the linker's facing at that instant. pickTarget (WIPE_GUARD) counts instead a roaming mate
+// within its link radius of the pull's path (the target to the camp, flat x/z), whatever way it faces.
+// S415 R52c: where along the segment (ax, az)-(bx, bz) the nearest flat point to (px, pz) lies, 0..1 (0 for a zero-length
+// segment). pathDist2 and linkersOnPath's height test share it.
+inline auto pathT(const float px, const float pz, const float ax, const float az, const float bx, const float bz) -> float
+{
+    const float dx  = bx - ax;
+    const float dz  = bz - az;
+    const float len = dx * dx + dz * dz;
+    return len > 0.0f ? std::clamp(((px - ax) * dx + (pz - az) * dz) / len, 0.0f, 1.0f) : 0.0f;
+}
+
+// Squared flat distance from (px, pz) to the segment (ax, az)-(bx, bz).
+inline auto pathDist2(const float px, const float pz, const float ax, const float az, const float bx, const float bz) -> float
+{
+    const float t  = pathT(px, pz, ax, az, bx, bz);
+    const float cx = ax + t * (bx - ax) - px;
+    const float cz = az + t * (bz - az) - pz;
+    return cx * cx + cz * cz;
+}
+
+// S415 R52c (agy R53 #3): the mate's height over the path at its nearest point (the path's y interpolated there), not
+// over the nearer end: on a ramp a mate standing on the path is 0 up, and one under the ramp is caught.
+inline auto pathRise(const float py, const float t, const float ay, const float by) -> float
+{
+    return py - (ay + t * (by - ay));
+}
+
+// S415 R52c (agy R53 #4): the linker count at which linkRule's answer can no longer change, so linkersOnPath stops
+// counting (and raycasting) there. A short party, or linksNone: one linker refuses. A full party: the Pack threshold
+// (linkers + 1 > present / 2); below it the count is exact, so High and Ok are judged as before.
+inline auto linkCountLimit(const bool linksNone, const int present) -> int
+{
+    if (linksNone || present < kFullParty)
+    {
+        return 1;
+    }
+    return std::max(1, present / 2);
+}
+
+// The pull's path link test: within linkRadius of the path (pathDist2), and within kLinkPathRise up or down of the
+// path at that point (pathRise; a mate on a ledge above the path does not reach it).
+inline constexpr float kLinkPathRise = 8.0f;
+
+inline auto linksOnPath(const float dist2, const float linkRadius, const float rise) -> bool
+{
+    return linkRadius > 0.0f && dist2 <= linkRadius * linkRadius && rise <= kLinkPathRise && -rise <= kLinkPathRise;
 }
 
 // ---- S415 R49 item 2: an aggressive mob beside the target ----
@@ -533,6 +626,260 @@ inline auto partyTripHeld(const TripFacts& f) -> bool
 inline auto partyTripDrops(const TripFacts& f, const bool hasTrip, const bool inFight) -> bool
 {
     return hasTrip && !inFight && partyTripHeld(f);
+}
+
+// A leader of a forming or formed camp party holds a personal mission trip the way a member does, and resumes it
+// when the party is over. A cohort endgame event, a quest group, or a shared battlefield does not: those parties
+// are on that step together. A Keystone, Yamato, or Famiglia camp (a recruit row or a camp, including a row opened
+// while a nation trip was already set) is a camp party.
+// memberJoined: someone has already joined, counting a member still in the party on another map or in transit.
+// The party ending is memberJoined false (nobody else is left). campParty: a non-farm recruit row, a head-out,
+// a walk back, or a camp pull, and not an endgame event.
+struct LeaderMissionFacts
+{
+    bool leads{};
+    bool memberJoined{};
+    bool campParty{};
+    bool realPlayer{};
+    bool remoteUnseen{};
+    bool cohortMission{};      // the cohort is on an endgame event together, not a camp
+    bool questMission{};       // a quest-group or artifact party on this step together
+    bool battlefieldMission{}; // shared circle, a limit-break party fight, or already on the trip's mob
+};
+
+inline auto leaderHoldsMissionTrip(const LeaderMissionFacts& f) -> bool
+{
+    if (!f.leads || !f.memberJoined || !f.campParty || f.realPlayer || f.remoteUnseen)
+    {
+        return false;
+    }
+    if (f.cohortMission || f.questMission || f.battlefieldMission)
+    {
+        return false;
+    }
+    return true;
+}
+
+// What the caller observed. decideLeaderHold turns it into the hold. A mate on another map or crossing a zone
+// line counts in accounted, not only in listed: PopMember takes them off the member vector while the party row stays.
+struct LeaderHoldWorld
+{
+    bool partyLocal{};
+    bool party{};
+    bool leads{};     // this bot leads right now. A handover is just the next tick's answer.
+    int  listed{};    // PParty->members
+    int  accounted{}; // listed, plus members still in this party on another map or in transit
+    bool realPlayer{};
+    bool remoteUnseen{};
+
+    bool recruit{};       // a non-farm recruit row
+    bool recruitOnTrip{}; // that row was opened while a trip was set (a camp row still; not an event)
+    bool cohortLeader{};  // the row's leader is an endgame cohort, not Vanadiel's Harem
+    bool cohortParty{};   // that leader's party is its cohort, counting a mate in transit
+    bool cohortEvent{};   // endgame farm, event zone, or battlefield: cohort business, not a camp
+    bool walking{};
+    bool heading{};
+    bool campPull{};
+    bool campInZone{}; // the camp pull is in this zone (the log line)
+
+    bool questTogether{};   // afGrouped, or a questGrouped mark that is still this party and this fact
+    bool sharedCircle{};    // the party is walking or standing at this trip's circle together
+    bool limitPartyFight{}; // a limit-break party fight the members follow
+    bool engagedMob{};      // engaged with, or targeting, the trip's mob
+
+    bool leaderHasTrip{};  // member path: the bot leader has a trip
+    bool leaderAtCircle{}; // member path: that leader is at its circle
+
+    bool wasHeld{};    // this bot's trip was already held
+    bool wasLeader{};  // the last real hold was this bot leading, not only a member
+    int  clearTicks{}; // off ticks already counted. One sticks; the next releases.
+};
+
+struct LeaderHoldView
+{
+    bool        hold{};
+    bool        leads{};
+    bool        memberJoined{};
+    bool        campParty{};
+    bool        cohortMission{};
+    bool        questMission{};
+    bool        battlefieldMission{};
+    bool        memberHeld{}; // a member of this camp party holds its own trip
+    bool        stuck{};      // held only so one empty observation does not resume the trip
+    const char* reason{};
+};
+
+// A bot that was never held is not remembered. A real hold sets wasHeld. One off tick
+// sticks. The next off tick, or a real release, clears the row. wasLeader is only a
+// real leader hold, so a one-tick gap can keep that hold and a member tick does not.
+struct LeaderHoldMemory
+{
+    bool wasHeld{};
+    bool wasLeader{};
+    int  clearTicks{};
+};
+
+inline auto noteLeaderHold(LeaderHoldMemory mem, const LeaderHoldView& view) -> LeaderHoldMemory
+{
+    // Never held, the second off tick, or a real release. Counting those used to mark
+    // every bot held and insert a row on one tick and erase it on the next.
+    if (!view.stuck && !view.hold && !view.memberHeld)
+    {
+        return {};
+    }
+    if (view.stuck)
+    {
+        mem.wasHeld = true;
+        mem.clearTicks += 1;
+        return mem;
+    }
+    mem.wasHeld    = true;
+    mem.wasLeader  = view.leads && view.hold;
+    mem.clearTicks = 0;
+    return mem;
+}
+
+// Scheduled Sky, Sea, or Dynamis gathering walks home even while a camp hold is set.
+// onMission has already dropped the nation trip on this tick.
+inline auto eventGatherWalkHome(const bool campHeld) -> bool
+{
+    // The camp hold is not a reason to stay. Both values walk home.
+    (void)campHeld;
+    return true;
+}
+
+inline auto decideLeaderHold(const LeaderHoldWorld& w) -> LeaderHoldView
+{
+    LeaderHoldView v;
+    v.leads        = w.partyLocal && w.party && w.leads;
+    v.memberJoined = w.party && w.accounted >= 2;
+    // A recruit row opened while a nation trip was set is still a camp. onTrip does not make it cohort business.
+    // A battlefield or an event zone is cohort business only for a cohort leader. A pool party there is still a camp.
+    const bool campSignal     = w.recruit || w.walking || w.heading || w.campPull;
+    const bool cohortBusiness = w.cohortLeader && w.cohortEvent;
+    v.campParty          = campSignal && !cohortBusiness;
+    v.cohortMission      = cohortBusiness && w.cohortParty;
+    v.questMission       = w.questTogether;
+    v.battlefieldMission = w.sharedCircle || w.limitPartyFight || w.engagedMob;
+
+    LeaderMissionFacts facts;
+    facts.leads              = v.leads;
+    facts.memberJoined       = v.memberJoined;
+    facts.campParty          = v.campParty;
+    facts.realPlayer         = w.realPlayer;
+    facts.remoteUnseen       = w.remoteUnseen;
+    facts.cohortMission      = v.cohortMission;
+    facts.questMission       = v.questMission;
+    facts.battlefieldMission = v.battlefieldMission;
+    v.hold                   = leaderHoldsMissionTrip(facts);
+
+    if (!w.leads && w.partyLocal && w.party && v.campParty && !w.realPlayer && !w.remoteUnseen && !w.leaderHasTrip && !w.leaderAtCircle)
+    {
+        v.memberHeld = true;
+    }
+    // One empty observation does not resume a trip this hold already dropped. An event, a quest, a
+    // battlefield, a real player, or the leader's own trip does: that is the hold ending, not a blip.
+    const bool raw    = v.hold || v.memberHeld;
+    const bool exempt = !w.partyLocal || w.realPlayer || w.remoteUnseen || cohortBusiness || v.questMission ||
+                        v.battlefieldMission || w.leaderHasTrip || w.leaderAtCircle;
+    if (!raw && w.wasHeld && w.clearTicks < 1 && !exempt)
+    {
+        v.stuck = true;
+        // This bot was the leader: keep the leader hold. memberHeld alone lets a typed trip
+        // start, and a tick with no party would log "partied".
+        if (w.leads || w.wasLeader)
+        {
+            v.hold = true;
+            // Still in the party, but not leading this tick. onMission follows memberHeld
+            // unless this bot is GetLeader, so the leader hold alone would not block the trip.
+            if (!w.leads && w.party)
+            {
+                v.memberHeld = true;
+            }
+        }
+        else if (w.party)
+        {
+            v.memberHeld = true;
+        }
+    }
+    else if (v.memberHeld && w.wasLeader && w.clearTicks < 1 && !v.questMission && !v.battlefieldMission && !cohortBusiness)
+    {
+        // The lead moved for one tick. The camp party is still here.
+        v.hold = true;
+    }
+    if (v.hold || v.memberHeld)
+    {
+        if (w.walking)
+        {
+            v.reason = "walking back to camp";
+        }
+        else if (w.heading)
+        {
+            v.reason = "heading out to camp";
+        }
+        else if (w.campPull && w.campInZone)
+        {
+            v.reason = "party camped";
+        }
+        else if (w.campPull)
+        {
+            v.reason = "party camped elsewhere (walking to it)";
+        }
+        else if (w.leads)
+        {
+            v.reason = "leading a party that is forming";
+        }
+        else
+        {
+            v.reason = "party forming";
+        }
+    }
+    return v;
+}
+
+// The quest-group mark is live only while this bot is still in that party on that fact. A mate crossing a zone
+// line does not end the party. Missions or pool errands off, a typed trip, a different party, or the step moving
+// on, does. selfZoning keeps the mark: this bot's own PopMember clears the party pointer for the crossing.
+struct QuestMarkFacts
+{
+    bool   marked{};
+    std::uint32_t markParty{};
+    std::uint32_t partyId{};
+    bool   inParty{};
+    bool   partyTogether{}; // two or more, counting a mate on another map or in transit
+    bool   handoverSame{};  // the party id changed; the id stored on the mark is still in this party
+    bool   selfZoning{};
+    bool   missionsOn{};
+    bool   poolErrands{};
+    bool   questGroups{};
+    bool   typedTrip{};
+    bool   tripSet{};
+    bool   factMatches{};
+};
+
+inline auto questMarkLive(const QuestMarkFacts& m) -> bool
+{
+    if (!m.marked || !m.missionsOn || !m.poolErrands || !m.questGroups || m.typedTrip)
+    {
+        return false;
+    }
+    if (m.selfZoning)
+    {
+        return true;
+    }
+    if (!m.inParty || !m.partyTogether || m.markParty == 0)
+    {
+        return false;
+    }
+    if (m.markParty != m.partyId && !m.handoverSame)
+    {
+        return false;
+    }
+    if (!m.tripSet && !m.factMatches)
+    {
+        return false;
+    }
+    return true;
 }
 
 // S415 R26: leaderAtCircle (bot_mission.cpp). Standing in the circle's zone is not enough (a camp in that zone): the

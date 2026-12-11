@@ -1359,6 +1359,68 @@ auto haremFocus(const uint32 charId) -> uint32
     return it->second.focusId;
 }
 
+// S415 R52c HAREM_ERRANDS. How a Harem hunt runs: a Harem party's leader picks an NM (haremSteer -> pickIndex, hunts[leader])
+// and the party walks it; with EVENT_SCHEDULE the picks are only on the cohort's "nm" nights (eventRunning(4, "nm")),
+// after a half-hour meet in Jeuno (eventWindow), and HNM_CAMP's king camps run off the night by one party. So a Harem
+// bot is on a hunt, or due at one, when its cohort's scheduled meet or run is on and it attends (eventBusy /
+// eventAttends; EVENT_SCHEDULE off: never by the clock), or when it is in a party (2+) led by a Harem bot, the party
+// every hunt, king camp and meet party is. A solo Harem bot, or one in a pool / real player's party, is free.
+auto haremHuntBusy(const Bot& bot) -> bool
+{
+    if (!haremErrandsOn() || !bot.haremBot)
+    {
+        return false;
+    }
+    if (eventBusy(4) && eventAttends(bot.charId, 4))
+    {
+        return true;
+    }
+    const auto* PChar = bot.entity();
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2)
+    {
+        return false;
+    }
+    const auto* lead = PChar->PParty->GetLeader();
+    return lead != nullptr && (isHaremChar(lead->id) || haremLeading(lead->id));
+}
+
+void haremErrandRecall(Bot& bot, CCharEntity* PChar)
+{
+    if (!haremErrandsOn() || !bot.haremBot || PChar == nullptr)
+    {
+        return;
+    }
+    static std::set<uint32> said; // one line per hunt: cleared once the bot is free again
+    const bool errand = bot.mission || bot.bag || bot.bagSeek != 0;
+    if (!errand || !haremHuntBusy(bot))
+    {
+        if (!errand)
+        {
+            said.erase(bot.charId);
+        }
+        return;
+    }
+    // A cutscene or a zone change already under way finishes first (the trip is dropped on a later tick).
+    if (PChar->isInEvent() || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
+    {
+        return;
+    }
+    const char* what = bot.mission ? (bot.mission->af ? "artifact quest" : bot.mission->lb ? "limit break" : bot.mission->job ? "job quest" : bot.mission->subjob ? "subjob quest" : "mission")
+                                   : "Gobbiebag";
+    if (said.insert(bot.charId).second)
+    {
+        ShowInfoFmt("bots: harem {} drops its {} errand for the hunt", bot.name, what);
+    }
+    if (bot.mission)
+    {
+        dropMissionTrip(bot);
+    }
+    if (bot.bag || bot.bagSeek != 0)
+    {
+        dropBagErrand(bot);
+    }
+}
+
 void haremTick(sol::state& lua, const timer::time_point tick)
 {
     if (!haremNmOn())

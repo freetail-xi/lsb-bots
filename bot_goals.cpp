@@ -11,7 +11,10 @@
 
 #include "bots.h"
 
+#include "bot_qlog.h"
+#include "bot_shard.h"
 #include "bot_camps_data.h"
+#include "bot_quest_group.h" // S415 R52c: kGateMs
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -25,6 +28,7 @@
 
 #include <array>
 #include <chrono>
+#include <map>
 #include <string>
 #include <string_view>
 
@@ -256,6 +260,7 @@ void blockStep(Bot& bot, GoalStep& step, const std::string& reason, const timer:
     {
         ShowInfoFmt("bots: {} goal blocked: {} ({})", bot.name, label, reason);
     }
+    noteRescueStuck(bot, std::string("goal:") + label, reason, shard::goalBlockExcluded(reason));
 }
 
 void noteGap(Bot& bot, bool& noted, const char* what)
@@ -270,6 +275,7 @@ void noteGap(Bot& bot, bool& noted, const char* what)
     {
         ShowInfoFmt("bots: {} goal blocked: {} (not built yet: {})", bot.name, what, what);
     }
+    noteRescueStuck(bot, std::string("goal:") + what, "not built yet", true);
 }
 
 auto craftLife(const std::string& text) -> bool
@@ -913,7 +919,44 @@ auto readLevelCap() -> uint8
     return static_cast<uint8>(result);
 }
 
+auto goalSeenLabel() -> std::map<uint32, std::string>&
+{
+    static std::map<uint32, std::string> labels;
+    return labels;
+}
+
+// Same index as last time: no string work. A settings rebuild clears goalSeenAt so a renamed step is logged.
+void logGoalChange(Bot& bot)
+{
+    if (bot.goalSeenAt == bot.goalAt && bot.goalSeenAt != 0xFE)
+    {
+        return;
+    }
+    const auto label = (bot.goalAt == 0xFF || bot.goalAt >= bot.goals.size()) ? std::string("none") : goalLabel(bot.goals[bot.goalAt]);
+    auto&      prev  = goalSeenLabel()[bot.charId];
+    if (!prev.empty() && prev != label)
+    {
+        ShowInfoFmt("{}", qlog::goalLine(bot.name, prev, label));
+    }
+    else if (prev.empty() && label != "none")
+    {
+        ShowInfoFmt("{}", qlog::goalLine(bot.name, "none", label));
+    }
+    prev           = label;
+    bot.goalSeenAt = bot.goalAt;
+}
+
 } // namespace
+
+auto goalStepDone(const CCharEntity* PChar, const GoalStep& step) -> bool
+{
+    return PChar != nullptr && stepDone(PChar, step);
+}
+
+void forgetGoalSeen(const uint32 charId)
+{
+    goalSeenLabel().erase(charId);
+}
 
 // Read once a tick, like missionsOn. A settings reload is seen on the next tick (tickMemo's generation).
 // The round and clip logs still fire on the first read after the value changes.
@@ -953,6 +996,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         {
             bot.goalListed   = false;
             bot.goalLoggedAt = 0xFF;
+            bot.goalSeenAt   = 0xFE;
         }
     }
 
@@ -992,12 +1036,31 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         }
     }
 
+    // S415 R52 (3) QUEST_GROUPS: a nation step gated "too hard solo" (bot_mission.cpp armQuestGate) levels the job it
+    // is on until the step's level, and from SOLO_BELOW on seeks a party, instead of retrying the step every 5-40 min.
+    // S415 R52c (review 8): only a live gate (a pool errand bot, inside kGateMs); a stale one is cleared by questGroupTick
+    // on the next mission check, and must not steer the ladder meanwhile.
+    const bool gateLive = bot.gateNeed != 0 && poolErrandBot(bot) && bot.gateSince != timer::time_point{} &&
+                          std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count() < questgroup::kGateMs;
+    // An artifact gate levels the same way, on its own clock. It does not occupy the nation gate.
+    const bool afGateLive = bot.afGateNeed != 0 && poolErrandBot(bot) && bot.afGateSince != timer::time_point{} &&
+                            std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.afGateSince).count() < questgroup::kGateMs;
+    const int gateLevel = gateLive ? static_cast<int>(bot.gateNeed) : static_cast<int>(bot.afGateNeed);
+    if (steer && questGroupsOn() && (gateLive || afGateLive) && !bot.goalLeveling && PChar->PParty == nullptr &&
+        static_cast<int>(PChar->GetMLevel()) < gateLevel)
+    {
+        bot.goalLeveling     = true;
+        bot.goalJob          = static_cast<uint8>(PChar->GetMJob());
+        const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
+        bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) >= soloBelow;
+    }
     if (bot.goalSteer && PChar->GetMLevel() >= 10 && bot.goalAppetite != 0)
     {
         const bool want = bot.goalAppetite >= 2 || earlyMissions(PChar);
         if (want)
         {
-            if (endgameBot(bot) || poolErrandBot(bot))
+            // S415 R52c HAREM_ERRANDS: a Harem bot has the runner (it walks it between hunts), so no "goal blocked" line.
+            if (endgameBot(bot) || poolErrandBot(bot) || haremErrandCohort(bot))
             {
                 bot.goalMission = true;
             }
@@ -1007,7 +1070,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
             }
         }
     }
-    if (bot.goalSteer && !endgameBot(bot) && !poolErrandBot(bot))
+    if (bot.goalSteer && !endgameBot(bot) && !poolErrandBot(bot) && !haremErrandCohort(bot)) // S415 R52c HAREM_ERRANDS
     {
         const auto slots = freeSlots(PChar);
         if (slots >= 0 && slots < 5)
@@ -1017,6 +1080,7 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     }
 
     logGoals(bot);
+    logGoalChange(bot);
 }
 
 void pursueGoalJob(Bot& bot)
@@ -1025,9 +1089,9 @@ void pursueGoalJob(Bot& bot)
     {
         return;
     }
-    // A job quest holds the job. So does a nation trip the appetite still wants.
+    // A job quest or an artifact quest holds the job. So does a nation trip the appetite still wants.
     // A nation trip the gate already closed is dropped before this, and must not hold the job.
-    if (bot.mission && (bot.mission->job || bot.goalMission))
+    if (bot.mission && (bot.mission->job || bot.mission->af || bot.goalMission))
     {
         return;
     }

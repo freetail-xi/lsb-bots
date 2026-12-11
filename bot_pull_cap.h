@@ -461,6 +461,7 @@ struct BoundDry
     // the bound is off (the pre-R32 lifted window) until the lift ends or the camp moves (moveCamp / setCamp, clearCapDry).
     std::int64_t drySince{}; // ms the spot went dry
     bool         gaveUp{};
+    std::int64_t aggroAtMs{}; // S415 R49c/R49e: last aggro refusal (ms, 0: none); the dry clock runs on it for preywin::kAggroLatchMs
 };
 
 // lifted: the short cap is lifted or the composition escape is at step 2. Returns true once, when the spot goes dry.
@@ -535,14 +536,41 @@ inline auto boundGiveUpStep(BoundDry& s, const std::int64_t now) -> bool
 
 // ---- S415 R33 (PARTY_LOCAL_FIRST): camp rows a party left bound-dry ----
 // A new TableStay starts leftDry empty, so A (dry) -> B (dry) -> A looped. The rows a party left as bound-dry are kept
-// per party leader for kDryRowMs (as campUnsafeFor keeps a wipe); CampAvoid / pickTableCamp leave them out.
+// for kDryRowMs (as campUnsafeFor keeps a wipe); CampAvoid / pickTableCamp leave them out.
+// The map key is whoever leads right now. SetLeader rewrites the party id to the new leader's char id, so a key of
+// "party id" would move with them and drop the rows. takeDryRows carries the rows across that change (recruitFor).
 inline constexpr std::int64_t kDryRowMs = 30 * 60 * 1000;
 
-using DryRows = std::map<std::uint32_t, std::map<std::uint16_t, std::int64_t>>; // leader -> camp row -> until (ms)
+using DryRows = std::map<std::uint32_t, std::map<std::uint16_t, std::int64_t>>; // current leader -> camp row -> until (ms)
 
 inline void noteDryRow(DryRows& rows, const std::uint32_t leader, const std::uint16_t row, const std::int64_t now)
 {
     rows[leader][row] = now + kDryRowMs;
+}
+
+// The lead changed. The party's dry camps move to the new leader. A row both keys have keeps the later expiry.
+// from or to 0, or the same id: nothing moves.
+inline void takeDryRows(DryRows& rows, const std::uint32_t from, const std::uint32_t to)
+{
+    if (from == 0 || to == 0 || from == to)
+    {
+        return;
+    }
+    const auto it = rows.find(from);
+    if (it == rows.end())
+    {
+        return;
+    }
+    auto& dest = rows[to];
+    for (const auto& [camp, until] : it->second)
+    {
+        const auto have = dest.find(camp);
+        if (have == dest.end() || until > have->second)
+        {
+            dest[camp] = until;
+        }
+    }
+    rows.erase(it);
 }
 
 // ms left on the row's mark for this leader (0: none). Expired marks are dropped.
@@ -678,10 +706,68 @@ inline auto unsafeCamps() -> std::vector<UnsafeCamp>&
     return rows;
 }
 
-inline void markUnsafe(std::vector<UnsafeCamp>& rows, const std::uint32_t party, const std::uint16_t zone, const int level, const std::int64_t now)
+// S415 R53: forMs (default kUnsafeMs) is the repeat-wipe guard's longer mark (kRepeatGuardMs). A row of this party and
+// zone at this level or below that outlives the new one is kept (a 30-min mark never shortens the guard's).
+inline void markUnsafe(std::vector<UnsafeCamp>& rows, const std::uint32_t party, const std::uint16_t zone, const int level, const std::int64_t now,
+                       const std::int64_t forMs = kUnsafeMs)
 {
-    std::erase_if(rows, [&](const UnsafeCamp& r) { return r.until <= now || (r.party == party && r.zone == zone && r.level <= level); });
-    rows.push_back(UnsafeCamp{ party, zone, level, now + kUnsafeMs });
+    const auto until = now + forMs;
+    std::erase_if(rows, [&](const UnsafeCamp& r)
+                  { return r.until <= now || (r.party == party && r.zone == zone && r.level <= level && r.until <= until); });
+    rows.push_back(UnsafeCamp{ party, zone, level, until });
+}
+
+// ---- S415 R53 (WIPE_GUARD): a repeat wipe at one camp ----
+// 41.5.32: Kaffokiffa's party wiped 6 times in ~2.5 h in West Sarutabaruta [S] (Crawler lv18-19 aggro, avg 14-15). The
+// 30-min mark expired between wipes (12:17 -> 12:47 -> 12:57). kRepeatWipes wipes of one party in one zone within
+// kRepeatWindowMs mark that zone for kRepeatGuardMs at the party's level + kRepeatGuardLevelOver and below (it keeps
+// levelling there). Two marks of one wipe (the 3-min watch and the 15-min spread rule, R36b) are one: a wipe within
+// kRepeatSameMs of the last one noted is not counted again.
+inline constexpr int          kRepeatWipes          = 2;
+inline constexpr std::int64_t kRepeatWindowMs       = 60 * 60 * 1000;
+inline constexpr std::int64_t kRepeatGuardMs        = 3 * 60 * 60 * 1000;
+inline constexpr std::int64_t kRepeatSameMs         = 5 * 60 * 1000;
+inline constexpr int          kRepeatGuardLevelOver = 5;
+
+struct WipeRow
+{
+    std::uint32_t party{};
+    std::uint16_t zone{};
+    std::int64_t  at{};
+};
+
+// One wipe mark of this party in this zone. Returns this party's wipes in this zone within kRepeatWindowMs, this one
+// included. S415 R52c (agy R53 #5, review 13): a mark within kRepeatSameMs of the last noted one is the same wipe: not
+// added, and 0 is returned, so the guard (and its line and char-var writes) fires once per wipe, not again for the
+// spread-wipe mark of the same wipe.
+inline auto noteRepeatWipe(std::vector<WipeRow>& rows, const std::uint32_t party, const std::uint16_t zone, const std::int64_t now) -> int
+{
+    std::erase_if(rows, [&](const WipeRow& r) { return now - r.at > kRepeatWindowMs; });
+    const auto same = [&](const WipeRow& r) { return r.party == party && r.zone == zone; };
+    const bool again = std::ranges::any_of(rows, [&](const WipeRow& r) { return same(r) && now - r.at < kRepeatSameMs; });
+    if (again)
+    {
+        return 0;
+    }
+    rows.push_back(WipeRow{ party, zone, now });
+    return static_cast<int>(std::ranges::count_if(rows, same));
+}
+
+// The guard fires on exactly the kRepeatWipes-th wipe in the window (later ones renew it through the caller's mark).
+inline auto repeatWipe(const int count) -> bool
+{
+    return count >= kRepeatWipes;
+}
+
+inline auto repeatGuardLevel(const int level) -> int
+{
+    return level + kRepeatGuardLevelOver;
+}
+
+inline auto wipeRows() -> std::vector<WipeRow>&
+{
+    static std::vector<WipeRow> rows;
+    return rows;
 }
 
 // Ms left on this party's mark that covers this zone for its `level`, 0 when none. Other parties' marks do not count.

@@ -123,7 +123,7 @@ struct Comp
     int  healerTop{};   // the highest such member's level (0: none)
     bool lowHealer{};   // S415 R42: healer, and every healer here is low by its job (healerLowAt)
     std::uint8_t healerJob{}; // S415 R42: the healer the log names: a non-low one first, then the highest level (0: none)
-    bool meleeTank{};   // the tank mainTank would pick cannot cure
+    bool meleeTank{};   // the tank mainTank would pick cannot cure (S415 R53: or there is no tank job at all)
     int  members{};
     int  here{};        // S415 R38: members counted here (Member::healerHere: at camp for a pull, everyone for camp pick)
 };
@@ -156,7 +156,11 @@ inline auto compOf(const std::vector<Member>& members) -> Comp
             tank = &m;
         }
     }
-    out.meleeTank = tank != nullptr && !castsCureAt(tank->job, tank->level);
+    // S415 R53: no tank job at all counts as a melee tank (nobody who cures is holding hate, so the low healer heals the
+    // whole party alone). 41.5.32: Dramund's WHM11 RDM15 BLM12 RDM11 THF10 BLM12 had no tank, so no composition cap; 6
+    // here made it Full (VT..IT) and it pulled Hill_Lizard lv17 at avg 12 twice: two wipes. The exemption is for a curing
+    // PLD tank only (R25/R42).
+    out.meleeTank = tank == nullptr || !castsCureAt(tank->job, tank->level);
     out.lowHealer = out.healer && !strong;
     out.healerJob = named != nullptr ? named->job : 0;
     return out;

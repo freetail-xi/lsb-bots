@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <string>
 #include <vector>
 #include <utility>
 
@@ -208,6 +209,14 @@ inline auto fitsHeadOut(const int hops) -> bool
     return hops < 0 || walkEstimateMs(hops) <= kHeadOutCapMs;
 }
 
+// The beyond-pick line's crowd clause. The fit-off retry ranks by foot hops, then spot count. It does not ask how many
+// parties are already camping the zone (partiesCamping) or walking to it (remoteGoing). The clause is so the next run
+// can see a pile (41.5.29: every Valkurm avg-11 pick was Ghelsba Outpost).
+inline auto beyondCrowdClause(const int camping, const int walking) -> std::string
+{
+    return std::to_string(camping) + " camping, " + std::to_string(walking) + " already walking there";
+}
+
 // S415 R48b: when nothing fits the head-out (the fit-off retry), pickPartyCamp ranks the beyond camps nearest first: foot
 // hops ascending, a zone with no foot road (-1) last, the camp spot count only breaking ties (more first). It ranked by
 // spot count alone, so a 7-line camp with more spots could win over a 3-line one.
@@ -351,6 +360,7 @@ inline constexpr std::int64_t kLastLegMs = 10 * 60 * 1000;
 struct LastLeg
 {
     std::int64_t extendedTo{}; // the deadline this leader's last extension set (ms)
+    std::int64_t arrivedTo{};  // S415 R49d: the deadline the leader's walk had when it reached the camp zone (noteCampWalkArrived)
 };
 
 // untilMs: the head-out deadline that just ran out. hopsLeft: foot lines to the camp zone (0: in it; -1: unknown).
@@ -365,10 +375,11 @@ inline auto lastLegExtends(LastLeg& row, const std::int64_t untilMs, const int h
     return true;
 }
 
-// S415 R49b: a member's run-out against its leader's last leg. The member may think before its leader in the tick both
-// run out: it waits (Defer) while the leader's own walk still has the deadline they share (the leader has not decided:
-// extend or end), at most kLegDecideMs; Adopt once the leader's outing carries that leader's recorded extension; else the
-// run-out stands (AsBefore). joinOuting keeps a leader's expired outing for kLegDecideMs while the leader still holds it.
+// S415 R49b/R49c: a member's run-out against its leader's last leg. The member may think before its leader in the tick
+// both run out: it waits (Defer) while the leader's own walk still has the deadline they share (regardless of the
+// member's own hops, since the leader's hops decide the extension), at most kLegDecideMs; Adopt once the leader's outing
+// (or campWalks after the leader arrived) carries that leader's recorded extension; else the run-out stands (AsBefore).
+// joinOuting keeps a leader's expired outing for kLegDecideMs while the leader still holds it.
 inline constexpr std::int64_t kLegDecideMs = 30 * 1000;
 
 enum class MemberLeg : std::uint8_t
@@ -378,24 +389,39 @@ enum class MemberLeg : std::uint8_t
     Adopt,
 };
 
-// hops: the member's foot lines to the camp zone. leadOuting: the leader's own outing exists (it is still heading out),
-// same camp zone; leadUntilMs: its deadline; leadExtendedTo: that leader's LastLeg::extendedTo. ownUntilMs: the member's.
-inline auto memberLastLeg(const int hops, const bool leadOuting, const std::int64_t leadUntilMs, const std::int64_t leadExtendedTo,
+// leadOuting: the leader's own outing still stands (same camp zone). walkUntilMs: its deadline, or campWalks' deadline
+// after the leader arrived (0 if none); leadExtendedTo: that leader's LastLeg::extendedTo; ownUntilMs: the member's.
+// S415 R49d: leadArrived: the leader actually arrived (in the camp zone within the stand distance, or noteCampWalkArrived
+// ran for this walk). Without its outing, only an arrived leader's campWalks deadline is adopted (a dropped walk is not).
+inline auto memberLastLeg(const bool leadOuting, const bool leadArrived, const std::int64_t walkUntilMs, const std::int64_t leadExtendedTo,
                           const std::int64_t ownUntilMs, const std::int64_t nowMs) -> MemberLeg
 {
-    if (!leadOuting)
-    {
-        return MemberLeg::AsBefore;
-    }
-    if (leadUntilMs > ownUntilMs && leadUntilMs == leadExtendedTo && nowMs < leadUntilMs)
+    if ((leadOuting || leadArrived) && walkUntilMs > ownUntilMs && walkUntilMs == leadExtendedTo && nowMs < walkUntilMs)
     {
         return MemberLeg::Adopt;
     }
-    if (nowMs >= ownUntilMs && hops >= 0 && hops <= 1 && leadUntilMs == ownUntilMs && nowMs - ownUntilMs <= kLegDecideMs)
+    if (leadOuting && nowMs >= ownUntilMs && walkUntilMs == ownUntilMs && nowMs - ownUntilMs <= kLegDecideMs)
     {
         return MemberLeg::Defer;
     }
     return MemberLeg::AsBefore;
+}
+
+// S415 R49e: the stamp beside noteCampWalkArrived, only when the leader actually arrived (not a walk dropped in the zone).
+inline void noteLegArrived(LastLeg& row, const bool arrived, const std::int64_t untilMs)
+{
+    if (arrived)
+    {
+        row.arrivedTo = untilMs;
+    }
+}
+
+// S415 R49d/R49e: memberLastLeg's leadArrived for the campWalks fallback (no outing, a deadline): the leader is still in
+// the camp zone, and stands at the spot or its walk with this deadline arrived (arrivedTo).
+inline auto leadArrivedFor(const bool leadOuting, const std::int64_t walkMs, const bool leadInCampZone, const bool leadAtSpot,
+                           const std::int64_t arrivedTo) -> bool
+{
+    return !leadOuting && walkMs != 0 && leadInCampZone && (leadAtSpot || arrivedTo == walkMs);
 }
 
 // joinOuting's expired-walk erase: kept while the leader's own outing still stands, for at most kLegDecideMs past it.
@@ -422,6 +448,7 @@ struct StuckSpot
 struct StuckSpots
 {
     std::map<std::uint32_t, std::vector<StuckSpot>> rows;
+    std::map<std::uint32_t, StuckSpot>              noneAt; // S415 R49c: last stand with no open alternative (suppresses per-tick retries/logs)
 
     void note(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs)
     {
@@ -456,7 +483,51 @@ struct StuckSpots
         }
         return false;
     }
+
+    void noteNone(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs)
+    {
+        noneAt[leader] = StuckSpot{ zone, x, z, nowMs };
+        if (noneAt.size() > 4096)
+        {
+            std::erase_if(noneAt, [&](const auto& r) { return nowMs - r.second.atMs > kStuckSpotMs; });
+        }
+    }
+
+    void clearNone(const std::uint32_t leader)
+    {
+        noneAt.erase(leader);
+    }
+
+    auto isNoneAt(const std::uint32_t leader, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs) const -> bool
+    {
+        const auto it = noneAt.find(leader);
+        if (it == noneAt.end())
+        {
+            return false;
+        }
+        const auto& s  = it->second;
+        const float dx = s.x - x;
+        const float dz = s.z - z;
+        return s.zone == zone && nowMs - s.atMs <= kStuckSpotMs && dx * dx + dz * dz <= 4.0f;
+    }
 };
+
+// Indices of candidate (x, z) spots not near a stuck point of this leader in this zone (R49c: outside-zone picks too).
+inline auto openSpotIndices(const StuckSpots& stuck, const std::uint32_t leader, const std::uint16_t zone,
+                            const std::vector<std::pair<float, float>>& spots, const std::int64_t nowMs) -> std::vector<std::size_t>
+{
+    std::vector<std::size_t> open;
+    open.reserve(spots.size());
+    for (std::size_t i = 0; i < spots.size(); ++i)
+    {
+        const auto [x, z] = spots[i];
+        if (!stuck.near(leader, zone, x, z, nowMs))
+        {
+            open.push_back(i);
+        }
+    }
+    return open;
+}
 
 // The nearest candidate (x, z) to (fromX, fromZ) that is not near a stuck point of this leader in this zone. -1: none.
 inline auto nextOpenSpot(const StuckSpots& stuck, const std::uint32_t leader, const std::uint16_t zone, const std::vector<std::pair<float, float>>& spots,

@@ -75,7 +75,8 @@ auto partyComp(const CCharEntity* PChar) -> partycomp::Comp
     {
         for (const auto* PMember : withTrusts(PChar))
         {
-            if (PMember != nullptr)
+            // A filler is not the party's healer. A synced WHM above 12 would hide the low-healer line.
+            if (PMember != nullptr && !(fillerBotsOn() && isFillerChar(PMember->id)))
             {
                 members.push_back({ static_cast<std::uint8_t>(PMember->GetMJob()), static_cast<int>(PMember->GetMLevel()) });
             }
@@ -173,6 +174,7 @@ struct Pull
     std::set<uint32>                      readyWaived;    // away members the ready cap ran out on (R26: alive, bots only): not
                                                           // waited on again until they stand at camp alive (watchReady)
     std::string                           readyHoldKey;   // S415 R26: the timed hold's reason and member (a change restarts the clock)
+    std::set<uint32>                      farFreeSaid;    // WALKS2 A (PULL_WITHOUT_FAR): far members already logged as not waited on
     int                                   compCapSaid{ -1 }; // the composition cap's top last logged (-1: none in force)
     pullcap::CompStall                    compStall;      // S415 R26: the composition cap's 4-min step-up and 4 more to the short cap
     bool                                  healerSkipSaid{}; // "skips X: no healer" said since the last pull went out
@@ -230,6 +232,7 @@ void resetStay(Pull& pull)
     pull.readyHoldKey.clear();
     pull.readyKneel = false;
     pull.readyWaived.clear();
+    pull.farFreeSaid.clear();
     pull.shortStall = {};
     pull.compStall  = {};
     pull.linkStall  = {};
@@ -852,6 +855,43 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     const auto readyNow     = partyLocalMs(tick);
     const bool realInParty  = readyOn && partyHasRealPlayer(PChar->PParty);
     bool       cappedNow    = false;
+    // WALKS2 A (PULL_WITHOUT_FAR): who stands at camp, counted once per look and only when a far member is met.
+    const bool farOn        = readyOn && pullWithoutFarOn();
+    int        farAtCamp    = -1;
+    bool       farHealer    = false;
+    const auto farFree      = [&](const partyready::MemberHold kind, const bool capped) -> bool
+    {
+        if (!farOn || kind != partyready::MemberHold::Away || !capped)
+        {
+            return false;
+        }
+        if (farAtCamp < 0)
+        {
+            farAtCamp = 0;
+            for (const auto* POne : members)
+            {
+                // Fix round: bots at camp only (no trust), and a real healer among them (not a PLD alone).
+                if (!partyready::farCounts(standsAtCamp(POne, pull.zone, pull.camp), POne->objtype == TYPE_PC && isPoolChar(POne->id)))
+                {
+                    continue;
+                }
+                ++farAtCamp;
+                const auto job = POne->GetMJob();
+                farHealer      = farHealer || partyready::farHealerCounts(POne == PHealer, job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH,
+                                                                          POne->GetMaxMP() > 0);
+            }
+        }
+        return partyready::farMemberFree(true, kind, capped, farAtCamp, farHealer);
+    };
+    const auto farSay = [&](const CBattleEntity* PFar, const std::string& name, const char* state)
+    {
+        if (pull.farFreeSaid.insert(PFar->id).second)
+        {
+            const auto* PLead = leaderOfParty(PChar);
+            ShowInfoFmt("bots: {}'s party does not wait for {} ({}zone {}, {} at camp): it joins on arrival", PLead != nullptr ? PLead->getName() : PChar->getName(),
+                        name, state, static_cast<uint16>(PFar->getZone()), farAtCamp);
+        }
+    };
     std::vector<Member> party;
     for (auto* PMember : members)
     {
@@ -860,6 +900,16 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         auto                                kind = partyready::MemberHold::Dead;
         if (PMember->isDead())
         {
+            // Fix round (PULL_WITHOUT_FAR): dead in another zone, a bot of a bot party: not waited on (farDeadFree).
+            if (farOn && PMember->getZone() != PChar->getZone())
+            {
+                const bool realDead = PMember->objtype == TYPE_PC && !isPoolChar(PMember->id);
+                if (farFree(partyready::MemberHold::Away, partyready::memberHoldCapped(partyready::MemberHold::Away, realInParty, realDead)))
+                {
+                    farSay(PMember, name, "down, ");
+                    continue;
+                }
+            }
             hold = { fmt::format("dead:{}", name), fmt::format("Waiting: {} is down.", name) };
         }
         else if (PMember->getZone() != PChar->getZone())
@@ -881,6 +931,11 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
                 pull.readySinceMs = 0;
                 pull.readyHoldKey.clear();
                 return hold;
+            }
+            if (farFree(kind, true))
+            {
+                farSay(PMember, name, "");
+                continue;
             }
             if (pull.readyWaived.contains(PMember->id))
             {
@@ -1123,12 +1178,22 @@ auto partyAverage(const CCharEntity* PChar) -> int
         return static_cast<int>(PChar->GetMLevel());
     }
     int sum = 0;
+    int n   = 0;
     for (const auto* PMember : PChar->PParty->members)
     {
-        sum += static_cast<int>(PMember->GetMLevel());
+        const auto level = memberBandLevel(PMember);
+        if (!level.has_value())
+        {
+            continue;
+        }
+        sum += *level;
+        ++n;
     }
-    const auto count = static_cast<int>(PChar->PParty->members.size());
-    return (sum + count / 2) / count;
+    if (n == 0)
+    {
+        return static_cast<int>(PChar->GetMLevel());
+    }
+    return (sum + n / 2) / n;
 }
 
 // Highest level in the party. With a real player in it, the lowest instead, so a level 1 player is not offered the bots' prey.
@@ -1139,13 +1204,21 @@ auto levelOf(const CCharEntity* PChar) -> int
     bool player  = false;
     for (const auto* PMember : PChar->PParty->members)
     {
-        const int level = PMember->GetMLevel();
-        highest         = std::max<int>(highest, level);
-        lowest          = std::min<int>(lowest, level);
+        const auto level = memberBandLevel(PMember);
+        if (!level.has_value())
+        {
+            continue;
+        }
+        highest = std::max<int>(highest, *level);
+        lowest  = std::min<int>(lowest, *level);
         if (PMember->objtype == TYPE_PC && !isPoolChar(PMember->id))
         {
             player = true;
         }
+    }
+    if (highest == 0)
+    {
+        return static_cast<int>(PChar->GetMLevel());
     }
     return player ? lowest : highest;
 }
@@ -1325,15 +1398,21 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     const int  avgAll  = partyAverage(PChar);
     int        present = 0;
     int        presSum = 0;
+    int        presN   = 0;
     for (const auto* PMember : members)
     {
         if (standsAtCamp(PMember, zone, camp))
         {
             ++present;
-            presSum += static_cast<int>(PMember->GetMLevel());
+            const auto level = memberBandLevel(PMember);
+            if (level.has_value())
+            {
+                presSum += *level;
+                ++presN;
+            }
         }
     }
-    int presentAvg = present > 0 ? (presSum + present / 2) / present : 0;
+    int presentAvg = presN > 0 ? (presSum + presN / 2) / presN : 0;
     if (pull == nullptr)
     {
         const auto over = compCapOver(PChar, zone, camp);
@@ -1541,6 +1620,80 @@ struct ShortSkip
     CMobEntity* aggroAdd{};
     float       aggroAway2{};
 };
+
+// S415 R53 (WIPE_GUARD): linkersBeside's test (bot_ai.cpp, the server's TryLink party scan) asked of the whole pull,
+// not of the target's spot at one instant (partyready::pathDist2): a roaming mate of the target's mob party within its
+// link radius of the path from the target to the camp counts whatever way it faces now (CanLink's facing test is re-run
+// every combat tick as it turns), with line of sight to the nearest point of that path. Same exclusions as
+// linkersBeside and CanLink: pets, dead, not roaming, kin that do not link with kin, neutral, hidden worms and antlions,
+// NoLink; a superlink mate always counts.
+// S415 R52c (agy R53 #4): limit, the count at which the caller's verdict is settled (partyready::linkCountLimit): the
+// scan (and its raycasts) stops there. A cheap box test against the path's extent comes before the segment math.
+auto linkersOnPath(CMobEntity* PMob, const position_t& camp, const int limit) -> int
+{
+    if (PMob == nullptr || PMob->loc.zone == nullptr || PMob->PParty == nullptr || PMob->PParty->members.size() < 2 ||
+        PMob->getMobMod(xi::MobMod::OneWayLinking) != 0)
+    {
+        return 0;
+    }
+    const auto  super = static_cast<int16>(PMob->getMobMod(xi::MobMod::Superlink));
+    const auto& from  = PMob->loc.p;
+    int         count = 0;
+    for (auto* member : PMob->PParty->members)
+    {
+        if (member == nullptr || member == PMob || member->objtype != TYPE_MOB)
+        {
+            continue;
+        }
+        auto* other = static_cast<CMobEntity*>(member);
+        if (other->PAI == nullptr || !other->isAlive() || other->PMaster != nullptr || !other->PAI->IsRoaming())
+        {
+            continue;
+        }
+        if (PMob->m_Family == other->m_Family && !PMob->ShouldForceLink() && PMob->m_Link == 0)
+        {
+            continue;
+        }
+        if (super != 0 && other->getMobMod(xi::MobMod::Superlink) == super)
+        {
+            if (++count >= limit)
+            {
+                return count;
+            }
+            continue;
+        }
+        if (other->m_neutral || other->getMobMod(xi::MobMod::NoLink) > 0 ||
+            ((((other->m_roamFlags & xi::RoamFlag::Worm) != xi::RoamFlag::None) || ((other->m_roamFlags & xi::RoamFlag::Ambush) != xi::RoamFlag::None)) &&
+             other->IsNameHidden()))
+        {
+            continue;
+        }
+        const auto& at     = other->loc.p;
+        const float radius = static_cast<float>(other->getMobMod(xi::MobMod::LinkRadius));
+        if (at.x < std::min(from.x, camp.x) - radius || at.x > std::max(from.x, camp.x) + radius || at.z < std::min(from.z, camp.z) - radius ||
+            at.z > std::max(from.z, camp.z) + radius)
+        {
+            continue; // S415 R52c: outside the path's box grown by the link radius
+        }
+        // S415 R52c (agy R53 #3): the nearest point of the path, once; the height is judged against it, not an end.
+        const float t     = partyready::pathT(at.x, at.z, from.x, from.z, camp.x, camp.z);
+        position_t  near  = from;
+        near.x += t * (camp.x - from.x);
+        near.y += t * (camp.y - from.y);
+        near.z += t * (camp.z - from.z);
+        const float dist2 = (at.x - near.x) * (at.x - near.x) + (at.z - near.z) * (at.z - near.z);
+        if (!partyready::linksOnPath(dist2, radius, partyready::pathRise(at.y, t, from.y, camp.y)))
+        {
+            continue;
+        }
+        // Line of sight to the path's nearest point (the cached raycast CanLink uses).
+        if (other->CanSeeTarget(near) && ++count >= limit)
+        {
+            return count;
+        }
+    }
+    return count;
+}
 
 // S415 R36b: softOnly: no mob that checks Very Tough or harder against the party (hardPull's con): the capped ready
 // pass's pull while a healer is under kHardHealerFloorMPP (partyready::capPassSoftOnly).
@@ -1758,7 +1911,8 @@ auto pickTarget(CCharEntity* PChar, const Pull& pull, const timer::time_point ti
                         // the mob's party). An asked-for mob is not refused.
                         if (linkRuleOn && !asked(PChar, PMob))
                         {
-                            const int  linkers = linkersBeside(PMob);
+                            const int  linkers = wipeGuardOn() ? linkersOnPath(PMob, camp, partyready::linkCountLimit(lv.linksNone, lv.present))
+                                                                   : linkersBeside(PMob); // S415 R53; R52c: stops at the verdict
                             const auto rule    = lv.linksNone && linkers > 0 ? partyready::LinkRule::Short
                                                                          : partyready::linkRule(lv.present, linkers, static_cast<int>(PMob->GetMLevel()), pullcap::maxPullLevel(lv));
                             if (rule != partyready::LinkRule::Ok)
@@ -2159,6 +2313,7 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
         it->second.readySinceMs = 0;
         it->second.linkStall    = {};
         it->second.readyWaived.clear(); // S415 R25
+        it->second.farFreeSaid.clear();
         it->second.compStall = {};      // S415 R26: the composition cap's stall starts over at the new camp
         it->second.capStuck  = {};      // S415 R36d: with readyCapped
     }
@@ -2239,6 +2394,7 @@ void setCamp(CBattleEntity* PLeader)
         pull.readySinceMs = 0;
         pull.linkStall    = {}; // S415 R24: the link rule's stall starts over at the new camp
         pull.readyWaived.clear(); // S415 R25
+        pull.farFreeSaid.clear();
         pull.compStall = {};      // S415 R26
         pull.capStuck  = {};      // S415 R36d: with readyCapped
     }
@@ -2951,20 +3107,32 @@ void forEachWithTrusts(const CCharEntity* PChar, F&& f)
 // S415 R20/R21 (moved out of watchWipe in S415 R36, unchanged): mark `zone` unsafe for this party at `level` and below
 // for pullcap::kUnsafeMs: the process table row under the leader's id, and the char vars carried by the party's bots
 // (a head-out on another map process sees the mark). Returns how many bots carry it.
-auto markCampUnsafe(const CCharEntity* PChar, const uint16 zone, const int level, const std::int64_t now) -> int
+// S415 R53: forMs, the repeat-wipe guard's longer mark (pullcap::kRepeatGuardMs); kUnsafeMs otherwise.
+auto markCampUnsafe(const CCharEntity* PChar, const uint16 zone, const int level, const std::int64_t now, const std::int64_t forMs = pullcap::kUnsafeMs) -> int
 {
     const auto* PLead = leaderOfParty(PChar);
     // S415 R21: the mark is this party's (by leader id), not the zone's for every party.
-    pullcap::markUnsafe(pullcap::unsafeCamps(), PLead != nullptr ? PLead->id : PChar->id, zone, level, now);
+    pullcap::markUnsafe(pullcap::unsafeCamps(), PLead != nullptr ? PLead->id : PChar->id, zone, level, now, forMs);
     // S415 R20: carried on the party's bots too (char vars, kept in the database), so a head-out on another map
     // process (split mode: the dead homepoint to a town another process runs) sees the mark.
-    const auto untilUnix = static_cast<std::int64_t>(earth_time::timestamp()) + pullcap::kUnsafeMs / 1000;
+    // S415 R53: a bot already carrying a longer mark for this zone (the repeat-wipe guard) keeps it.
+    const auto nowUnix   = static_cast<std::int64_t>(earth_time::timestamp());
+    const auto untilUnix = nowUnix + forMs / 1000;
     int        carried   = 0;
     for (auto* PMember : PChar->PParty->members)
     {
         auto* PBot = dynamic_cast<CCharEntity*>(PMember);
         if (PBot != nullptr && isPoolChar(PBot->id))
         {
+            const auto held = PBot->getCharVar(kWipeMarkVar);
+            // S415 R52c (agy R53 #1, review 12): only this party's own longer mark is kept; another leader's would not count
+            // for this party (carriedForParty), so it is replaced.
+            if (held > 0 && static_cast<uint16>(held >> 8) == zone && (held & 0xFF) >= level && PBot->getCharVar(kWipeUntilVar) > untilUnix &&
+                PBot->getCharVar(kWipePartyVar) == static_cast<int32>(PLead != nullptr ? PLead->id : PChar->id))
+            {
+                ++carried;
+                continue;
+            }
             PBot->setCharVar(kWipeMarkVar, pullcap::packMark(zone, level), static_cast<uint32>(untilUnix));
             PBot->setCharVar(kWipeUntilVar, static_cast<int32>(untilUnix), static_cast<uint32>(untilUnix));
             PBot->setCharVar(kWipePartyVar, static_cast<int32>(PLead != nullptr ? PLead->id : PChar->id), static_cast<uint32>(untilUnix));
@@ -2972,6 +3140,29 @@ auto markCampUnsafe(const CCharEntity* PChar, const uint16 zone, const int level
         }
     }
     return carried;
+}
+
+// S415 R53 (WIPE_GUARD): one wipe mark (watchWipe or notePartyDeath's spread wipe, once per wipe). The second wipe of
+// this party in this zone within 60 min marks the zone for this party for 3 h, at its level + 5 and below
+// (pullcap::noteRepeatWipe), so neither the head-out nor the wipe return takes it back there.
+void guardRepeatWipe(const CCharEntity* PChar, const uint16 zone, const int level, const std::int64_t now)
+{
+    if (!wipeGuardOn())
+    {
+        return;
+    }
+    const auto* PLead = leaderOfParty(PChar);
+    const int   wipes = pullcap::noteRepeatWipe(pullcap::wipeRows(), PLead != nullptr ? PLead->id : PChar->id, zone, now);
+    if (!pullcap::repeatWipe(wipes))
+    {
+        return;
+    }
+    const int guardLevel = pullcap::repeatGuardLevel(level);
+    const int carried    = markCampUnsafe(PChar, zone, guardLevel, now, pullcap::kRepeatGuardMs);
+    ShowInfoFmt("bots: {}'s party wiped {} times in zone {} within {} min: camp unsafe for this party at level {} and below for {} min (wipe guard, "
+                "carried by {} of its bots)",
+                PLead != nullptr ? PLead->getName() : PChar->getName(), wipes, zone, pullcap::kRepeatWindowMs / 60'000, guardLevel,
+                pullcap::kRepeatGuardMs / 60'000, carried);
 }
 
 // S415 R19 (PARTY_LOCAL_FIRST): deaths at camp in the last 3 minutes; a wipe marks the camp zone unsafe for the
@@ -3011,6 +3202,7 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
     const auto       now = partyLocalMs(timer::now());
     std::set<uint32> atCamp;
     int              sum       = 0;
+    int              counted   = 0;
     bool             stillDead = false;
     for (const auto* PMember : withTrusts(PChar))
     {
@@ -3019,7 +3211,12 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
             continue;
         }
         atCamp.insert(PMember->id);
-        sum += static_cast<int>(PMember->GetMLevel());
+        const auto level = memberBandLevel(PMember);
+        if (level.has_value())
+        {
+            sum += *level;
+            ++counted;
+        }
         stillDead = stillDead || PMember->isDead();
         // S415 R21: each body is recorded once, so one still lying there at the 3-min prune is not a new death.
         pullcap::noteMember(pull.deaths, pull.deadSeen, PMember->id, PMember->isDead(), now);
@@ -3038,7 +3235,7 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
         return;
     }
     // S415 R20: the higher of the whole party's average (what startHeadOut asks with) and the camp zone's average.
-    const int  campAvg = atCamp.empty() ? static_cast<int>(PChar->GetMLevel()) : (sum + static_cast<int>(atCamp.size()) / 2) / static_cast<int>(atCamp.size());
+    const int  campAvg = counted == 0 ? partyAverage(PChar) : (sum + counted / 2) / counted;
     const int  level   = pullcap::wipeMarkLevel(partyAverage(PChar), campAvg);
     const auto zone    = static_cast<uint16>(pull.zone);
     const auto* PLead  = leaderOfParty(PChar);
@@ -3046,6 +3243,7 @@ void watchWipe(CCharEntity* PChar, Pull& pull)
     ShowInfoFmt("bots: {}'s party wiped at camp in zone {} ({} of {} dead in 3 min, avg {}, here {}): camp unsafe for this party at level {} and below "
                 "for 30 min (this process, and carried by {} of its bots for other processes)",
                 PLead != nullptr ? PLead->getName() : PChar->getName(), zone, dead, involved.size(), partyAverage(PChar), campAvg, level, carried);
+    guardRepeatWipe(PChar, zone, level, now); // S415 R53
 }
 
 // S415 R23 (PARTY_LOCAL_FIRST): who is back at camp since when (a death, a homepoint, a zone-in or a new member is
@@ -3079,6 +3277,7 @@ void watchReady(CCharEntity* PChar, Pull& pull)
                                                                   PMember->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Weakness)))
                           {
                               pull.readyWaived.erase(PMember->id);
+                              pull.farFreeSaid.erase(PMember->id);
                           }
                       });
     // S415 R24: a capped ready hold ends when a member newly becomes away, so its return is waited on again.
@@ -3095,6 +3294,7 @@ void watchReady(CCharEntity* PChar, Pull& pull)
         forEachWithTrusts(PChar, [&](const CBattleEntity* PMember) { if (PMember != nullptr) { ids.insert(PMember->id); } });
         std::erase_if(pull.arrivals, [&](const auto& row) { return !ids.contains(row.first); });
         std::erase_if(pull.readyWaived, [&](const uint32 id) { return !ids.contains(id); }); // S415 R25
+        std::erase_if(pull.farFreeSaid, [&](const uint32 id) { return !ids.contains(id); });
     }
 }
 
@@ -3368,9 +3568,11 @@ void watchIdleParty(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     }
     const auto v     = idleparty::classify(f);
     const auto state = idleparty::stateName(v.state, f.town);
+    const int  headZone  = bot.returnCamp ? static_cast<int>(bot.returnCamp->zone) : 0;
+    const int  standZone = static_cast<int>(PChar->getZone());
+    const auto campText  = idleparty::campField(pull != nullptr, pull != nullptr ? static_cast<int>(pull->zone) : 0, f.heading, headZone, standZone);
     ShowInfoFmt("bots: idle party: {} ({} members, {} {}, camp {}, idle {} min): {} - {}", PChar->getName(), f.members, here,
-                pull != nullptr ? "at camp" : "here", pull != nullptr ? std::to_string(static_cast<int>(pull->zone)) : std::string("none"),
-                (now - std::max(row.firstSeenMs, row.lastPullMs)) / 60'000, state, v.reason);
+                pull != nullptr ? "at camp" : "here", campText, (now - std::max(row.firstSeenMs, row.lastPullMs)) / 60'000, state, v.reason);
     idleHour.seen[PChar->id] = { state, v.category };
 }
 
@@ -3576,17 +3778,22 @@ void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, cons
     const bool watchMarked = pull != nullptr && pull->wiped && static_cast<uint16>(pull->zone) == zone;
     if (partydeath::spreadWipeMarks(noted, watchMarked))
     {
-        int sum  = 0;
-        int here = 0;
+        int sum     = 0;
+        int counted = 0;
         for (const auto* PMember : PChar->PParty->members)
         {
             if (PMember != nullptr && PMember->loc.zone != nullptr && PMember->getZone() == PChar->getZone())
             {
-                sum += static_cast<int>(PMember->GetMLevel());
-                ++here;
+                const auto level = memberBandLevel(PMember);
+                if (!level.has_value())
+                {
+                    continue;
+                }
+                sum += *level;
+                ++counted;
             }
         }
-        const int campAvg = here == 0 ? static_cast<int>(PChar->GetMLevel()) : (sum + here / 2) / here;
+        const int campAvg = counted == 0 ? partyAverage(PChar) : (sum + counted / 2) / counted;
         const int level   = pullcap::wipeMarkLevel(partyAverage(PChar), campAvg);
         const int carried = markCampUnsafe(PChar, zone, level, now);
         if (pull != nullptr && static_cast<uint16>(pull->zone) == zone)
@@ -3596,6 +3803,7 @@ void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, cons
         ShowInfoFmt("bots: {}'s party wiped in zone {} over 15 min ({} of {} dead, avg {}, here {}): camp unsafe for this party at level {} and below "
                     "for 30 min (this process, and carried by {} of its bots for other processes)",
                     name, zone, noted.zoneDead, size, partyAverage(PChar), campAvg, level, carried);
+        guardRepeatWipe(PChar, zone, level, now); // S415 R53
     }
 }
 
@@ -3657,6 +3865,71 @@ auto campUnsafeFor(const CCharEntity* PLeader, const xi::ZoneId zone, const int 
         }
     }
     return left;
+}
+
+// S415 R52c (agy R53 #2, review 6): the camps a wipe mark does not take from a party, for both the wipe return and the
+// survivor's camp: a real player's party, a set_camp order, a mission-trip stop or a player-led camp (the leader's Pull
+// in `zone`), a farm, and a leader on an errand or an EG sit. True: exempt.
+static auto wipeCampExempt(const CCharEntity* PLeader, const xi::ZoneId zone) -> bool
+{
+    if (PLeader == nullptr)
+    {
+        return false;
+    }
+    if (PLeader->PParty != nullptr && partyHasRealPlayer(PLeader->PParty))
+    {
+        return true;
+    }
+    if (const auto it = pulls.find(PLeader->id);
+        it != pulls.end() && it->second.zone == zone && (it->second.ordered || it->second.madeOnTrip || it->second.leadWithPlayer))
+    {
+        return true;
+    }
+    if (const auto* rec = recruitByLeader(PLeader->id); rec != nullptr && rec->farm)
+    {
+        return true;
+    }
+    if (const auto* who = missionBot(PLeader->id); who != nullptr && (who->egFarm || who->egSit || who->mission || who->hourglass || who->bag))
+    {
+        return true;
+    }
+    return false;
+}
+
+// S415 R53 (PARTY_LOCAL_FIRST): the wipe return (bot_ai.cpp startReturn) asks this before walking a homepointed bot back
+// to the camp it died at. Before R53 nothing did: the 30-min mark only kept the head-out's pick off the zone, and
+// every wipe return walked the party straight back (41.5.32 Kaffokiffa: West Sarutabaruta [S] 12:47 and 12:57).
+// S415 R52c: the same exemptions as the survivor's camp (wipeCampExempt), so the dead walk back to a camp its leader keeps.
+auto wipeMarkLeft(const CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick) -> std::int64_t
+{
+    if (!partyLocalFirstOn() || PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return 0;
+    }
+    const auto* PLead = dynamic_cast<const CCharEntity*>(leaderOfParty(PChar));
+    const auto* PWho  = PLead != nullptr ? PLead : PChar;
+    if (wipeCampExempt(PWho, zone))
+    {
+        return 0;
+    }
+    return campUnsafeFor(PWho, zone, partyAverage(PChar), tick);
+}
+
+// S415 R53 (PARTY_LOCAL_FIRST): the leader's own camp is in a zone marked unsafe for this party (the survivor of a wipe
+// still standing at camp, while its dead walk back to it). Only a bot-only camp the head-out would re-pick.
+auto wipeMarkCampLeft(const CCharEntity* PLeader, const timer::time_point tick) -> std::int64_t
+{
+    if (!partyLocalFirstOn() || PLeader == nullptr || PLeader->PParty == nullptr || PLeader->loc.zone == nullptr ||
+        (pullcap::unsafeCamps().empty() && PLeader->getCharVar(kWipeMarkVar) <= 0))
+    {
+        return 0;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || it->second.zone != PLeader->getZone() || wipeCampExempt(PLeader, it->second.zone))
+    {
+        return 0;
+    }
+    return campUnsafeFor(PLeader, it->second.zone, partyAverage(PLeader), tick);
 }
 
 namespace
@@ -4000,6 +4273,12 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                                     preywin::familyOnly(PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
             const bool familyDry  = partyLocalFirstOn() &&
                                    preywin::familyDryRuns(pull->boundHere, pull->force, PMob != nullptr, skipped.familyMob != nullptr, skipped.familyMarks);
+            // S415 R49c (PARTY_LOCAL_FIRST, V2 off): aggressive-neighbour refusal freezes short/comp/link stalls like
+            // familyOnly so no lift widens the window into the aggressor above the cap.
+            // S415 R49d: only on a bound table camp; elsewhere the stalls run as in R49b (no dry clock moves that party).
+            const bool aggroOnly = partyLocalFirstOn() && !pull->force &&
+                                   preywin::aggroOnly(pull->boundHere, PMob != nullptr, skipped.aggroMob != nullptr, pull->boundDry.aggroAtMs,
+                                                      partyLocalMs(tick));
             if (v2)
             {
                 // S415 R37: nothing to reset or freeze (no stall steps with the switch on).
@@ -4014,11 +4293,11 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
             {
                 preywin::freezeClocks(pull->shortStall, pull->compStall, pull->linkStall, pull->boundDry);
             }
-            else if (belowHold || familyOnly)
+            else if (belowHold || familyOnly || aggroOnly)
             {
                 preywin::freezeStalls(pull->shortStall, pull->compStall, pull->linkStall);
             }
-            const bool stallsHeld = tooFewNow || familyOnly;
+            const bool stallsHeld = tooFewNow || familyOnly || aggroOnly;
             // S415 R35b: the levels after this look's escapes: set by the composition block, updated by the short cap's
             // step-up / lift below, reused by the short stall and the dry clock (one pullLevels per look when nothing fires).
             pullcap::PullLevels lvLook;
@@ -4237,9 +4516,14 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // no step, a dry mark already set is kept).
                 // S415 R36b: or marked-family prey is all that is in the window (familyDry; runs while held too).
                 // S415 R36c: or the capped pass's hard target is barred (capBarred: not pullable, and the skip).
+                // S415 R49c: aggroDry latches across transient ticks with nothing pullable so boundDryStep does not reset
+                // its clock (or wipe an earned dry mark) when the guarded mob briefly roams out or dies.
+                // S415 R49e: for preywin::kAggroLatchMs after the last refusal (or while the earned dry mark stands).
+                const bool  aggroDry  = preywin::aggroDryRuns(pull->boundDry.aggroAtMs, pull->boundDry.dry, pull->boundHere, pull->force, tooFewNow,
+                                                             PMob != nullptr && !capBarred, skipped.aggroMob != nullptr, partyLocalMs(tick));
                 const bool  liftedNow = familyDry || (pull->boundHere && capBarred) ||
                                        preywin::dryClockRuns(pull->boundHere, tooFewNow, released, preywin::windowExhausted(lvNow.shortCapped, lvNow.healerCapped),
-                                                             noLift || skipped.aggroMob != nullptr); // R49b: aggro-refused prey runs it like noLift
+                                                             noLift || aggroDry);
                 const bool  linkStuck = skipped.linkMob != nullptr && noLift;
                 const auto  nowMs     = partyLocalMs(tick);
                 if ((!belowHold || familyDry) &&
@@ -4271,6 +4555,10 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     if (familyDry)
                     {
                         add("a family unsafe for this party is all that is in the window"); // S415 R36b
+                    }
+                    if (aggroDry)
+                    {
+                        add("an aggressive mob above the cap guards the prey"); // S415 R49c
                     }
                     if (capBarred)
                     {
@@ -4392,7 +4680,11 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                 // S415 R36 (PARTY_LOCAL_FIRST): a Very Tough or harder pull asks the healer for kHardHealerFloorMPP.
                 // R36b: judged on this look's levels (lvLook), so no second compCapOver per Waiting tick.
                 const bool hard        = PMob != nullptr && partyLocalFirstOn() && hardPull(PChar, lvLook, PMob);
-                const int  healerFloor = partyready::healerFloorFor(hard && !(PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty))); // R36 final audit: real-player parties keep the 60% floor
+                const bool realParty   = PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty);
+                // S415 R53 (WIPE_GUARD): a party held by the composition cap over a low healer (lookOver, a healer at camp)
+                // waits for partyready::kLowHealerFloorMPP. Real-player parties keep the 60% floor (R36 final audit).
+                const bool lowFloor    = wipeGuardOn() && !realParty && lookOver.has_value() && partyCompAt(PChar, pull->zone, camp).healer;
+                const int  healerFloor = partyready::healerFloorFor(hard && !realParty, lowFloor); // R36 final audit: real-player parties keep the 60% floor
                 // S415 R44: no chain pull under the composition cap (this look's lookOver).
                 if (const auto [key, line] = waitingOn(PChar, *pull, trip, tick, healerFloor, lookOver); !key.empty())
                 {
@@ -4426,6 +4718,25 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
                     waitSay("nothing", fmt::format("Not pulling: {}.", blocker));
                 }
                 return false;
+            }
+
+            // Eat before the trip clock and before Outbound. A mob already coming, or a pull that would abort, does not stop to eat.
+            const bool live = PMob->PAI != nullptr && PMob->isAlive() && PMob->PAI->IsSpawned();
+            const bool coming = live && (PMob->GetBattleTarget() == PChar || (PMob->PAI->IsEngaged() && inPartyOf(PChar, PMob->GetBattleTarget())));
+            const bool partyOwns = PChar->PParty != nullptr && PMob->m_OwnerID.isSet() &&
+                                   std::ranges::any_of(PChar->PParty->members, [&](const CBattleEntity* PMember) { return PMember->id == PMob->m_OwnerID.UniqueNo; });
+            const bool taken    = live && ((PMob->m_OwnerID.isSet() && !partyOwns) || (PMob->PAI->IsEngaged() && !coming));
+            const bool trouble  = !pull->force && danger(PChar);
+            const bool afterCap = pull->readyCapped && !capSoftOnly && (v2 || !pull->capStuck.gaveUp);
+            // healerDryAtCamp reads the flag Outbound is about to store. Put it there for the look, then put the old one back.
+            const auto wasAfter = pull->afterCap;
+            pull->afterCap      = afterCap;
+            const bool dry      = live && !pull->force && !trouble && !afterCap && partyLocalFirstOn() && healerDryAtCamp(PChar, *pull) != nullptr;
+            pull->afterCap      = wasAfter;
+            const bool wandered = live && !pull->force && distance(camp, PMob->loc.p) > spotPullReach(PChar) + 10.0f;
+            if (live && !coming && !taken && !trouble && !dry && !wandered && eatBeforeFight(bot, packets, PChar, true, false, PMob, tick))
+            {
+                return true;
             }
 
             // S415 R37c: the clock resets when the pull lands (Outbound -> Returning); a pull that fails steps it (finish).

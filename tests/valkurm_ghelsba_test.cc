@@ -129,6 +129,8 @@ struct Road
     std::vector<std::string> tags;
 };
 
+bool gGrants = false; // WALKS2 C: UNBLOCK_GRANTS (the planner keeps the dead line as an edge)
+
 auto search(const Start& s, const std::uint16_t goal, const float speed, const bool dungeonPass) -> std::pair<Road, bool>
 {
     const int   tiers = dungeonPass ? bots::partylocal::kMaxRoadDungeons + 1 : 1;
@@ -147,16 +149,19 @@ auto search(const Start& s, const std::uint16_t goal, const float speed, const b
     { return kDungeon[l.to] && l.to != goal && !bots::partylocal::dungeonFree(realId(l.to), realId(goal)); };
     const auto exitOpen = [&](const Line& l) -> bool
     {
-        if (counted(l) && !dungeonPass)
+        const bool oldton = bots::partylocal::oldtonThrough(realId(l.to), realId(goal), realId(l.from));
+        const bool dead   = bots::partylocal::deadLineClosed(gGrants, realId(l.from), l.tag, 0); // WALKS2 C: resumeSearch's test
+        switch (bots::partylocal::roadLineReject(oldton || dead, counted(l), dungeonPass))
         {
-            skipped = true;
-            return false;
+            case bots::partylocal::RoadLine::Shared:
+                return false;
+            case bots::partylocal::RoadLine::Dungeon:
+                skipped = true;
+                return false;
+            case bots::partylocal::RoadLine::Open:
+                return true;
         }
-        if (bots::partylocal::oldtonThrough(realId(l.to), realId(goal), realId(l.from)))
-        {
-            return false;
-        }
-        return !bots::partylocal::deadLine(realId(l.from), l.tag, 0);
+        return false;
     };
     int bestGoal = -1;
     while (true)
@@ -560,6 +565,30 @@ int main()
         Progress r;
         progressStart(r, 149, 3, 103, 4);
         check(progressMade(r, 149, 3, 108, -1, true), "R46c: hops 4 -> -1 on a ferry / warp / dungeon road (nonFoot): the R29 new-zone test (progress)");
+    }
+
+    // ---- WALKS2 C: Konschtat -> Selbina ----
+    {
+        const auto selbina = zoneNo("selbina");
+        const int  fromNg  = lineNo("north_gustaberg", "z2y6");
+        // A Bastok-side bot just in from North Gustaberg, its landing door more than 5 min old.
+        Start kon{ konschtat, fromNg >= 0 ? kLines[static_cast<std::size_t>(fromNg)].land : P{ 101.0f, -77.0f, -608.0f }, -1, false, true };
+        const auto closed = plan(kon, selbina);
+        std::cout << "WALKS2 C, grants off: " << show(closed) << "\n";
+        check(!closed.found || first(closed) != "z304", "WALKS2 C: grants off, no plan from Konschtat to Selbina uses z304");
+        check(!closed.found || closed.tags.size() >= 7, "WALKS2 C: grants off, what is left is the Jeuno ring (7+ lines), or nothing under the cap");
+        check(footHops(kon, selbina) == -1, "WALKS2 C: grants off, no foot walk inside the cap (the party plan's 'over the hop cap')");
+        gGrants = true;
+        const auto open = plan(kon, selbina);
+        std::cout << "WALKS2 C, grants on:  " << show(open) << "\n";
+        check(open.found && open.tags.size() == 2 && open.tags[0] == "z304" && open.tags[1] == "z2v4" && open.seconds <= kCap,
+              "WALKS2 C: grants on, Konschtat -> Selbina is z304 then z2v4, under the cap");
+        const auto pashhow = plan(kon, zoneNo("pashhow_marshlands"));
+        const auto jeuno   = plan(kon, zoneNo("lower_jeuno"));
+        check(first(pashhow) == "z302" && first(jeuno) == "z302", "WALKS2 C: grants on, Pashhow and Lower Jeuno still leave by z302");
+        gGrants = false;
+        check(first(plan(kon, zoneNo("pashhow_marshlands"))) == "z302" && first(plan(kon, zoneNo("lower_jeuno"))) == "z302",
+              "WALKS2 C: grants off, Pashhow and Lower Jeuno leave by z302 (item 8: correct, left alone)");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

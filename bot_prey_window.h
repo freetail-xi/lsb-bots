@@ -429,7 +429,8 @@ inline void freezeClocks(pullcap::ShortStall& sh, pullcap::CompStall& comp, part
     link.since    = 0;
     if (!dry.dry)
     {
-        dry.since = 0;
+        dry.since     = 0;
+        dry.aggroAtMs = 0;
     }
 }
 
@@ -468,6 +469,58 @@ inline auto familyDrySkips(const bool familyDry, const bool familySkipped, const
 inline auto familyDryRuns(const bool boundHere, const bool force, const bool pullable, const bool familySkipped, const bool familyMarks) -> bool
 {
     return boundHere && !force && !pullable && (familySkipped || familyMarks);
+}
+
+// ---- S415 R49c: aggressive-neighbour refusal with PULL_CLOCK_V2 off ----
+// S415 R49e: one grace window for both. An aggro refusal counts for kAggroLatchMs after the last one (the guarded mob
+// roaming out or dying for a tick must not wipe BoundDry through boundDryStep), and no longer (a passing aggressor must
+// not mark a healthy spot dry while its kills respawn: R35b). Far shorter than dryAfterMs (6 min).
+inline constexpr std::int64_t kAggroLatchMs = 60 * 1000;
+
+inline auto aggroFresh(const std::int64_t aggroAtMs, const std::int64_t nowMs) -> bool
+{
+    return aggroAtMs != 0 && nowMs - aggroAtMs <= kAggroLatchMs;
+}
+
+// Same standing check as familyOnly: while an aggressive mob above the pull cap is what emptied the window (now, or within
+// the grace window), freeze short/comp/link stalls so no lift widens into the aggressor.
+// S415 R49d: only on a bound table camp (boundHere), where the dry clock moves the party. Elsewhere (a real player's
+// party, a farm or ordered camp) nothing moves it, so the stalls run as in R49b.
+inline auto aggroOnly(const bool boundHere, const bool pullable, const bool aggroSkipped, const std::int64_t aggroAtMs, const std::int64_t nowMs) -> bool
+{
+    return boundHere && !pullable && (aggroSkipped || aggroFresh(aggroAtMs, nowMs));
+}
+
+// The aggro feed of the bound dry clock. Runs while a refusal is fresh (aggroSkipped refreshes aggroAtMs), or while the
+// spot is already dry from it (dryEarned: kept until watchCampLevel moves the party, or a pullable target clears it).
+// held (too few / below tier): no run, and the stamp is not expired. Not bound, forced or pullable: cleared.
+inline auto aggroDryRuns(std::int64_t& aggroAtMs, const bool dryEarned, const bool boundHere, const bool force, const bool held, const bool pullable,
+                         const bool aggroSkipped, const std::int64_t nowMs) -> bool
+{
+    if (!boundHere || force || pullable)
+    {
+        aggroAtMs = 0;
+        return false;
+    }
+    if (held)
+    {
+        return false;
+    }
+    if (aggroSkipped)
+    {
+        aggroAtMs = nowMs;
+        return true;
+    }
+    if (aggroAtMs == 0)
+    {
+        return false;
+    }
+    if (dryEarned || aggroFresh(aggroAtMs, nowMs))
+    {
+        return true;
+    }
+    aggroAtMs = 0;
+    return false;
 }
 
 // ---- S415 R36c: the capped pass's barred hard target ----

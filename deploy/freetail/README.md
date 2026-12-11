@@ -1,4 +1,19 @@
-# Deploying sync41.5.32 on Freetail the way the test server ran it
+# Deploying sync41.5.43 on Freetail the way the test server runs it
+
+## Updating from the last PR (sync41.5.43, Dec 11)
+
+If Freetail already did the fresh start below, only these steps are needed:
+
+1. Merge, rebuild `xi_map`, stop the map.
+2. Add the new switches from `bots.lua.freetail` (the block marked sync41.5.43) to your `settings/bots.lua`. They are
+   on, as the test server runs them. `SHARDS` and `RESCUE_SHARDS` need a chat model that takes tool calls; set them to
+   false if you don't run one.
+3. Bot personalities are removed (Ryne, Dec 11). Back up `bot_pool`, then
+   `UPDATE bot_pool SET personality = NULL WHERE personality IS NOT NULL;`
+   A bot with no text gets one plain trait line the first time it chats.
+4. Start the map and check the log for `bots:` lines.
+
+## First deploy (sync41.5.32)
 
 These files reproduce the test server's setup for this PR: fresh start (every bot begins again at level 1 and levels
 the player way), the party and camp rules, activities, cohorts, and the Sages with the players' Waypoint linkshell.

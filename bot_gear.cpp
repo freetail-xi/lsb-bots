@@ -7,6 +7,8 @@
 //
 
 #include "bots.h"
+#include "bot_filler.h"
+#include "bot_trip_time.h"
 
 #include "common/database.h"
 #include "common/logging.h"
@@ -746,6 +748,15 @@ auto storedLevel(const CCharEntity* PChar, const uint8 job) -> uint8
 }
 
 } // namespace
+
+void teachSpells(CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    learnSpells(PChar);
+}
 
 // Goals card and ensurePlan share this pick. The support table stays in this file.
 auto nameHash(const Bot& bot, const uint8 race, const uint8 home) -> uint32
@@ -2227,20 +2238,21 @@ auto claimMainWeapon(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> boo
 void prepare(Bot& bot, sol::state& lua)
 {
     auto* PChar = bot.entity();
-    const auto level = PChar->GetMLevel();
-    // The first prepare of a login sets the level; only a later rise is a level-up.
-    if (bot.preparedLevel > 0 && level > bot.preparedLevel)
+    const auto level    = PChar->GetMLevel();
+    const auto job      = static_cast<uint8>(PChar->GetMJob());
+    const auto jobLevel = PChar->jobs.job[job];
+    // jobs.job, not GetMLevel. A level sync and a zone change move GetMLevel and are not a level-up.
+    // The job id is stored with the level. levelJob is updated on another cadence and would call a job change a ding.
+    if (filler::diaryReachedLevel(jobLevel, bot.preparedJob, job, bot.preparedJobId))
     {
-        noteEvent(bot, fmt::format("reached level {}", level));
+        noteEvent(bot, fmt::format("reached level {}", jobLevel));
         // A new level can open a vendor rank, a craft, or a drop. The old misses are tried again.
         bot.skipIds.clear();
         bot.bareRanged = false;
-        // Same job only. A job change is a new level, and the tick after think is what decides that.
-        if (bot.levelSeenSet && static_cast<uint8>(PChar->GetMJob()) == bot.levelJob)
-        {
-            bot.leveledAt = timer::now();
-        }
+        bot.leveledAt = timer::now();
     }
+    bot.preparedJob   = jobLevel;
+    bot.preparedJobId = job;
     bot.preparedLevel = level;
 
     if (const auto subJob = subJobScript(bot, PChar); !subJob.empty())
@@ -2761,10 +2773,13 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         PBag != nullptr && !bot.gather && !bot.fishing && !bot.crafting && !auctionBusy(bot) && !shopHoldsLoot(bot, PChar) && PBag->GetFreeSlotsCount() < kBagSpare)
     {
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
+        // S415 R51: PLAYER_ITEMS buys a gathering tool before the walk; the purge must not delete it.
+        // R51c: up to triptime::kGatherToolKeep of each (keepsGatherTool); extras may go.
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
-                                                         !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) &&
+                                                         !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) && !foodKept(PChar, PItem) &&
+                                                         !keepsGatherTool(PChar, PItem) &&
                                                          !tradeKept(PItem->getID()) && !(bstCook(bot) && ownsCraftMaterial(bot, PItem->getID())) && !keptScroll(PChar, PItem) &&
                                                          !bazaarProtects(bot, PChar, PItem) &&
                                                          !auctionProtects(bot, PChar, PItem))
@@ -2820,6 +2835,25 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         }
     }
 
+    // S415 R51b: the gathering tool buyGatherTool could not buy (gil short or no vendor), once per 6 hours.
+    // R51c: not while zoning or with a full bag (it waits for a later pass), and freeTool clears and the 6-hour
+    // stamp (by charId) is set only once the tool is in the main inventory, after the script below.
+    uint16 grantTool = 0;
+    if (bot.freeTool != 0)
+    {
+        auto*      PInv   = PChar->getStorage(xi::Container::Inventory);
+        const bool zoning = PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        if (gatherToolsHeld(PChar, bot.freeTool) > 0)
+        {
+            bot.freeTool = 0; // one came some other way; no grant, no stamp
+        }
+        else if (!zoning && PInv != nullptr && PInv->GetFreeSlotsCount() > 0)
+        {
+            grantTool = bot.freeTool;
+            script += fmt::format("p:addItem({{ id = {}, quantity = 1, silent = true }})\n", grantTool);
+        }
+    }
+
     // PLAYER_ITEMS: the want list buys these. Off, restock grants them as before.
     if (!playerItemsOn())
     {
@@ -2849,6 +2883,11 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     {
         const sol::error err = result;
         ShowErrorFmt("bots: restocking {} failed: {}", bot.name, err.what());
+    }
+    if (grantTool != 0 && gatherToolsHeld(PChar, grantTool) > 0)
+    {
+        bot.freeTool = 0;
+        noteFreeToolGiven(bot.charId, tick);
     }
 }
 
@@ -2895,7 +2934,7 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     // A level-75 Sage or an endgame shell's leader keeps its job: Bokuza went RNG 75 -> RDM 1 after a help and
     // would have stopped being a Sage at the next start.
     // Under 75 (FRESH_START) both still climb the card's job ladder.
-    if (sageFull(bot) || (shellLeader(bot.charId) && PChar->GetMLevel() >= 75))
+    if (sageFull(bot) || crafterBot(bot) || fillerBot(bot) || (shellLeader(bot.charId) && PChar->GetMLevel() >= 75))
     {
         return false;
     }
@@ -3099,6 +3138,11 @@ void reviewJob(Bot& bot)
 {
     if (!settingOr<bool>("bots.JOB_CHANGE", false))
     {
+        return;
+    }
+    if (crafterBot(bot) || fillerBot(bot))
+    {
+        bot.jobSeenLogin = true;
         return;
     }
     auto* PChar = bot.entity();
