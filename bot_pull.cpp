@@ -16,6 +16,8 @@
 //
 
 #include "bots.h"
+#include "bot_arrived.h"
+#include "bot_camp_stall.h"
 #include "bot_idle_party.h"
 #include "bot_party_comp.h"
 #include "bot_party_deaths.h"
@@ -120,6 +122,7 @@ struct PullCost
 struct Pull
 {
     uint32                pullerId{};
+    std::int64_t          lookAtMs{}; // CAMP_STALL_GUARD: last pull() stage, or when this puller was named (partyLocalMs). 0: never.
     xi::ZoneId            zone{};
     position_t            camp{};
     Stage                 stage{};
@@ -202,6 +205,9 @@ struct Pull
     std::int64_t                          nothingAtMs{};  // the puller last found nothing to pull
     // S415 R29 (6): made by autoCamp while the leader bot was on a mission trip (a pause on the way, not a camp party).
     bool                                  madeOnTrip{};
+    // ARRIVED_CAMP_CAP: opened for a head-out arrival that was still short. An established camp stays false,
+    // so a healer who leaves later keeps today's hold.
+    bool                                  fromArrived{};
     // S415 R37 (PULL_CLOCK_V2): the camp-stay clock (bot_pull_clock.h). Per stay: resetStay clears it.
     pullclock::Clock                      campClock;
     bool                                  clockMarks{}; // a family mark is active for this party in this zone (set each look)
@@ -213,6 +219,9 @@ struct Pull
     // party is exempt again (capExempt) until this Pull ends. Party-level: resetStay keeps it.
     bool                                  playerWaived{};
     bool                                  capTold{}; // S415 R44: the cap's party chat line was said (once per Pull)
+    // HUNTHELP_FIX: this camp is the player's spot. Reach is the leash, already clamped to kPullLimit.
+    bool                                  followCamp{};
+    float                                 followReach{};
 };
 
 // S415 R37 (PULL_CLOCK_V2): one reset for a camp or spot move (moveCamp and setCamp on a real move, clearCapDry when
@@ -323,6 +332,16 @@ struct Choice
     std::vector<std::string> avoid;
 };
 std::map<uint32, Choice> choices;
+
+struct ChoiceUndo
+{
+    bool   pending{};
+    uint32 leader{};
+    bool   had{};
+    Choice saved{};
+};
+ChoiceUndo gChoiceUndo;
+uint32     gFollowPlaced{};
 
 constexpr auto kGiveUpFor   = std::chrono::minutes(2);
 constexpr auto kDropChoice  = std::chrono::minutes(2); // a pull restriction with nothing in reach is dropped
@@ -859,6 +878,33 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
     const bool farOn        = readyOn && pullWithoutFarOn();
     int        farAtCamp    = -1;
     bool       farHealer    = false;
+    // ARRIVED_CAMP_CAP: the same bar as farMemberFree, and only for the pull this arrival opened.
+    // An established camp (fromArrived false), an ordered camp and a mission pull keep today's hold.
+    // The count is party members at the spot (HP at least 70), not farFree's pool-only count, and it is
+    // not written into farAtCamp (that sentinel is farFree's).
+    const int   partySize   = PChar->PParty != nullptr ? static_cast<int>(PChar->PParty->members.size()) : 1;
+    const bool  playerParty = PChar->PParty != nullptr && partyHasRealPlayer(PChar->PParty);
+    const auto* arrivedRec  = recruitFor(PChar);
+    const bool  arrivedState = pull.fromArrived && arrived::postArrival(arrivedCampCapOn(), arrivedRec != nullptr && arrivedRec->atCamp,
+                                                                         arrivedRec != nullptr && arrivedRec->farm,
+                                                                         arrivedRec != nullptr && arrivedRec->campAvg > 0, pull.ordered, pull.madeOnTrip,
+                                                                         playerParty);
+    int         arrivedHere = -1;
+    bool        arrivedHealer = false;
+    const auto  arrivedSkip = [&](const bool otherZone) -> bool
+    {
+        if (!otherZone || !arrivedState)
+        {
+            return false;
+        }
+        if (arrivedHere < 0)
+        {
+            const auto spot = arrivedSpot(PChar, pull.camp);
+            arrivedHere     = spot.count;
+            arrivedHealer   = spot.healer;
+        }
+        return arrived::skipFarHold(true, true, false, true, partySize, arrivedHere, arrivedHealer);
+    };
     const auto farFree      = [&](const partyready::MemberHold kind, const bool capped) -> bool
     {
         if (!farOn || kind != partyready::MemberHold::Away || !capped)
@@ -883,13 +929,13 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         }
         return partyready::farMemberFree(true, kind, capped, farAtCamp, farHealer);
     };
-    const auto farSay = [&](const CBattleEntity* PFar, const std::string& name, const char* state)
+    const auto farSay = [&](const CBattleEntity* PFar, const std::string& name, const char* state, const int atCamp)
     {
         if (pull.farFreeSaid.insert(PFar->id).second)
         {
             const auto* PLead = leaderOfParty(PChar);
             ShowInfoFmt("bots: {}'s party does not wait for {} ({}zone {}, {} at camp): it joins on arrival", PLead != nullptr ? PLead->getName() : PChar->getName(),
-                        name, state, static_cast<uint16>(PFar->getZone()), farAtCamp);
+                        name, state, static_cast<uint16>(PFar->getZone()), atCamp);
         }
     };
     std::vector<Member> party;
@@ -906,14 +952,29 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
                 const bool realDead = PMember->objtype == TYPE_PC && !isPoolChar(PMember->id);
                 if (farFree(partyready::MemberHold::Away, partyready::memberHoldCapped(partyready::MemberHold::Away, realInParty, realDead)))
                 {
-                    farSay(PMember, name, "down, ");
+                    farSay(PMember, name, "down, ", farAtCamp);
                     continue;
                 }
+            }
+            // ARRIVED_CAMP_CAP: the healer bar, only for this arrival's pull. A null zone is not "another zone",
+            // and the count is not written into farAtCamp.
+            if (PMember->loc.zone != nullptr && PMember->getZone() != PChar->getZone() && arrivedSkip(true))
+            {
+                farSay(PMember, name, "down, ", arrivedHere);
+                continue;
             }
             hold = { fmt::format("dead:{}", name), fmt::format("Waiting: {} is down.", name) };
         }
         else if (PMember->getZone() != PChar->getZone())
         {
+            // A follow camp sits on the player. A leader who is standing in another zone does not stall it.
+            // A zoning member (no zone) still counts as away. Switch off is the old getZone() compare only.
+            const auto* PLead = leaderOfParty(PChar);
+            const bool  zoning = zoningMemberIsAway(huntHelpFixOn(), PMember->loc.zone != nullptr);
+            if (!zoning && followLeaderSkipsAway(huntHelpFixOn(), pull.followCamp, PMember->loc.zone != nullptr, PChar->loc.zone != nullptr, PLead == PMember))
+            {
+                continue;
+            }
             hold = { fmt::format("away:{}", name), fmt::format("Waiting for {} to get here.", name) };
             kind = partyready::MemberHold::Away;
         }
@@ -925,6 +986,12 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
         if (!hold.first.empty())
         {
             const bool realMember = PMember->objtype == TYPE_PC && !isPoolChar(PMember->id);
+            // Zoning (no zone): the old away hold. Not an arrival skip, and not farFree's count.
+            if (PMember->loc.zone != nullptr && arrivedSkip(kind == partyready::MemberHold::Away))
+            {
+                farSay(PMember, name, "", arrivedHere);
+                continue;
+            }
             if (!readyOn || !partyready::memberHoldCapped(kind, realInParty, realMember))
             {
                 // Untimed: the next timed hold starts its own clock.
@@ -934,7 +1001,7 @@ auto waitingOn(CCharEntity* PChar, Pull& pull, const float trip, const timer::ti
             }
             if (farFree(kind, true))
             {
-                farSay(PMember, name, "");
+                farSay(PMember, name, "", farAtCamp);
                 continue;
             }
             if (pull.readyWaived.contains(PMember->id))
@@ -1248,6 +1315,16 @@ auto spotPullBoxed(const CCharEntity* PChar) -> bool
 
 auto spotPullReach(const CCharEntity* PChar) -> float
 {
+    if (PChar != nullptr)
+    {
+        if (huntHelpFixOn())
+        {
+            if (const auto* pull = pullFor(PChar); pull != nullptr && pull->followCamp)
+            {
+                return pull->followReach;
+            }
+        }
+    }
     if (!spotPullBoxed(PChar))
     {
         return kPullLimit;
@@ -1451,9 +1528,25 @@ auto pullLevels(const CCharEntity* PChar, const xi::ZoneId zone, const position_
     // S415 R47c: the short cap's lowHealerOnly: a composition cap (the look's raw one, before any R26 step) with a healer at
     // camp is healerCapOver's low branch (only low healers, melee tank). It reads the smoothed present above, like the cap.
     const bool lowOnly = rawOver.has_value() && partyCompAt(PChar, zone, camp).healer;
+    // ARRIVED_CAMP_CAP: this arrival's pull is sized by who is present, whether or not PARTY_LOCAL_FIRST is on.
+    // An established camp (fromArrived false) keeps the old size.
+    const auto byPresent = [&]() -> bool
+    {
+        if (!pull->fromArrived || pull->ordered || pull->madeOnTrip || partyHasRealPlayer(PChar->PParty))
+        {
+            return false;
+        }
+        if (!arrived::sizeByPresent(arrivedCampCapOn(), true))
+        {
+            return false;
+        }
+        const auto* PLead = PChar->PParty->GetLeader();
+        const auto* rec   = recruitByLeader(PLead != nullptr ? PLead->id : PChar->id);
+        return rec != nullptr && rec->atCamp && !rec->farm && rec->campAvg > 0;
+    }();
     auto out = pullcap::pullLevels(level, static_cast<int>(members.size()), avgAll, partyLocalFirstOn(), present, presentAvg, notch, lifted,
                                    partycomp::healerCapTop(compOver, presentAvg, avgAll), released, !rawOver.has_value(),
-                                   conTopAt(present, presentAvg, avgAll, rawOver, marks), !exempt, lowOnly);
+                                   conTopAt(present, presentAvg, avgAll, rawOver, marks), !exempt, lowOnly, byPresent);
     // S415 R37c: the link rule is off for 6+ here with a real healer and no mark, exempt and set_camp parties too (their
     // ceiling is untouched). An exempt party's compCapOver is nullopt whatever its healers: read its composition (only then).
     if (v2 && !marks && present >= preywin::kFullParty)
@@ -2262,6 +2355,44 @@ void finish(Pull& pull, const timer::time_point tick, const char* why)
 
 } // namespace
 
+static_assert(arrived::kSpotDrift == kCampDrift, "an arrived pull uses the drift pull() already pauses on");
+static_assert(arrived::kFarAtCamp == partyready::kFarFreeAtCamp, "the arrival bar uses pull-without-far's four");
+
+// ARRIVED_CAMP_CAP: the arrival bar's count. Alive (PAI first), in this zone, HP at least partyReady's 70,
+// within the gather range (40). A WHM, RDM, SCH, or GEO/WHM with MP is the healer. Trusts are not members.
+auto arrivedSpot(const CCharEntity* PChar, const position_t& camp) -> ArrivedSpot
+{
+    ArrivedSpot out;
+    if (PChar == nullptr || PChar->PParty == nullptr || PChar->loc.zone == nullptr)
+    {
+        return out;
+    }
+    for (const auto* PMember : PChar->PParty->members)
+    {
+        if (PMember == nullptr || PMember->PAI == nullptr || PMember->isDead() || PMember->loc.zone == nullptr)
+        {
+            continue;
+        }
+        if (PMember->getZone() != PChar->getZone() || PMember->GetHPP() < 70)
+        {
+            continue;
+        }
+        if (distance(PMember->loc.p, camp) > bots::kGatherRange)
+        {
+            continue;
+        }
+        ++out.count;
+        const auto job       = PMember->GetMJob();
+        const bool whmRdmSch = job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH;
+        const bool geoWhm    = job == xi::Job::GEO && PMember->GetSJob() == xi::Job::WHM;
+        if (partyready::farHealerCounts(geoWhm, whmRdmSch, PMember->GetMaxMP() > 0))
+        {
+            out.healer = true;
+        }
+    }
+    return out;
+}
+
 // For !bot: the party's camp and puller, and where the pull is at.
 auto pullStatus(const CCharEntity* PChar) -> std::string
 {
@@ -2324,13 +2455,36 @@ void moveCamp(CBattleEntity* PLeader, const position_t& pos)
     notePullZones();
 }
 
-void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
+void setPuller(CBattleEntity* PLeader, const uint32 pullerId, const bool fromArrived)
 {
     if (PLeader == nullptr) // a party between leaders, e.g. right after a leading bot logs out (issue #5)
     {
         return;
     }
-    const auto it = pulls.find(PLeader->id);
+    auto it = pulls.find(PLeader->id);
+    // Same helper again: the follow camp stays. Naming someone else ("Kost pull") ends it first,
+    // so followCamp and followReach are not handed to the new puller.
+    if (it != pulls.end() && it->second.followCamp && huntHelpFixOn() && it->second.pullerId == pullerId)
+    {
+        return;
+    }
+    if (it != pulls.end() && huntHelpFixOn() && followCampEndsOnNewPuller(it->second.followCamp, it->second.pullerId, pullerId))
+    {
+        const auto helperId = it->second.pullerId;
+        Choice     kept;
+        const auto choice = choices.find(PLeader->id);
+        const bool had    = choice != choices.end();
+        if (had)
+        {
+            kept = choice->second;
+        }
+        endFollowCamp(helperId);
+        if (had)
+        {
+            choices[PLeader->id] = std::move(kept);
+        }
+        it = pulls.find(PLeader->id);
+    }
     if (it != pulls.end() && it->second.zone == PLeader->getZone())
     {
         if (it->second.pullerId == pullerId)
@@ -2343,6 +2497,7 @@ void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
         pull.mob       = {};
         pull.announced = false;
         pull.waitSaid.clear();
+        pull.lookAtMs  = partyLocalMs(timer::now());
     }
     else
     {
@@ -2354,7 +2509,10 @@ void setPuller(CBattleEntity* PLeader, const uint32 pullerId)
                 camp = *center;
             }
         }
-        pulls[PLeader->id] = Pull{ .pullerId = pullerId, .zone = PLeader->getZone(), .camp = camp };
+        auto& created       = pulls[PLeader->id];
+        created             = Pull{ .pullerId = pullerId, .zone = PLeader->getZone(), .camp = camp };
+        created.lookAtMs    = partyLocalMs(timer::now());
+        created.fromArrived = fromArrived;
         notePullZones();
     }
     const auto* PPuller = zoneutils::GetChar(pullerId);
@@ -2405,6 +2563,272 @@ void setCamp(CBattleEntity* PLeader)
     pull.boundDry   = {}; // S415 R32
     notePullZones();
     ShowInfoFmt("bots: {}'s party camps at {:.0f},{:.0f}", PLeader->getName(), pull.camp.x, pull.camp.z);
+}
+
+auto placeFollowCamp(CBattleEntity* PLeader, const position_t& pos, const uint32 pullerId, const float reach) -> bool
+{
+    if (PLeader == nullptr || pullerId == 0)
+    {
+        return false;
+    }
+    const auto* who = zoneutils::GetChar(pullerId);
+    if (who == nullptr || who->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (PLeader->loc.zone != nullptr)
+    {
+        setCamp(PLeader);
+    }
+    auto& pull       = pulls[PLeader->id];
+    pull.camp        = pos;
+    pull.zone        = who->getZone(); // the player's zone, not a party leader who is somewhere else
+    pull.pullerId    = pullerId;
+    pull.stage       = Stage::Waiting;
+    pull.mob         = {};
+    pull.ordered     = true;
+    pull.followCamp  = true;
+    pull.followReach = reach;
+    pull.lookAtMs    = partyLocalMs(timer::now());
+    notePullZones();
+    ShowInfoFmt("bots: {} camps at the player's spot {:.0f},{:.0f} and pulls", who->getName(), pos.x, pos.z);
+    return true;
+}
+
+void shiftFollowCamp(CBattleEntity* PLeader, const position_t& pos)
+{
+    if (PLeader == nullptr)
+    {
+        return;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || !it->second.followCamp)
+    {
+        return;
+    }
+    it->second.camp = pos;
+    if (const auto* who = zoneutils::GetChar(it->second.pullerId); who != nullptr && who->loc.zone != nullptr)
+    {
+        it->second.zone = who->getZone();
+    }
+}
+
+auto followCampLeashed(const CBattleEntity* PLeader) -> bool
+{
+    if (PLeader == nullptr)
+    {
+        return false;
+    }
+    const auto it = pulls.find(PLeader->id);
+    return it != pulls.end() && it->second.followCamp;
+}
+
+void releaseFollowLeash(CBattleEntity* PLeader)
+{
+    if (PLeader == nullptr)
+    {
+        return;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || !it->second.followCamp)
+    {
+        return;
+    }
+    it->second.followCamp  = false;
+    it->second.followReach = 0.0f;
+}
+
+void endFollowCamp(const uint32 charId)
+{
+    if (charId == 0)
+    {
+        return;
+    }
+    std::vector<uint32> leaders;
+    for (const auto& [leaderId, pull] : pulls)
+    {
+        if (pull.followCamp && (leaderId == charId || pull.pullerId == charId))
+        {
+            leaders.push_back(leaderId);
+        }
+    }
+    for (const auto leaderId : leaders)
+    {
+        auto* leader = zoneutils::GetChar(leaderId);
+        if (leader == nullptr)
+        {
+            pulls.erase(leaderId);
+            choices.erase(leaderId);
+            notePullZones();
+            continue;
+        }
+        // The row is the follow camp. Leaving it with the flag cleared still counts as a camp
+        // (hasPull, campBlocked) and the next party in the zone does not start clean.
+        breakCamp(leader);
+    }
+}
+
+void commitPullChoice()
+{
+    gChoiceUndo = {};
+}
+
+void rollbackPullChoice()
+{
+    if (!gChoiceUndo.pending)
+    {
+        return;
+    }
+    if (gChoiceUndo.had)
+    {
+        choices[gChoiceUndo.leader] = std::move(gChoiceUndo.saved);
+    }
+    else
+    {
+        choices.erase(gChoiceUndo.leader);
+    }
+    gChoiceUndo = {};
+}
+
+void markFollowCampPlaced(const uint32 leaderId)
+{
+    gFollowPlaced = leaderId;
+}
+
+auto takeFollowCampPlaced() -> uint32
+{
+    const auto id = gFollowPlaced;
+    gFollowPlaced = 0;
+    return id;
+}
+
+void undoPlacedFollowCamp(const uint32 leaderId)
+{
+    if (leaderId == 0)
+    {
+        return;
+    }
+    if (auto* leader = zoneutils::GetChar(leaderId); leader != nullptr)
+    {
+        if (followCampLeashed(leader))
+        {
+            breakCamp(leader);
+        }
+        return;
+    }
+    if (const auto it = pulls.find(leaderId); it != pulls.end() && it->second.followCamp)
+    {
+        pulls.erase(it);
+        choices.erase(leaderId);
+        notePullZones();
+    }
+}
+
+auto followHoldSay(CCharEntity* PChar, const position_t& at) -> std::string
+{
+    if (PChar == nullptr || PChar->PAI == nullptr || PChar->loc.zone == nullptr)
+    {
+        return {};
+    }
+    // A copy: waitingOn stamps clocks and the far-member log. This look must not write the party's pull.
+    Pull look;
+    auto copied = false;
+    if (PChar->PParty != nullptr)
+    {
+        if (const auto* leader = PChar->PParty->GetLeader(); leader != nullptr)
+        {
+            if (const auto it = pulls.find(leader->id); it != pulls.end())
+            {
+                look   = it->second;
+                copied = true;
+            }
+        }
+    }
+    if (!copied)
+    {
+        for (const auto* member : withTrusts(PChar))
+        {
+            if (member != nullptr)
+            {
+                look.farFreeSaid.insert(member->id);
+            }
+        }
+    }
+    look.followCamp = true;
+    look.ordered    = true;
+    look.zone       = PChar->getZone();
+    look.camp       = at;
+    const auto held = waitingOn(PChar, look, 0.0f, timer::now());
+    if (held.first.empty())
+    {
+        return {};
+    }
+    if (!held.second.empty())
+    {
+        return held.second;
+    }
+    // A single fight ("busy") has a key and no line. pull() holds; the gate has to say why.
+    return "Waiting: the party is in a fight.";
+}
+
+auto huntFollowBlock(CCharEntity* PChar, const position_t& at, const float reach, const bool named) -> HuntPullBlock
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->PAI == nullptr)
+    {
+        return HuntPullBlock::Range;
+    }
+    const auto lv    = pullLevels(PChar, PChar->getZone(), at, nullptr);
+    const int  level = lv.level;
+    const int  tough = lv.toughest;
+    bool       inRange = false;
+    bool       conOk   = false;
+    snapshotMobs(PChar->loc.zone, [&](CMobEntity* PMob)
+    {
+        if (PMob == nullptr || PMob->PAI == nullptr)
+        {
+            return;
+        }
+        if (distance(at, PMob->loc.p) > reach)
+        {
+            return;
+        }
+        if (takenByPuller(PChar, PMob))
+        {
+            return;
+        }
+        if (named)
+        {
+            if (!asked(PChar, PMob))
+            {
+                return;
+            }
+        }
+        else if (unwanted(PChar, PMob))
+        {
+            return;
+        }
+        // unpullable's distance is spotPullReach. The leash is `reach`, checked above, so "too far" still counts.
+        const auto* why = unpullable(PChar, PMob, at, level, kFallbackGap, tough);
+        if (why == nullptr || std::string_view(why) == "too far")
+        {
+            inRange = true;
+            conOk   = true;
+            return;
+        }
+        if (std::string_view(why) == "wrong level")
+        {
+            inRange = true;
+        }
+    });
+    if (!inRange)
+    {
+        return HuntPullBlock::Range;
+    }
+    if (!conOk)
+    {
+        return HuntPullBlock::Con;
+    }
+    return HuntPullBlock::None;
 }
 
 void breakCamp(CBattleEntity* PLeader)
@@ -2544,12 +2968,28 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
     }
 
     const auto said = lowerCase(text);
+    const auto armChoice = [&]()
+    {
+        if (gChoiceUndo.pending)
+        {
+            return;
+        }
+        gChoiceUndo.pending = true;
+        gChoiceUndo.leader  = PLeader->id;
+        if (const auto it = choices.find(PLeader->id); it != choices.end())
+        {
+            gChoiceUndo.had   = true;
+            gChoiceUndo.saved = it->second;
+        }
+    };
     if (saysPhrase(said, { "pull anything", "pull everything", "pull whatever", "anything is fine", "anything goes", "any monster", "any mob" }))
     {
-        if (choices.erase(PLeader->id) == 0)
+        if (!choices.contains(PLeader->id))
         {
             return std::nullopt;
         }
+        armChoice();
+        choices.erase(PLeader->id);
         return "You were just told to pull anything again, and you will.";
     }
 
@@ -2697,6 +3137,7 @@ auto pullChoice(const std::string& text, CCharEntity* PSpeaker) -> std::optional
         return std::nullopt;
     }
 
+    armChoice();
     auto& choice = choices[PLeader->id];
     if (choice.zone != PSpeaker->getZone())
     {
@@ -2901,6 +3342,96 @@ auto pullReport(CCharEntity* PPuller) -> std::string
                            : "You're the party's puller, at camp. " + outlook;
 }
 
+namespace
+{
+
+// The pool member pullerRank likes best, among those `ready` accepts. Lower rank wins. A tie keeps the earlier member.
+template <typename Ready>
+auto bestPuller(CParty* PParty, Ready&& ready) -> CBattleEntity*
+{
+    if (PParty == nullptr)
+    {
+        return nullptr;
+    }
+    CBattleEntity* PPuller = nullptr;
+    for (auto* PMember : PParty->members)
+    {
+        if (PMember == nullptr || !ready(PMember))
+        {
+            continue;
+        }
+        if (PPuller == nullptr || pullerRank(PMember->GetMJob(), PMember->GetMLevel()) < pullerRank(PPuller->GetMJob(), PPuller->GetMLevel()))
+        {
+            PPuller = PMember;
+        }
+    }
+    return PPuller;
+}
+
+auto stallMember(const CBattleEntity* PMember, const xi::ZoneId zone) -> campstall::Member
+{
+    campstall::Member view;
+    if (PMember == nullptr)
+    {
+        return view;
+    }
+    view.id     = PMember->id;
+    view.inZone = PMember->loc.zone != nullptr && PMember->getZone() == zone;
+    if (const auto* PChar = dynamic_cast<const CCharEntity*>(PMember); PChar != nullptr)
+    {
+        view.zoning = charZoning(PChar);
+    }
+    view.alive = PMember->PAI != nullptr && !PMember->isDead();
+    return view;
+}
+
+// A party is six. The buffer is the caller's, so a camped leader does not allocate on the tick.
+auto fillStallMembers(const CParty* PParty, const xi::ZoneId zone, const std::span<campstall::Member> buf) -> std::span<campstall::Member>
+{
+    std::size_t n = 0;
+    if (PParty == nullptr)
+    {
+        return buf.first(0);
+    }
+    for (const auto* PMember : PParty->members)
+    {
+        if (n >= buf.size())
+        {
+            break;
+        }
+        buf[n] = stallMember(PMember, zone);
+        ++n;
+    }
+    return buf.first(n);
+}
+
+} // namespace
+
+// ARRIVED_CAMP_CAP: the post-arrival, no-pull state. Not an established camp (no Pull yet), not a farm,
+// not a head-out still walking, not a mission, not a real player's party.
+auto arrivedNoPullOpen(const CCharEntity* PLeader) -> bool
+{
+    if (!arrivedCampCapOn() || PLeader == nullptr || PLeader->PParty == nullptr || PLeader->PParty->GetLeader() != PLeader)
+    {
+        return false;
+    }
+    if (partyHasRealPlayer(PLeader->PParty))
+    {
+        return false;
+    }
+    const auto* who = missionBot(PLeader->id);
+    if (who != nullptr && (who->mission || who->headingOut || who->returnUntil != timer::time_point{} || who->withPlayer))
+    {
+        return false;
+    }
+    const auto* rec = recruitFor(PLeader);
+    if (rec == nullptr)
+    {
+        return false;
+    }
+    return arrived::postArrival(true, rec->atCamp, rec->farm, rec->campAvg > 0, false, false, false);
+}
+
 // A party of two or more bots on their own camps where its leader stands, with its best puller pulling.
 // The caller asks once the party is together and fit; true while the party is camped.
 auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
@@ -2940,8 +3471,35 @@ auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
         }
         return false;
     }
-    if (pullFor(PLeader) != nullptr)
+    if (const auto* existing = pullFor(PLeader); existing != nullptr)
     {
+        // CAMP_STALL_GUARD: a Pull that already exists never reached setPuller again, so a puller who left or died
+        // stayed named and pull() never ran. Name another pool member who can look. Same zone only: setPuller in a
+        // different zone would rebuild the camp on the leader.
+        if (campStallGuardOn() && PLeader->PParty != nullptr && existing->zone == PLeader->getZone())
+        {
+            campstall::Member buf[16];
+            const auto        members = fillStallMembers(PLeader->PParty, existing->zone, buf);
+            const bool        stale   = campstall::pullerStale(existing->pullerId, members);
+            if (campstall::replaceStalePuller(true, stale, partyHasRealPlayer(PLeader->PParty), existing->ordered))
+            {
+                const auto zone     = existing->zone;
+                auto*      PNamed   = bestPuller(PLeader->PParty, [&](const CBattleEntity* PMember)
+                {
+                    return isPoolChar(PMember->id) && campstall::memberReady(stallMember(PMember, zone));
+                });
+                if (PNamed != nullptr)
+                {
+                    // The old puller will not finish an outbound pull. Close it before the new one is named,
+                    // or the mob stays forgotten and the next look can claim a second.
+                    if (const auto it = pulls.find(PLeader->id); it != pulls.end() && it->second.stage != Stage::Waiting)
+                    {
+                        finish(it->second, timer::now(), "puller replaced");
+                    }
+                    setPuller(PLeader, PNamed->id);
+                }
+            }
+        }
         return campSpot(PLeader).has_value();
     }
 
@@ -2954,18 +3512,60 @@ auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
     }
 
     // The leader is eligible. A bard (or whoever pullerRank likes) who is leading should be the one who runs out.
-    CBattleEntity* PPuller = nullptr;
-    for (auto* PMember : PLeader->PParty->members)
-    {
-        if (isPoolChar(PMember->id) &&
-            (PPuller == nullptr || pullerRank(PMember->GetMJob(), PMember->GetMLevel()) < pullerRank(PPuller->GetMJob(), PPuller->GetMLevel())))
-        {
-            PPuller = PMember;
-        }
-    }
+    auto* PPuller = bestPuller(PLeader->PParty, [](const CBattleEntity* PMember) { return isPoolChar(PMember->id); });
     if (PPuller == nullptr)
     {
         return false;
+    }
+
+    // ARRIVED_CAMP_CAP, and only this arrival (no Pull yet). The rank winner can be a bot still in another zone.
+    // Name someone alive at the spot. Nobody there: leave the party with no Pull. A later, better puller takes
+    // over only through the existing rank path (a stale puller), not from here. A table spot the leader is
+    // standing outside the drift of is not opened: pull() would hold it as "away" and the drop clock would stop.
+    bool fromArrived = false;
+    if (arrivedNoPullOpen(PLeader))
+    {
+        fromArrived = true;
+        const auto center = tableSpotCenter(PLeader);
+        auto       campAt = center;
+        if (!campAt.has_value())
+        {
+            if (const auto* rec = recruitFor(PLeader); rec != nullptr && rec->atCamp)
+            {
+                campAt = rec->spot;
+            }
+        }
+        float leaderDist = 0.0f;
+        if (center.has_value())
+        {
+            leaderDist = distance(PLeader->loc.p, *center);
+        }
+        if (!arrived::spotNearEnough(center.has_value(), leaderDist) || !campAt.has_value())
+        {
+            // No Pull on a table spot the leader is outside the drift of. true, not false: the caller
+            // treats false as "not camped", and a party that is ready then hunts instead of standing
+            // for the 20-minute drop.
+            return true;
+        }
+        const auto here = [&](const CBattleEntity* PMember) -> bool
+        {
+            if (PMember == nullptr || !isPoolChar(PMember->id))
+            {
+                return false;
+            }
+            const bool inZone = PMember->loc.zone != nullptr && PMember->getZone() == PLeader->getZone();
+            const bool alive  = PMember->PAI != nullptr && !PMember->isDead();
+            const bool atSpot = inZone && alive && distance(PMember->loc.p, *campAt) <= bots::kGatherRange;
+            return arrived::pullerOk(true, inZone, alive, atSpot);
+        };
+        auto*      PHere        = bestPuller(PLeader->PParty, here);
+        const bool winnerAtSpot = here(PPuller);
+        if (arrived::unnamedPuller(true, winnerAtSpot, PHere != nullptr) || PHere == nullptr)
+        {
+            // Nobody alive at the spot. Same as the drift refusal: hold, do not hunt.
+            return true;
+        }
+        PPuller = PHere;
     }
 
     // S415 R37b (PULL_CLOCK_V2): not on a spot the camp clock dropped for this party in the last 30 min (no other spot here:
@@ -2974,7 +3574,7 @@ auto autoCamp(CCharEntity* PLeader, const bool withPlayer) -> bool
     {
         return false;
     }
-    setPuller(PLeader, PPuller->id);
+    setPuller(PLeader, PPuller->id, fromArrived);
     // S415 R29 (6): a mission leader standing still outdoors (waiting for invitees or an hourglass on the way to a
     // battlefield) gets a Pull here; it is not a camp party, so onMission does not drop the leader's trip for it.
     if (const auto* who = missionBot(PLeader->id); who != nullptr && who->mission)
@@ -3502,6 +4102,7 @@ void watchIdleParty(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     f.hasCamp        = pull != nullptr;
     f.heading        = bot.headingOut || bot.returnUntil != timer::time_point{};
     f.recruiting     = rec != nullptr && rec->campAvg == 0 && !rec->atCamp;
+    f.arrived        = pull == nullptr && !f.heading && rec != nullptr && rec->atCamp && rec->campAvg > 0 && !rec->farm && PChar->getZone() == rec->zone;
     f.town           = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
     f.members        = static_cast<int>(PChar->PParty->members.size());
     if (PChar->isDead())
@@ -3556,6 +4157,9 @@ void watchIdleParty(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         {
             f.capTop = pullcap::maxPullLevel(pullLevels(PChar, pull, pull->camp));
         }
+        // Label only, not CAMP_STALL_GUARD: "unknown" at camp was "no Waiting look for 90 s".
+        campstall::Member buf[16];
+        f.noLook = campstall::lookWhy(pull->pullerId, fillStallMembers(PChar->PParty, pull->zone, buf));
     }
     else
     {
@@ -3566,14 +4170,68 @@ void watchIdleParty(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     {
         f.note = row.note;
     }
+    f.here = here;
     const auto v     = idleparty::classify(f);
     const auto state = idleparty::stateName(v.state, f.town);
     const int  headZone  = bot.returnCamp ? static_cast<int>(bot.returnCamp->zone) : 0;
     const int  standZone = static_cast<int>(PChar->getZone());
     const auto campText  = idleparty::campField(pull != nullptr, pull != nullptr ? static_cast<int>(pull->zone) : 0, f.heading, headZone, standZone);
-    ShowInfoFmt("bots: idle party: {} ({} members, {} {}, camp {}, idle {} min): {} - {}", PChar->getName(), f.members, here,
-                pull != nullptr ? "at camp" : "here", campText, (now - std::max(row.firstSeenMs, row.lastPullMs)) / 60'000, state, v.reason);
+    // Label only: this state used to print "in the field with no camp - no camp yet".
+    std::string shown = state + " - " + v.reason;
+    if (v.category == "arrived waiting")
+    {
+        shown = v.reason;
+    }
+    ShowInfoFmt("bots: idle party: {} ({} members, {} {}, camp {}, idle {} min): {}", PChar->getName(), f.members, here,
+                pull != nullptr ? "at camp" : "in zone", campText, (now - std::max(row.firstSeenMs, row.lastPullMs)) / 60'000, shown);
     idleHour.seen[PChar->id] = { state, v.category };
+}
+
+auto campStallLook(const CCharEntity* PLeader) -> std::optional<CampStallLook>
+{
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr)
+    {
+        return std::nullopt;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || it->second.zone != PLeader->getZone())
+    {
+        return std::nullopt;
+    }
+    const auto& pull = it->second;
+    CampStallLook out;
+    out.lookAt  = pull.lookAtMs;
+    out.pullOut = pull.stage != Stage::Waiting;
+    // A puller who can no longer run pull() will never finish an outbound pull. That is not a pull out.
+    if (out.pullOut && PLeader->PParty != nullptr)
+    {
+        campstall::Member buf[16];
+        const auto        members = fillStallMembers(PLeader->PParty, pull.zone, buf);
+        if (campstall::pullerStale(pull.pullerId, members))
+        {
+            out.pullOut = false;
+        }
+    }
+    out.since = pull.lookAtMs;
+    if (out.since <= 0)
+    {
+        out.since = pull.campAtMs;
+    }
+    return out;
+}
+
+void notePullLook(CCharEntity* PLeader, const timer::time_point tick)
+{
+    if (PLeader == nullptr || PLeader->loc.zone == nullptr)
+    {
+        return;
+    }
+    const auto it = pulls.find(PLeader->id);
+    if (it == pulls.end() || it->second.zone != PLeader->getZone())
+    {
+        return;
+    }
+    it->second.lookAtMs = partyLocalMs(tick);
 }
 
 // S415 R32 (PARTY_LOCAL_FIRST): the leader's camp is dry after a lift (only prey above the bounded window).
@@ -4058,12 +4716,47 @@ auto hardPull(const CCharEntity* PChar, const pullcap::PullLevels& lv, const CMo
     return preywin::conOf(level, static_cast<int>(PMob->GetMLevel()), baseExpOf) >= SoloCon::VeryTough;
 }
 
+namespace
+{
+
+// The real player this follow camp is walking with. The puller's own position is not the drift anchor.
+auto followCampPlayer(const CCharEntity* PChar) -> CBattleEntity*
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return nullptr;
+    }
+    for (auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member->objtype == TYPE_PC && !isPoolChar(member->id))
+        {
+            return member;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
 auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLeader, const timer::time_point tick) -> bool
 {
     auto* pull = pullFor(PChar);
     // leaderOf() is null when this bot leads. A leader who is the puller still has a camp to pull to.
     CBattleEntity* PCamp = PLeader != nullptr ? PLeader : leaderOfParty(PChar);
-    if (pull == nullptr || pull->pullerId != PChar->id || PCamp == nullptr || PCamp->getZone() != PChar->getZone())
+    // A follow camp is the player's spot. A party leader in another zone must not abort the pull.
+    const bool follow = pull != nullptr && pull->followCamp && huntHelpFixOn();
+    if (pull == nullptr || pull->pullerId != PChar->id)
+    {
+        return false;
+    }
+    if (follow)
+    {
+        if (PChar->loc.zone == nullptr)
+        {
+            return false;
+        }
+    }
+    else if (PCamp == nullptr || PCamp->getZone() != PChar->getZone())
     {
         return false;
     }
@@ -4109,7 +4802,26 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
     const auto camp = pull->camp;
     const bool town = (static_cast<uint16>(PChar->loc.zone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) != 0;
     // A leader who pulls leaves camp on every pull, so only another leader's drift holds pulls.
-    if (town || pull->zone != PChar->getZone() || (PCamp != PChar && distance(PCamp->loc.p, camp) > kCampDrift))
+    // A follow camp measures the player against the camp. The puller is PChar, which would skip the check.
+    auto           drifted  = false;
+    CBattleEntity* followed = nullptr;
+    if (follow)
+    {
+        followed            = followCampPlayer(PChar);
+        const bool present  = followed != nullptr && followed->loc.zone != nullptr;
+        const bool sameZone = present && followed->getZone() == PChar->getZone();
+        auto       away     = 0.0f;
+        if (sameZone)
+        {
+            away = distance(followed->loc.p, camp);
+        }
+        drifted = followPlayerAway(present, sameZone, away, kCampDrift);
+    }
+    else
+    {
+        drifted = PCamp != PChar && distance(PCamp->loc.p, camp) > kCampDrift;
+    }
+    if (town || pull->zone != PChar->getZone() || drifted)
     {
         if (pull->stage == Stage::Outbound)
         {
@@ -4119,7 +4831,23 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         {
             if (!town && pull->zone == PChar->getZone())
             {
-                waitSay("away", fmt::format("Holding pulls while {} is away from camp.", PCamp->getName()));
+                std::string who;
+                if (follow)
+                {
+                    if (followed != nullptr && !followed->getName().empty())
+                    {
+                        who = followed->getName();
+                    }
+                    else
+                    {
+                        who = "the player";
+                    }
+                }
+                else
+                {
+                    who = PCamp->getName();
+                }
+                waitSay("away", fmt::format("Holding pulls while {} is away from camp.", who));
             }
             return false;
         }
@@ -4127,10 +4855,18 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
 
     auto* PMob = pull->mob.resolve<CMobEntity>();
 
+    // CAMP_STALL_GUARD reads this. Every stage start counts as a look, including a hold that returns just below.
+    // The early returns above (leader away, town, wrong zone) are not a stage, so they do not refresh it.
+    const auto stampLook = [&]()
+    {
+        pull->lookAtMs = partyLocalMs(tick);
+    };
+
     switch (pull->stage)
     {
         case Stage::Waiting:
         {
+            stampLook();
             if (!pull->force && tick < pull->heldUntil)
             {
                 return false;
@@ -4788,6 +5524,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         }
         case Stage::Outbound:
         {
+            stampLook();
             // Ours once it's coming for the puller or fighting anyone in the party.
             const bool partyOwns = PMob != nullptr && PMob->m_OwnerID.isSet() &&
                                    std::ranges::any_of(PChar->PParty->members, [&](const CBattleEntity* PMember) { return PMember->id == PMob->m_OwnerID.UniqueNo; });
@@ -4881,6 +5618,7 @@ auto pull(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity* PLea
         }
         case Stage::Returning:
         {
+            stampLook();
             // A link gets put to sleep if the puller has a sleep; either way it keeps running and the tank takes them at camp.
             std::vector<CMobEntity*> links;
             snapshotHot(PChar->loc.zone, 

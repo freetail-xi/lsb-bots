@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_camp_reach.h"
 
 #include "common/database.h"
 #include "common/enum_traits.h"
@@ -354,6 +355,19 @@ struct CachedCamps
     std::vector<Place> camps;
 };
 
+static auto applyCampBans(std::vector<Place> camps) -> std::vector<Place>
+{
+    if (!campPointBanOn() || camps.empty())
+    {
+        return camps;
+    }
+    const auto nowMs = partyLocalMs(timer::now());
+    std::erase_if(camps, [&](const Place& camp) {
+        return campreach::campPointBanned(campreach::sharedCampBans(), static_cast<uint16>(camp.zone), camp.pos.x, camp.pos.z, nowMs);
+    });
+    return camps;
+}
+
 auto findCamps(const uint8 level) -> std::vector<Place>
 {
     static std::array<CachedCamps, 256> cache{};
@@ -361,7 +375,7 @@ auto findCamps(const uint8 level) -> std::vector<Place>
     const auto                          now = timer::now();
     if (row.when != timer::time_point{} && now >= row.when && now - row.when < kCampCache)
     {
-        return row.camps;
+        return applyCampBans(row.camps);
     }
 
     std::vector<Place> camps;
@@ -384,7 +398,7 @@ auto findCamps(const uint8 level) -> std::vector<Place>
 
     row.when  = now;
     row.camps = camps;
-    return row.camps;
+    return applyCampBans(row.camps);
 }
 
 auto campZoneNames(const uint8 level, const std::size_t count) -> std::vector<std::string>

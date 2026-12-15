@@ -49,6 +49,7 @@ int main()
     check(std::string(engageKeptLabel(EngageKept::Company)) == "company", "company");
     check(std::string(engageKeptLabel(EngageKept::Farm)) == "farm", "farm");
     check(std::string(engageKeptLabel(EngageKept::Weak)) == "even or easier", "even or easier");
+    check(std::string(engageKeptLabel(EngageKept::Road)) == "lvl18", "lvl18");
     check(std::string(engageKeptLabel(EngageKept::Refused)).empty(), "a refused fight has no kept label");
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

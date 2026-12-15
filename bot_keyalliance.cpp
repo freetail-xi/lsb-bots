@@ -255,20 +255,6 @@ auto partyInReach(const CCharEntity* PLeader, const CCharEntity* POther) -> bool
     return true;
 }
 
-// 0x077 Group Change 2, Kind Party, ChangeKind SetPartyLeader. The current leader sends it
-// (0x077_group_change2.cpp validate requires isPartyLeader). AssignPartyRole then SetLeader.
-void handPartyLead(Bot& leader, PacketSystem& packets, const std::string& name)
-{
-    auto  packet = makePacket<GP_CLI_COMMAND_GROUP_CHANGE2>();
-    auto* change = packet->as<GP_CLI_COMMAND_GROUP_CHANGE2>();
-    std::memset(change->sName, 0, sizeof(change->sName));
-    const auto bytes = std::min(name.size(), sizeof(change->sName) - 1);
-    std::memcpy(change->sName, name.data(), bytes);
-    change->Kind       = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_CHANGE2_KIND::Party);
-    change->ChangeKind = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_CHANGE2_CHANGEKIND::SetPartyLeader);
-    send(leader, packets, *packet);
-}
-
 struct AllianceView
 {
     bool real{};
@@ -691,6 +677,20 @@ void cohortPass(const uint8 cohort, std::vector<Bot>& online, PacketSystem& pack
 }
 
 } // namespace
+
+// 0x077 Group Change 2, Kind Party, ChangeKind SetPartyLeader. The current leader sends it
+// (0x077_group_change2.cpp validate requires isPartyLeader). AssignPartyRole then SetLeader.
+void handPartyLead(Bot& leader, PacketSystem& packets, const std::string& name)
+{
+    auto  packet = makePacket<GP_CLI_COMMAND_GROUP_CHANGE2>();
+    auto* change = packet->as<GP_CLI_COMMAND_GROUP_CHANGE2>();
+    std::memset(change->sName, 0, sizeof(change->sName));
+    const auto bytes = std::min(name.size(), sizeof(change->sName) - 1);
+    std::memcpy(change->sName, name.data(), bytes);
+    change->Kind       = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_CHANGE2_KIND::Party);
+    change->ChangeKind = static_cast<uint8_t>(GP_CLI_COMMAND_GROUP_CHANGE2_CHANGEKIND::SetPartyLeader);
+    send(leader, packets, *packet);
+}
 
 auto skyZoneHere(const xi::ZoneId zone) -> bool
 {

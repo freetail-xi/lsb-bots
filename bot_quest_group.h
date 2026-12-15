@@ -27,11 +27,47 @@ namespace bots::questgroup
 
 // ---- (1) errand trip caps ----
 
-// The trip labels routeToZone gets from the mission, bag and hourglass runners (bot_mission.cpp goTo, bot_bags.cpp,
-// bot_hourglass.cpp). Every other label (party, pfollow, camp, recruit, citizen, shop, free time) keeps the old cap.
+// The trip's own zone move. travel() lets these through while a mission is set. "subjob" is the
+// item walk goTo used to label "mission". One list: errandTrip, tripLiteral and travel() all use it.
+inline auto ownTripLiteral(const std::string_view what) -> const char*
+{
+    if (what == "mission")
+    {
+        return "mission";
+    }
+    if (what == "subjob")
+    {
+        return "subjob";
+    }
+    if (what == "hourglass")
+    {
+        return "hourglass";
+    }
+    if (what == "bag")
+    {
+        return "bag";
+    }
+    return nullptr;
+}
+
+inline auto isOwnTripLabel(const std::string_view what) -> bool
+{
+    return ownTripLiteral(what) != nullptr;
+}
+
+inline auto isOwnTripLabel(const char* const what) -> bool
+{
+    if (what == nullptr)
+    {
+        return false;
+    }
+    return isOwnTripLabel(std::string_view(what));
+}
+
+// Every other label (party, pfollow, camp, recruit, citizen, shop, free time) keeps the old cap.
 inline auto errandTrip(const std::string_view what) -> bool
 {
-    return what == "mission" || what == "bag" || what == "hourglass";
+    return isOwnTripLabel(what);
 }
 
 // Minutes the planner may price this trip at. Off, or not an errand, or a quest cap not above the hop cap: the hop cap.
@@ -280,17 +316,164 @@ inline auto insideBox(const float x, const float z, const float x0, const float 
 // A subjob, job or limit-break runner's farm mob is exempt from the tough-pick check (scriptedFight: tripRunner), and
 // the subjob farm takes "any living drop" (farmSpotPrefer) with no con check: a THF18 farmed its subjob item from a
 // lv23-26 Ghoul in Outer Horutoto. With SAFE_SOLO_PICKS an unpartied runner does not take a Very Tough or worse mob.
-// `con` is CheckMob's EMobDifficulty (VeryTough 6, IncrediblyTough 7).
+// `con` is CheckMob's EMobDifficulty (EvenMatch 4, Tough 5, VeryTough 6, IncrediblyTough 7).
+// RUNNER_FARM_EVEN_ONLY (evenOnly): an unpartied runner also refuses Tough and worse. Off: Tough is kept.
+// allowTough (SUBJOB_LEVEL_FIRST at SUBJOB_SOLO_LEVEL): Tough is kept even when evenOnly is on. Very Tough and
+// worse stay on the old rule. It does not refuse a mob that rule already kept.
+inline constexpr std::uint8_t kEvenMatch = 4;
+inline constexpr std::uint8_t kTough     = 5;
 inline constexpr std::uint8_t kVeryTough = 6;
-inline auto runnerFarmRefused(const bool safe, const bool party, const std::uint8_t con) -> bool
+inline auto runnerFarmRefused(const bool safe, const bool party, const std::uint8_t con, const bool evenOnly = false, const bool allowTough = false) -> bool
 {
-    return safe && !party && con >= kVeryTough;
+    if (party)
+    {
+        return false;
+    }
+    if (allowTough && con <= kTough)
+    {
+        return false;
+    }
+    if (evenOnly && con >= kTough)
+    {
+        return true;
+    }
+    return safe && con >= kVeryTough;
+}
+
+// Activity::Farm's pick window for a subjob runner. Not a subjob trip: the old window (always kept).
+// Otherwise the mob stays in the window only when runnerFarmRefused would keep it.
+inline auto subjobFarmWindowKeeps(const bool subjob, const bool safe, const bool party, const std::uint8_t con, const bool evenOnly = false, const bool allowTough = false) -> bool
+{
+    if (!subjob)
+    {
+        return true;
+    }
+    return !runnerFarmRefused(safe, party, con, evenOnly, allowTough);
+}
+
+// farmSpotPrefer's candidates. Rank is the old one (preferred zone and up, then here, then any up, then a down spawn
+// in the preferred zone). evenOnly skips a spawn whose con is known and above Even Match, so an Even Match drop in
+// the same zone wins over a Tough one. allowTough keeps a Tough spawn in that skip. None left: -1, and the step waits.
+struct FarmCandidate
+{
+    bool         up{};
+    bool         prefer{};
+    bool         here{};
+    bool         conKnown{};
+    std::uint8_t con{};
+};
+
+inline auto farmCandidateRank(const FarmCandidate& c) -> int
+{
+    if (c.up && c.prefer)
+    {
+        return 0;
+    }
+    if (c.up && c.here)
+    {
+        return 1;
+    }
+    if (c.up)
+    {
+        return 2;
+    }
+    if (c.prefer)
+    {
+        return 3;
+    }
+    return 99;
+}
+
+inline auto farmSpotIndex(const std::vector<FarmCandidate>& rows, const bool evenOnly, const bool allowTough = false) -> int
+{
+    int best = -1;
+    int rank = 99;
+    for (std::size_t i = 0; i < rows.size(); ++i)
+    {
+        const auto& c = rows[i];
+        if (evenOnly && c.conKnown && c.con > kEvenMatch)
+        {
+            // allowTough keeps Tough. Very Tough and worse still wait.
+            if (!(allowTough && c.con <= kTough))
+            {
+                continue;
+            }
+        }
+        const int r = farmCandidateRank(c);
+        if (r >= 99)
+        {
+            continue;
+        }
+        if (best < 0 || r < rank)
+        {
+            best = static_cast<int>(i);
+            rank = r;
+            if (r == 0)
+            {
+                break;
+            }
+        }
+    }
+    return best;
+}
+
+// ERRAND_DEATH_LEVEL_GATE: after the death guard fires, the step stays held until the bot's main level is above
+// levelThen, or the bot is in a party. Off is the caller's 2 h clock, not this function.
+// waitLevel false: a limit-break step, or a bot already at its level cap. That wait is for a party only.
+// armedMs: when the gate started. Every gate lifts 24 h later, party and level aside. armedMs 0: no wall.
+inline constexpr std::int64_t kLevelGateMaxMs = 24LL * 60 * 60 * 1000;
+
+inline auto deathGateWaitLevel(const int kind, const int levelNow, const int reachable) -> bool
+{
+    if (kind == 3)
+    {
+        return false;
+    }
+    if (reachable > 0 && levelNow >= reachable)
+    {
+        return false;
+    }
+    return true;
+}
+
+inline auto deathLevelHolds(const int levelThen, const int levelNow, const bool party, const bool waitLevel = true,
+                            const std::int64_t armedMs = 0, const std::int64_t nowMs = 0) -> bool
+{
+    if (party)
+    {
+        return false;
+    }
+    if (armedMs > 0 && nowMs >= armedMs + kLevelGateMaxMs)
+    {
+        return false;
+    }
+    if (!waitLevel)
+    {
+        return true;
+    }
+    return levelNow <= levelThen;
 }
 
 // Deaths on one errand step: after kDeathLimit inside kDeathWindowMs the trip backs off kDeathBackoffMs (logged once).
 inline constexpr int          kDeathLimit      = 3;
 inline constexpr std::int64_t kDeathWindowMs   = 60LL * 60 * 1000;
 inline constexpr std::int64_t kDeathBackoffMs  = 2LL * 60 * 60 * 1000;
+
+// Solo with the level gate: the 24 h wall. In a party, or with the gate off: the old 2 h backoff.
+inline auto errandBackoffMs(const bool levelGate, const bool inParty) -> std::int64_t
+{
+    if (levelGate && !inParty)
+    {
+        return kLevelGateMaxMs;
+    }
+    return kDeathBackoffMs;
+}
+
+// A second gate on a different errand must lift the one already held, or that clock is never cleared.
+inline auto gateReplaces(const std::uint8_t heldKind, const bool held, const std::uint8_t newKind) -> bool
+{
+    return held && heldKind != newKind;
+}
 
 struct DeathBook
 {

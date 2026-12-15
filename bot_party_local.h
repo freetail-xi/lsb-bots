@@ -26,11 +26,13 @@
 // (carryApartRow). The leaderWalks exemption is bounded (kLeaderWalksCapMs).
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <string>
@@ -291,6 +293,60 @@ inline auto ngLineOffLevel(const std::uint16_t from, const std::string_view tag,
     return from == kNorthGustaberg && ngTerraceLine(from, tag) != terrace;
 }
 
+// FAR_ROUTE_FIX. Same number as bot_route.cpp kMeshGap (the stand's floor test).
+inline constexpr float kSameFloorGap = 8.0f;
+
+// xi::ZoneId::NorthernSanDoria. The only zone the floor rule is applied in: other zones have sibling lines more
+// than this apart that are both real roads (South Gustaberg z2z6 is the terrace line into North Gustaberg).
+inline constexpr std::uint16_t kNorthernSanDoria = 231;
+
+// One line to a destination. take is false when the caller would already refuse it (blocked, a past zone, a dead
+// line): that line is not a closer sibling, so it cannot hide the last gate the walk would still take.
+struct FloorSibling
+{
+    float y{};
+    bool  take{};
+};
+
+// Smallest |y - standY| among siblings the caller would still take. Negative when no sibling is taken.
+inline auto closestFloorDy(const std::span<const FloorSibling> lines, const float standY) -> float
+{
+    float best  = 0.0f;
+    bool  found = false;
+    for (const auto& line : lines)
+    {
+        if (!line.take)
+        {
+            continue;
+        }
+        const float dy = std::fabs(line.y - standY);
+        if (!found || dy < best)
+        {
+            best  = dy;
+            found = true;
+        }
+    }
+    if (!found)
+    {
+        return -1.0f;
+    }
+    return best;
+}
+
+// Two lines leave for one destination. `bestDy` is the smallest |origin.y - standY| among the ones the caller would
+// still take (negative: none). This line is the other floor when it is more than `gap` worse than that best. A sole
+// usable line is its own best, so it stays. Northern San d'Oria Home Point #1 is y 4: z6f2 (West Ronfaure, y 1.7) is
+// 2.3 off, z6f8 (y -9.4) is 13.4 off, so z6f8 is dropped. A walker already on the lower landing (y -5.7) keeps both:
+// the street gate is only 3.7 yalms further off than the lower one.
+inline auto fartherFloorLine(const bool fixOn, const float lineY, const float standY, const float bestDy, const float gap) -> bool
+{
+    if (!fixOn || bestDy < 0.0f)
+    {
+        return false;
+    }
+    return std::fabs(lineY - standY) > bestDy + gap;
+}
+
 // S415 R31 (routing fix, no switch): Oldton Movalpolos is a road only to itself. It is a dungeon whose zone lines sit
 // close together, so the planner's straight-line price makes it a shortcut (bot_route.cpp dungeonZone: "the walk does
 // not finish them"): Port Bastok -> North Gustaberg z2yc / z2ye -> Oldton -> Gusgen Mines -> Konschtat prices ~500 s to
@@ -414,6 +470,8 @@ inline auto headOutHoldMs(const bool onLanding, const bool known, const std::int
 }
 
 inline constexpr std::uint16_t kValkurmDunes       = 103;
+inline constexpr std::uint16_t kJugnerForest       = 104;
+inline constexpr std::uint16_t kBatalliaDowns      = 105;
 inline constexpr std::uint16_t kKonschtatHighlands = 108;
 
 // A party-type plan whose first hop is Valkurm -> Konschtat, or Konschtat -> Valkurm, and that hop is not the door
@@ -558,10 +616,11 @@ struct DeadLine
     std::string_view tag;
     std::uint32_t    lineId{};
     bool             onlyLine{};
+    std::string_view why;
 };
 
 inline constexpr DeadLine kDeadLines[] = {
-    { kKonschtatHighlands, kValkurmDunes, "z304", 875574138u, true },
+    { kKonschtatHighlands, kValkurmDunes, "z304", 875574138u, true, "Konschtat zone line unwalkable" },
 };
 
 // The line leaving `from` (by tag, or by the server's line id when known) is not a walk edge.
@@ -602,8 +661,21 @@ inline constexpr auto deadLineHops(const bool grants, const bool onDeadHop, cons
     return grants && onDeadHop && restHops >= 0 ? restHops + 1 : -1;
 }
 
-// The warp's reason in "bots: <name> warped to <zone> (unblock: <why>)".
+// The warp's reason in "bots: <name> warped to <zone> (unblock: <why>)" when the row has none.
+// Konschtat's row uses this same text. A later row carries its own (deadLineWhy).
 inline constexpr std::string_view kDeadLineWhy = "Konschtat zone line unwalkable";
+
+inline auto deadLineWhy(const std::uint16_t from, const std::string_view tag, const std::uint32_t lineId = 0) -> std::string_view
+{
+    for (const auto& dead : kDeadLines)
+    {
+        if (dead.from == from && (dead.tag == tag || (lineId != 0 && dead.lineId == lineId)))
+        {
+            return dead.why;
+        }
+    }
+    return kDeadLineWhy;
+}
 
 // A search run from the goal outward (footReach toward a camp) that crosses a line from `from` to `to` stands for a
 // walker going `to` -> `from`: closed when every line that way is dead.
@@ -1165,6 +1237,169 @@ inline auto takeLocalStats() -> LocalStats
 inline auto perBotHour(const std::int64_t count, const double botHours) -> double
 {
     return botHours > 0.0 ? static_cast<double>(count) / botHours : 0.0;
+}
+
+// APART_HOLD_CAP (default false). Three holds in startHeadOut had no clock, so a party with no camp yet could sit
+// forever. Off: each function is today's answer (leaderOdd holds with no limit, a party with no recruit row does not
+// run the drop check for that reason, and a set returnUntil returns at once).
+
+enum class LeaderOddAct : std::uint8_t
+{
+    Hold = 0,
+    Hand,  // an eligible heir is with the group
+    Leave, // no heir and no real player. A real player who is not that heir is Hold
+};
+
+// Alive, not zoning, standing in the zone the group is in. A real player in another zone is not an heir.
+struct HeirView
+{
+    bool present{};
+    bool alive{};
+    bool zoning{};
+    bool inGroupZone{};
+};
+
+inline auto heirEligible(const HeirView& heir) -> bool
+{
+    return heir.present && heir.alive && !heir.zoning && heir.inGroupZone;
+}
+
+// (a) The leader is the one away from a group of two or more. Held until kLeaderWalksCapMs when the switch is on.
+// groupMember: an eligible heir is in the group's zone. A real player who is not that heir does not take the lead
+// from another zone, and the bot does not leave their party.
+inline auto leaderOddAct(const bool capOn, const bool leaderOdd, const std::int64_t oddMs, const bool groupMember, const bool realPlayer) -> LeaderOddAct
+{
+    if (!leaderOdd || !capOn || oddMs < kLeaderWalksCapMs)
+    {
+        return LeaderOddAct::Hold;
+    }
+    if (groupMember)
+    {
+        return LeaderOddAct::Hand;
+    }
+    if (realPlayer)
+    {
+        return LeaderOddAct::Hold;
+    }
+    return LeaderOddAct::Leave;
+}
+
+enum class OddStep : std::uint8_t
+{
+    Hold = 0,
+    Hand,
+    Leave,
+};
+
+// What the call site does with leaderOddAct. Leave is the inline leave: no eligible heir, no real player.
+inline auto leaderOddStep(const bool capOn, const bool leaderOdd, const std::int64_t oddMs, const bool eligibleHeir, const bool realPlayer) -> OddStep
+{
+    const auto act = leaderOddAct(capOn, leaderOdd, oddMs, eligibleHeir, realPlayer);
+    if (act == LeaderOddAct::Hand && eligibleHeir)
+    {
+        return OddStep::Hand;
+    }
+    if (act == LeaderOddAct::Leave)
+    {
+        return OddStep::Leave;
+    }
+    return OddStep::Hold;
+}
+
+// (b) No recruit row and no pull. The drop check runs after the same cap, and only with the switch on.
+inline auto noRowDropDue(const bool capOn, const bool hasRecruit, const bool hasPull, const std::int64_t idleMs) -> bool
+{
+    return capOn && !hasRecruit && !hasPull && idleMs >= kLeaderWalksCapMs;
+}
+
+enum class ReturnHold : std::uint8_t
+{
+    Open = 0, // returnUntil is not set
+    Block,    // startHeadOut returns at once
+    Clear,    // clear returnUntil and log once
+};
+
+// (c) returnUntil's early return. A party with a pull is not idle. Idle past the cap, switch on: Clear.
+inline auto returnUntilHold(const bool capOn, const bool returnSet, const bool idle, const std::int64_t heldMs) -> ReturnHold
+{
+    if (!returnSet)
+    {
+        return ReturnHold::Open;
+    }
+    if (!capOn || !idle || heldMs < kLeaderWalksCapMs)
+    {
+        return ReturnHold::Block;
+    }
+    return ReturnHold::Clear;
+}
+
+// A set returnUntil is idle only with no pull, no route progress, and not a chained or extended walk.
+inline auto returnWalkIdle(const bool returnSet, const bool hasPull, const bool routeProgress, const bool chainedOrExtended) -> bool
+{
+    return returnSet && !hasPull && !routeProgress && !chainedOrExtended;
+}
+
+// The idle stamp for one walk. sinceMs 0: none. armedUntilMs is the returnUntil it was armed for.
+// Unset, or not idle: erase. A different deadline is a new walk and re-arms.
+struct ReturnStamp
+{
+    std::int64_t sinceMs{};
+    std::int64_t armedUntilMs{};
+};
+
+inline auto stepReturnStamp(ReturnStamp stamp, const bool returnSet, const std::int64_t untilMs, const std::int64_t nowMs, const bool idle) -> ReturnStamp
+{
+    if (!returnSet || !idle)
+    {
+        return {};
+    }
+    if (stamp.sinceMs <= 0 || stamp.armedUntilMs != untilMs)
+    {
+        stamp.sinceMs      = nowMs;
+        stamp.armedUntilMs = untilMs;
+    }
+    return stamp;
+}
+
+inline auto returnHeldMs(const ReturnStamp& stamp, const std::int64_t nowMs) -> std::int64_t
+{
+    if (stamp.sinceMs <= 0 || nowMs < stamp.sinceMs)
+    {
+        return 0;
+    }
+    return nowMs - stamp.sinceMs;
+}
+
+// An apart episode. seenMs is the last tick it was observed. A gap longer than this starts a new one.
+inline constexpr std::int64_t kEpisodeGapMs = 5 * 1000;
+
+struct Episode
+{
+    std::int64_t sinceMs{};
+    std::int64_t seenMs{};
+};
+
+inline auto stepEpisode(Episode episode, const bool active, const std::int64_t nowMs) -> Episode
+{
+    if (!active)
+    {
+        return {};
+    }
+    if (episode.seenMs <= 0 || nowMs - episode.seenMs > kEpisodeGapMs)
+    {
+        episode.sinceMs = nowMs;
+    }
+    episode.seenMs = nowMs;
+    return episode;
+}
+
+inline auto episodeAgeMs(const Episode& episode, const std::int64_t nowMs) -> std::int64_t
+{
+    if (episode.sinceMs <= 0 || nowMs < episode.sinceMs)
+    {
+        return 0;
+    }
+    return nowMs - episode.sinceMs;
 }
 
 } // namespace bots::partylocal

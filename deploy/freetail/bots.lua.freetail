@@ -36,6 +36,30 @@ xi.settings.bots =
     SHARD_MAX_ATTACHED     = 2,
     RESCUE_SHARDS_PER_HOUR = 6,
     -- Off on the test server too: HAREM_ERRANDS, QUEST_TRIPS, QUEST_GROUPS, UNBLOCK_GRANTS
+    -- sync41.5.53 (Dec 15): new since the last Freetail PR, on as the test server runs them
+    PARTY_HOLDS_TRIPS       = true, -- a bot in a party with a camp does not walk off on a solo trip
+    PARTY_HOLDS_FORMING     = true, -- same while the party is still forming
+    FORM_CAMP_MIN           = 10,   -- minutes a forming party may go without a camp before it disbands
+    APART_HOLD_CAP          = true, -- a party with no camp stops waiting after 30 minutes
+    CAMP_POINT_SHARED_BAN   = true, -- a camp point three leaders could not reach is skipped for a day
+    CAMPS_GUSGEN_OUTPOST    = true, -- Gusgen Mines low floors and a Valkurm outpost camp
+    CAMP_STALL_GUARD        = true, -- a camped party names a new puller, or drops a camp with no pull in 10 minutes
+    CAMP_WALK_FROM_TOWN_FIX = true, -- two failed head-outs from one city hold far camps from that town for 30 minutes
+    FAR_ROUTE_FIX           = true, -- Northern San d'Oria: walk out by the street gate
+    ARRIVED_CAMP_CAP        = true, -- a party at camp pulls with who is there (a healer and 3)
+    RUNNER_FARM_EVEN_ONLY   = true, -- a solo subjob, job or limit-break runner farms Even Match or easier
+    ERRAND_DEATH_LEVEL_GATE = true, -- three deaths on one errand step: wait for a level or a party
+    SUBJOB_FARM_SAFE        = true, -- a solo subjob errand skips mobs that would link, and a full bag ends the farm
+    SUBJOB_LEVEL_FIRST      = true, -- a solo bot that cannot take a subjob step levels first
+    SUBJOB_SOLO_LEVEL       = 30,
+    SUBJOB_ASK_HELP         = true, -- before that, one tell asks a real player nearby for help
+    ASK_SKIP_CHARS          = "",   -- characters that tell is never sent to (comma-separated); the test server has names set
+    SUBJOB_ROUTE_FIX        = true, -- a subjob farm keeps to zones inside the walk cap
+    HUNTHELP_FIX            = true, -- helper bots resolve a mistyped NM name and really pull from a follow camp
+    LVL18_FIX               = true, -- level-18 bots hunt easy mobs on the way to their party meet and avoid a road they died on
+    -- Different from the test server on purpose:
+    SUBJOB_HELPERS          = false, -- reserved high-level helper bots (2 online on the test server); leave off on Freetail
+    FAR_PROBE               = false, -- logging only, for a route study on the test server
     PANEL_CHAT = true,
     PANEL_GM = true, -- owner OK Dec 3: run bot_panel_gm rows
     PANEL_GM_ACCOUNTS = <Freetail's own value>,

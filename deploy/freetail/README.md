@@ -1,8 +1,21 @@
-# Deploying sync41.5.43 on Freetail the way the test server runs it
+# Deploying sync41.5.53 on Freetail the way the test server runs it
 
-## Updating from the last PR (sync41.5.43, Dec 11)
+## Updating from the last PR (sync41.5.53, Dec 15)
 
-If Freetail already did the fresh start below, only these steps are needed:
+If Freetail already runs sync41.5.43, only these steps are needed:
+
+1. Merge, rebuild `xi_map`, stop the map.
+2. Add the new switches from `bots.lua.freetail` (the block marked sync41.5.53) to your `settings/bots.lua`. They are
+   on, as the test server runs them, except two that are off on purpose: `SUBJOB_HELPERS` (reserved helper bots) and
+   `FAR_PROBE` (logging for a route study).
+3. `SUBJOB_ASK_HELP` lets a bot send one tell to a real player nearby, asking for help with a subjob item. Put any
+   character that should never get that tell in `ASK_SKIP_CHARS`, or set `SUBJOB_ASK_HELP = false`.
+4. No database step this time.
+5. Start the map and check the log for `bots:` lines.
+
+## Earlier update (sync41.5.43, Dec 11)
+
+Only needed if Freetail skipped that PR's steps:
 
 1. Merge, rebuild `xi_map`, stop the map.
 2. Add the new switches from `bots.lua.freetail` (the block marked sync41.5.43) to your `settings/bots.lua`. They are

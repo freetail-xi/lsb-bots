@@ -1933,6 +1933,21 @@ void pruneAsks(const std::int64_t now)
     }
 }
 
+void releaseSubjobHold(Bot& bot)
+{
+    const auto it = sessions().find(bot.charId);
+    if (it != sessions().end() && it->second.step.starts_with("errand:subjob"))
+    {
+        leaveShard(bot, it->second, "levels first", BookAct::ClearAll);
+        return;
+    }
+    const auto* row = stuck().get(bot.charId);
+    if (row != nullptr && row->step.starts_with("errand:subjob"))
+    {
+        stuck().clear(bot.charId);
+    }
+}
+
 void shardOnLogout(Bot& bot)
 {
     // A session already attached is closed even when the switch flipped off this tick.

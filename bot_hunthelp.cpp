@@ -447,15 +447,68 @@ auto nearestInZone(const CCharEntity* player, const uint16 zone) -> const harem:
     return nearest != nullptr ? nearest : only;
 }
 
-auto parseTarget(const std::string& line, const CCharEntity* player) -> std::optional<Target>
+struct Parsed
+{
+    std::optional<Target> target;
+    std::string           ask;
+};
+
+auto ownerZone(const CCharEntity* player) -> uint16
+{
+    if (player == nullptr || player->loc.zone == nullptr)
+    {
+        return 0;
+    }
+    return static_cast<uint16>(player->getZone());
+}
+
+auto nmViews() -> const std::vector<HuntNmView>&
+{
+    static const auto views = []
+    {
+        std::vector<HuntNmView> out;
+        out.reserve(harem::kNms.size());
+        for (const auto& nm : harem::kNms)
+        {
+            out.push_back(HuntNmView{ nm.name, nm.zone });
+        }
+        return out;
+    }();
+    return views;
+}
+
+// HUNTHELP_FIX. The caller's switch check decides whether this result is used.
+auto matchSpoken(const std::string& line, const CCharEntity* player) -> Parsed
+{
+    const auto hit = huntNmMatch(line, ownerZone(player), nmViews());
+    if (hit.kind == HuntNmKind::Ask)
+    {
+        return Parsed{ std::nullopt, hit.ask };
+    }
+    if (hit.kind == HuntNmKind::One && hit.index >= 0 && static_cast<std::size_t>(hit.index) < harem::kNms.size())
+    {
+        return Parsed{ fromTable(harem::kNms[static_cast<std::size_t>(hit.index)]), {} };
+    }
+    return {};
+}
+
+auto parseTarget(const std::string& line, const CCharEntity* player) -> Parsed
 {
     if (!helpIntent(line) || notAHunt(line))
     {
-        return std::nullopt;
+        return {};
     }
-    if (const auto* named = longestName(line))
+    if (huntHelpFixOn())
     {
-        return fromTable(*named);
+        const auto spoken = matchSpoken(line, player);
+        if (spoken.target.has_value() || !spoken.ask.empty())
+        {
+            return spoken;
+        }
+    }
+    else if (const auto* named = longestName(line))
+    {
+        return Parsed{ fromTable(*named), {} };
     }
     const auto here = player != nullptr && player->loc.zone != nullptr ? static_cast<uint16>(player->getZone()) : uint16{ 0 };
     const auto said = namedZone(line);
@@ -471,7 +524,7 @@ auto parseTarget(const std::string& line, const CCharEntity* player) -> std::opt
                 {
                     if (row.name == shown || fold(mob->getName()) == row.name)
                     {
-                        return fromTable(*row.nm);
+                        return Parsed{ fromTable(*row.nm), {} };
                     }
                 }
                 if ((mob->m_Type & xi::MobType::Notorious) != xi::MobType::Normal)
@@ -494,16 +547,16 @@ auto parseTarget(const std::string& line, const CCharEntity* player) -> std::opt
                             }
                         }
                     }
-                    return target;
+                    return Parsed{ std::move(target), {} };
                 }
             }
         }
         if (const auto* nm = nearestInZone(player, zone))
         {
-            return fromTable(*nm);
+            return Parsed{ fromTable(*nm), {} };
         }
     }
-    return std::nullopt;
+    return {};
 }
 
 auto usefulLevel(const int level, const Target& target) -> bool
@@ -629,6 +682,32 @@ auto speak(const Bot& bot, const CCharEntity* player, const uint8 kind, const st
     tell(bot, player->getName(), text);
 }
 
+// The lead follow helper for this player, or any follow helper, or 0.
+auto huntFollowFor(const uint32 playerId) -> uint32
+{
+    if (!huntHelpFixOn() || playerId == 0)
+    {
+        return 0;
+    }
+    uint32 any = 0;
+    for (const auto& [id, help] : gHelp)
+    {
+        if (help.playerId != playerId || !help.follow || !helpOn(help))
+        {
+            continue;
+        }
+        if (help.lead)
+        {
+            return id;
+        }
+        if (any == 0)
+        {
+            any = id;
+        }
+    }
+    return any;
+}
+
 auto endHelp(Bot& bot, PacketSystem* packets, CCharEntity* PChar, const char* why) -> void
 {
     const auto it = gHelp.find(bot.charId);
@@ -639,6 +718,8 @@ auto endHelp(Bot& bot, PacketSystem* packets, CCharEntity* PChar, const char* wh
     const auto help = it->second;
     gHelp.erase(it);
     ShowInfoFmt("bots: {} stops helping {} ({})", bot.name, help.playerName, why);
+    // The switch may already be off. A follow camp this bot leads or pulls still has to go.
+    endFollowCamp(PChar != nullptr ? PChar->id : bot.charId);
     if (PChar != nullptr && packets != nullptr && PChar->PParty != nullptr && partyWith(PChar, help.playerId))
     {
         leaveParty(bot, *packets);
@@ -704,11 +785,16 @@ auto startHelp(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, 
     {
         for (auto& [id, help] : gHelp)
         {
-            (void)id;
-            if (help.playerId != player->id || help.nmName == target.name)
+            if (help.playerId != player->id)
             {
                 continue;
             }
+            // Same name, already on the NM path: nothing to change. A follow row of that name still switches.
+            if (help.nmName == target.name && !(huntHelpFixOn() && help.follow))
+            {
+                continue;
+            }
+            const bool wasFollow = help.follow;
             help.nmName   = target.name;
             help.zone     = target.zone;
             help.nmId     = target.nmId;
@@ -719,6 +805,21 @@ auto startHelp(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, 
             help.lottery  = target.lottery;
             help.follow   = false;
             help.until    = timer::now() + (help.sage ? kSageFor : kHelpFor);
+            if (wasFollow && huntHelpFixOn())
+            {
+                const auto who = std::ranges::find(online, id, &Bot::charId);
+                if (who != online.end())
+                {
+                    ShowInfoFmt("bots: {} now camps {} for {}", who->name, help.nmName, help.playerName);
+                    if (auto* PHelper = who->entity(); PHelper != nullptr && PHelper->PParty != nullptr)
+                    {
+                        if (auto* leader = PHelper->PParty->GetLeader(); leader != nullptr && followCampLeashed(leader))
+                        {
+                            breakCamp(leader);
+                        }
+                    }
+                }
+            }
         }
         return;
     }
@@ -1146,9 +1247,15 @@ auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string&
     bool   nm = false;
     if (!follow)
     {
-        if (const auto parsed = parseTarget(std::string("help with ") + folded, player))
+        const auto parsed = parseTarget(std::string("help with ") + folded, player);
+        if (!parsed.ask.empty())
         {
-            target = *parsed;
+            offer.ask = parsed.ask;
+            return offer;
+        }
+        if (parsed.target.has_value())
+        {
+            target = *parsed.target;
             nm     = true;
         }
     }
@@ -1268,6 +1375,7 @@ auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, const uint8 kin
         const auto bot = std::ranges::find(online, id, &Bot::charId);
         if (bot == online.end())
         {
+            endFollowCamp(id);
             gHelp.erase(id);
             continue;
         }
@@ -1280,6 +1388,7 @@ auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, const uint8 kin
             leftover.bye    = true;
             leftover.lead   = false;
             gHelp[id]       = std::move(leftover);
+            endFollowCamp(id);
         }
         else
         {
@@ -1288,6 +1397,7 @@ auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, const uint8 kin
                 speak(*bot, player, kind, "goodbye");
             }
             ShowInfoFmt("bots: {} stops helping {} (thanks)", bot->name, player->getName());
+            endFollowCamp(id);
             gHelp.erase(id);
         }
     }
@@ -1307,12 +1417,156 @@ void forgetOfflineHelpers(const std::vector<Bot>& online)
     }
     for (const auto id : gone)
     {
+        endFollowCamp(id);
         gHelp.erase(id);
+    }
+}
+
+void askWhichNm(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, const std::vector<uint32>& heard, const std::string& ask)
+{
+    if (player == nullptr || ask.empty())
+    {
+        return;
+    }
+    Bot* who = nullptr;
+    for (const auto id : heard)
+    {
+        const auto it = std::ranges::find(online, id, &Bot::charId);
+        if (it != online.end())
+        {
+            who = &*it;
+            break;
+        }
+    }
+    if (who == nullptr)
+    {
+        const auto it = std::ranges::find(online, huntFollowFor(player->id), &Bot::charId);
+        if (it != online.end())
+        {
+            who = &*it;
+        }
+    }
+    if (who == nullptr)
+    {
+        return;
+    }
+    if (partyWith(who->entity(), player->id))
+    {
+        partySay(*who, ask);
+    }
+    else
+    {
+        speak(*who, player, kind, ask);
+    }
+    ShowInfoFmt("bots: {} asks {} which nm ({})", who->name, player->getName(), ask);
+}
+
+// Help or a camp, and not a guild errand. Ordinary party chat does not switch a follow helper onto an NM.
+auto followNmIntent(const std::string& line) -> bool
+{
+    if (notAHunt(line))
+    {
+        return false;
+    }
+    if (helpIntent(line))
+    {
+        return true;
+    }
+    return hasWord(line, "camp") || hasWord(line, "camping") || hasWord(line, "camps") || hasWord(line, "nm") || hasWord(line, "notorious");
+}
+
+// A follow helper's party line that names an NM, and asks for that camp, switches onto it.
+// The line is taken only when the switch happens. A question, or ordinary chat, stays for the brain.
+void noteFollowNm(std::vector<Bot>& online)
+{
+    std::vector<uint32> helpers;
+    for (const auto& [id, help] : gHelp)
+    {
+        if (help.follow && helpOn(help))
+        {
+            helpers.push_back(id);
+        }
+    }
+    if (helpers.empty())
+    {
+        return;
+    }
+    struct Row
+    {
+        uint8       kind{};
+        std::string from;
+        std::string text;
+    };
+    std::vector<Row>         rows;
+    std::vector<std::string> seen;
+    for (const auto id : helpers)
+    {
+        const auto bot = std::ranges::find(online, id, &Bot::charId);
+        if (bot == online.end())
+        {
+            continue;
+        }
+        for (const auto& heard : bot->heard)
+        {
+            if (!isPartyKind(heard.kind) || heard.from.empty())
+            {
+                continue;
+            }
+            const auto key = heard.from + "|" + heard.text;
+            if (std::ranges::find(seen, key) != seen.end())
+            {
+                continue;
+            }
+            seen.push_back(key);
+            rows.push_back(Row{ heard.kind, heard.from, heard.text });
+        }
+    }
+    std::vector<std::string> taken;
+    for (const auto& row : rows)
+    {
+        auto* player = zoneutils::GetCharByName(row.from);
+        if (player == nullptr || isPoolChar(player->id) || player->loc.zone == nullptr || huntFollowFor(player->id) == 0)
+        {
+            continue;
+        }
+        const auto folded = fold(row.text);
+        if (huntThanks(folded) || !followNmIntent(folded))
+        {
+            continue;
+        }
+        const auto spoken = matchSpoken(row.text, player);
+        if (!spoken.ask.empty())
+        {
+            askWhichNm(online, player, row.kind, {}, spoken.ask);
+            continue;
+        }
+        if (!spoken.target.has_value())
+        {
+            continue;
+        }
+        startHelp(online, player, row.kind, *spoken.target, {});
+        // followNmTakesHeard: a switch takes the line. The "which NM?" ask above leaves it in heard.
+        taken.push_back(row.from + "|" + row.text);
+    }
+    if (taken.empty())
+    {
+        return;
+    }
+    for (auto& bot : online)
+    {
+        std::erase_if(bot.heard, [&](const Heard& heard)
+        {
+            return std::ranges::find(taken, heard.from + "|" + heard.text) != taken.end();
+        });
     }
 }
 
 void noteHuntChat(std::vector<Bot>& online)
 {
+    if (huntHelpFixOn())
+    {
+        noteFollowNm(online);
+    }
     if (!huntHelpOn())
     {
         gPending.clear();
@@ -1340,9 +1594,14 @@ void noteHuntChat(std::vector<Bot>& online)
         {
             continue;
         }
-        if (const auto target = parseTarget(fold(std::string("help farm ") + text), player))
+        const auto parsed = parseTarget(fold(std::string("help farm ") + text), player);
+        if (!parsed.ask.empty())
         {
-            startHelp(online, player, saved.kind, *target, saved.heard);
+            askWhichNm(online, player, saved.kind, saved.heard, parsed.ask);
+        }
+        else if (parsed.target.has_value())
+        {
+            startHelp(online, player, saved.kind, *parsed.target, saved.heard);
         }
     }
 
@@ -1400,9 +1659,16 @@ void noteHuntChat(std::vector<Bot>& online)
         {
             continue;
         }
-        if (const auto target = parseTarget(folded, player))
+        const auto parsed = parseTarget(folded, player);
+        if (!parsed.ask.empty())
         {
-            startHelp(online, player, row.kind, *target, row.heard);
+            askWhichNm(online, player, row.kind, row.heard, parsed.ask);
+            taken.push_back(key);
+            continue;
+        }
+        if (parsed.target.has_value())
+        {
+            startHelp(online, player, row.kind, *parsed.target, row.heard);
             if (helpingPlayer(player->id) == 0)
             {
                 sorryOnce(online, player, row.kind, row.text, row.heard);
@@ -1488,6 +1754,13 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     if (player == nullptr || isPoolChar(player->id))
     {
         endHelp(bot, &packets, PChar, "player left");
+        return;
+    }
+    // isDead() is also true while status is Disappear, which is a zone change. HP is the death.
+    // Switch off leaves the row, as before this check existed.
+    if (huntHelpFixOn() && (player->PAI == nullptr || player->health.hp <= 0))
+    {
+        endHelp(bot, &packets, PChar, "player died");
         return;
     }
     if (timer::now() >= help.until)
@@ -1610,6 +1883,31 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
 
     if (help.follow)
     {
+        const bool here = player->loc.zone != nullptr && PChar->loc.zone != nullptr && player->getZone() == PChar->getZone();
+        const bool camped = huntHelpFixOn() && here && PChar->PParty != nullptr && pullerOf(PChar) == PChar->id && PChar->PParty->GetLeader() != nullptr &&
+                            followCampLeashed(PChar->PParty->GetLeader());
+        if (camped)
+        {
+            // pull() owns the walk. Gluing the puller to the player's feet cancelled every pull.
+            shiftFollowCamp(PChar->PParty->GetLeader(), player->loc.p);
+            if (player->PAI != nullptr && player->PAI->IsEngaged())
+            {
+                if (auto* mob = dynamic_cast<CMobEntity*>(player->GetBattleTarget()); liveMob(mob) && !otherCamper(PChar, mob, player))
+                {
+                    bot.focusTarget = mob->id;
+                }
+            }
+            else
+            {
+                bot.focusTarget = 0;
+                // Waiting at camp: stay with the player. An outbound pull is left to pull(), which walks later this tick.
+                if (!pullerOut(PChar) && distance(PChar->loc.p, player->loc.p) > 8.0f)
+                {
+                    walkTo(PChar, player->loc.p, 5.0f, timer::now(), "hunt help", &bot, &packets);
+                }
+            }
+            return;
+        }
         followHelp(bot, packets, PChar, player, help, together, tick);
         return;
     }
@@ -1783,6 +2081,235 @@ void passHuntLoot(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
         ShowInfoFmt("bots: {} passes {} for {}", bot.name, name, it->second.playerName);
         return;
     }
+}
+
+auto huntFollowRelevant(const std::vector<OrderPlan>& plans) -> bool
+{
+    for (const auto& plan : plans)
+    {
+        if (plan.order && (plan.order->kind == OrderKind::Camp || plan.order->kind == OrderKind::Pull || plan.order->kind == OrderKind::StopPull ||
+                           plan.order->kind == OrderKind::Follow))
+        {
+            return true;
+        }
+        if (plan.note.find("told to pull only") != std::string::npos || plan.note.find("pull monsters back to camp") != std::string::npos)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto lineNames(const std::string& text, const std::string& name) -> bool
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    return hasWord(fold(text), fold(name));
+}
+
+auto onlyBotInParty(const CCharEntity* helper) -> bool
+{
+    if (helper == nullptr || helper->PParty == nullptr)
+    {
+        return false;
+    }
+    int bots = 0;
+    for (const auto* member : helper->PParty->members)
+    {
+        if (member != nullptr && member->objtype == TYPE_PC && isPoolChar(member->id))
+        {
+            ++bots;
+        }
+    }
+    return bots == 1;
+}
+
+auto helperLabel(const std::vector<OrderPlan>& plans, const uint32 id, const CCharEntity* helper) -> std::string
+{
+    if (helper != nullptr)
+    {
+        return helper->getName();
+    }
+    if (const auto* bot = missionBot(id); bot != nullptr)
+    {
+        return bot->name;
+    }
+    for (const auto& plan : plans)
+    {
+        if (plan.bot != nullptr && plan.bot->charId == id)
+        {
+            return plan.bot->name;
+        }
+    }
+    return {};
+}
+
+auto otherPoolBots(const CCharEntity* player, const uint32 helperId) -> bool
+{
+    if (player == nullptr || player->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : player->PParty->members)
+    {
+        if (member != nullptr && member->objtype == TYPE_PC && isPoolChar(member->id) && member->id != helperId)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The player's own party keeps the order unless it names this helper, or this helper is the only bot.
+// A zoning helper (no entity) is still named from the bot, and is the only bot when the party has no other.
+auto orderAddressesHelper(const CCharEntity* helper, const std::string& helperName, const std::string& text, const CCharEntity* player, const uint32 helperId) -> bool
+{
+    const bool names = !helperName.empty() && lineNames(text, helperName);
+    if (helper != nullptr)
+    {
+        return orderAddressesFollowHelper(onlyBotInParty(helper), names);
+    }
+    const bool onlyBot = player != nullptr && player->PParty != nullptr && !otherPoolBots(player, helperId);
+    return orderAddressesFollowHelper(onlyBot, names);
+}
+
+// "Kost pull" names Kost. The follow helper does not take that job.
+auto namedOtherPuller(const std::vector<OrderPlan>& plans, const uint32 helperId, const std::string& text) -> bool
+{
+    for (const auto& plan : plans)
+    {
+        if (plan.bot == nullptr || plan.bot->charId == helperId || !plan.order || plan.order->kind != OrderKind::Pull)
+        {
+            continue;
+        }
+        if (lineNames(text, plan.bot->name))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto huntFollowGate(const std::vector<OrderPlan>& plans, const Heard& heard) -> std::optional<std::string>
+{
+    if (!huntHelpFixOn() || !huntFollowRelevant(plans))
+    {
+        commitPullChoice();
+        return std::nullopt;
+    }
+    auto* player = zoneutils::GetCharByName(heard.from);
+    if (player == nullptr || isPoolChar(player->id))
+    {
+        commitPullChoice();
+        return std::nullopt;
+    }
+    auto pullerId = huntFollowFor(player->id);
+    for (const auto& plan : plans)
+    {
+        if (!plan.order || plan.order->kind != OrderKind::Pull || plan.bot == nullptr)
+        {
+            continue;
+        }
+        const auto it = gHelp.find(plan.bot->charId);
+        if (it != gHelp.end() && it->second.follow && it->second.playerId == player->id && helpOn(it->second))
+        {
+            pullerId = plan.bot->charId;
+        }
+    }
+    if (pullerId == 0)
+    {
+        commitPullChoice();
+        return std::nullopt;
+    }
+    auto* helper = zoneutils::GetChar(pullerId);
+    const auto name = helperLabel(plans, pullerId, helper);
+    const bool addressed = orderAddressesHelper(helper, name, heard.text, player, pullerId);
+    if (!addressed || namedOtherPuller(plans, pullerId, heard.text))
+    {
+        commitPullChoice();
+        return std::nullopt;
+    }
+    if (absentHelperHoldsOrder(helper != nullptr, addressed))
+    {
+        rollbackPullChoice();
+        return std::string("still on the way");
+    }
+    bool stop   = false;
+    bool follow = false;
+    for (const auto& plan : plans)
+    {
+        if (!plan.order)
+        {
+            continue;
+        }
+        if (plan.order->kind == OrderKind::StopPull)
+        {
+            stop = true;
+        }
+        if (plan.order->kind == OrderKind::Follow)
+        {
+            follow = true;
+        }
+    }
+    auto* leader = helper->PParty != nullptr ? helper->PParty->GetLeader() : nullptr;
+    const bool sameParty = leader != nullptr && player->PParty != nullptr && helper->PParty == player->PParty;
+    const bool wasPuller = pullerOf(helper) == helper->id;
+    if (follow || stop)
+    {
+        if (follow && followOrderBreaksCamp(sameParty))
+        {
+            breakCamp(leader);
+        }
+        else if (stop && leader != nullptr && wasPuller)
+        {
+            stopPulling(leader);
+        }
+        commitPullChoice();
+        if (follow)
+        {
+            return std::string("following");
+        }
+        if (stopPullClaimsStopped(wasPuller && leader != nullptr))
+        {
+            return std::string("stopped pulling");
+        }
+        return std::string();
+    }
+    if (helper->loc.zone == nullptr || player->loc.zone == nullptr || helper->getZone() != player->getZone() || helper->PParty == nullptr ||
+        helper->PParty != player->PParty || leader == nullptr)
+    {
+        rollbackPullChoice();
+        return std::string("still on the way");
+    }
+    const auto hold = followHoldSay(helper, player->loc.p);
+    if (!hold.empty())
+    {
+        rollbackPullChoice();
+        return hold;
+    }
+    const auto reach  = huntFollowReach(static_cast<float>(playerLeeway()));
+    const auto family = pullOnlyList(helper);
+    const auto block  = huntFollowBlock(helper, player->loc.p, reach, !family.empty());
+    const auto plan   = huntFollowPlan(block, family);
+    if (!plan.place)
+    {
+        rollbackPullChoice();
+        if (plan.say.empty())
+        {
+            return std::string("nothing in range");
+        }
+        return plan.say;
+    }
+    if (!placeFollowCamp(leader, player->loc.p, pullerId, reach))
+    {
+        rollbackPullChoice();
+        return std::string("still on the way");
+    }
+    commitPullChoice();
+    markFollowCampPlaced(leader->id);
+    return std::nullopt;
 }
 
 } // namespace bots

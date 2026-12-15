@@ -783,6 +783,9 @@ int main()
         ok = ok && bots::toughPickKept(trip) == EngageKept::Refused;
         trip.con = con(SoloCon::VeryTough);
         ok = ok && bots::toughPickKept(trip) == EngageKept::Scripted && std::string(bots::engageKeptNote(trip, "pick")) == "mission";
+        auto subjob         = trip;
+        subjob.subjobErrand = true;
+        ok = ok && bots::toughPickKept(subjob) == EngageKept::Scripted && std::string(bots::engageKeptNote(subjob, "pick")) == "subjob errand";
         // A battlefield / hourglass / runner (scripted, not trip-owned) keeps IT as before.
         auto field      = trip;
         field.tripOwned = false;

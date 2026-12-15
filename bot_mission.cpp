@@ -27,8 +27,10 @@
 #include "bot_job_data.h"
 #include "bot_mission_data.h"
 #include "bot_party_ready.h"
+#include "bot_prey_window.h"
 #include "bot_quest_group.h"
 #include "bot_route.h"
+#include "bot_subjob.h"
 #include "bot_solo_pick.h"
 
 #include "common/logging.h"
@@ -76,6 +78,7 @@
 #include "map/merit.h"
 #include "map/recast_container.h"
 #include "map/utils/charutils.h"
+#include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
 
 #include "common/enum_traits.h"
@@ -1455,9 +1458,655 @@ void dropSide(Bot& bot, PacketSystem& packets, const timer::time_point tick)
     errand::dropSide(bot, packets, tick, "mission", true);
 }
 
+// SUBJOB_LEVEL_FIRST, and only while this bot is alone and under the solo level.
+auto subjobLevelsFirst(const CCharEntity* PChar) -> bool
+{
+    if (!subjobLevelFirstOn() || PChar == nullptr || PChar->PParty != nullptr)
+    {
+        return false;
+    }
+    return static_cast<int>(PChar->GetMLevel()) < static_cast<int>(subjobSoloLevel());
+}
+
+// CheckMob on a living drop. A down spawn, with SUBJOB_LEVEL_FIRST on, is judged as its max level
+// on the same curve. 0: nothing to judge (switch off, or no range was carried).
+auto conAtLevel(const uint8 charLevel, const uint8 mobLevel) -> uint8
+{
+    if (charLevel == 0 || mobLevel == 0)
+    {
+        return 0;
+    }
+    const auto exp = charutils::GetBaseExp(charLevel, static_cast<int16>(mobLevel));
+    return static_cast<uint8>(preywin::conOfExp(exp));
+}
+
+auto subjobDropCon(CCharEntity* PChar, const uint32 mobId, const uint8 maxLevel) -> uint8
+{
+    if (PChar == nullptr)
+    {
+        return 0;
+    }
+    if (mobId != 0)
+    {
+        auto* mob = dynamic_cast<CBattleEntity*>(zoneutils::GetEntity(mobId, TYPE_MOB));
+        if (mob != nullptr && mob->PAI != nullptr && mob->PAI->IsSpawned() && !mob->isDead())
+        {
+            return static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob));
+        }
+    }
+    if (!subjobLevelFirstOn())
+    {
+        return 0;
+    }
+    return conAtLevel(PChar->GetMLevel(), maxLevel);
+}
+
+// The player's own fight, a mob already on them, or someone in their party engaged.
+auto subjobPlayerBusy(CCharEntity* who) -> bool
+{
+    if (who == nullptr)
+    {
+        return false;
+    }
+    if (underAttack(who))
+    {
+        return true;
+    }
+    if (who->PParty == nullptr)
+    {
+        return false;
+    }
+    for (const auto* member : who->PParty->members)
+    {
+        if (member == nullptr || member->PAI == nullptr)
+        {
+            continue;
+        }
+        if (member->PAI->IsEngaged() || member->GetBattleTarget() != nullptr)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// One open ask per real player, and one ask per player per 2 hours, from any bot. Main thread only.
+struct SubjobHelpSlot
+{
+    timer::time_point last{};
+    timer::time_point openUntil{};
+    uint32            openBot{};
+};
+
+auto subjobHelpBook() -> std::map<uint32, SubjobHelpSlot>&
+{
+    static std::map<uint32, SubjobHelpSlot> book;
+    return book;
+}
+
+constexpr auto kSubjobAskWait = std::chrono::minutes(3);
+constexpr auto kSubjobAskCool = std::chrono::hours(2);
+constexpr auto kSubjobAskCap  = std::size_t{ 256 };
+constexpr auto kSubjobInviteGap = std::chrono::seconds(5);
+constexpr uint32 kSubjobInviteKey = 0xE2201u;
+
+// Expired slots go on a write, and again when the book is over the cap. An open ask is kept.
+void pruneSubjobAsks(const timer::time_point tick)
+{
+    auto& book = subjobHelpBook();
+    for (auto it = book.begin(); it != book.end();)
+    {
+        const bool coolOver = it->second.last == timer::time_point{} || tick >= it->second.last + kSubjobAskCool;
+        const bool openOver = it->second.openBot == 0 || tick >= it->second.openUntil;
+        if (coolOver && openOver)
+        {
+            it = book.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    while (book.size() > kSubjobAskCap)
+    {
+        auto oldest = book.end();
+        for (auto it = book.begin(); it != book.end(); ++it)
+        {
+            if (it->second.openBot != 0 && tick < it->second.openUntil)
+            {
+                continue;
+            }
+            if (oldest == book.end() || it->second.last < oldest->second.last)
+            {
+                oldest = it;
+            }
+        }
+        if (oldest == book.end())
+        {
+            break;
+        }
+        book.erase(oldest);
+    }
+}
+
+enum class AskTick : uint8
+{
+    Wait,
+    Yielded,
+    Farm,
+};
+
+auto partyHasId(const CCharEntity* PChar, const uint32 id) -> bool
+{
+    if (PChar == nullptr || PChar->PParty == nullptr || id == 0)
+    {
+        return false;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member != nullptr && member->id == id)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto subjobItemLabel(const uint16 item) -> std::string
+{
+    if (const auto* row = xi::items::lookup(item); row != nullptr)
+    {
+        return prettyName(row->getName());
+    }
+    return fmt::format("item {}", item);
+}
+
+auto subjobAskLine(const uint32 charId, const uint16 item, const std::string& name) -> std::string
+{
+    const auto pick = static_cast<int>((charId + item) % 4u);
+    if (pick == 1)
+    {
+        return fmt::format("I need a {} for my subjob quest. Will you help?", name);
+    }
+    if (pick == 2)
+    {
+        return fmt::format("Want to party up for a {}?", name);
+    }
+    if (pick == 3)
+    {
+        return fmt::format("I'm trying to get a {}. Can you lend a hand?", name);
+    }
+    return fmt::format("Could you help me get a {}?", name);
+}
+
+void closeSubjobAsk(Bot& bot)
+{
+    if (bot.subjobAskPlayer != 0)
+    {
+        const auto it = subjobHelpBook().find(bot.subjobAskPlayer);
+        if (it != subjobHelpBook().end() && it->second.openBot == bot.charId)
+        {
+            it->second.openBot = 0;
+        }
+    }
+    bot.subjobAskPlayer  = 0;
+    bot.subjobAskName.clear();
+    bot.subjobAskHeard.clear();
+    bot.subjobAskUntil   = {};
+    bot.subjobAskYes     = false;
+    bot.subjobAskInvited = false;
+    bot.subjobHelpGoneAt = {};
+}
+
+void forgetSubjobAsk(Bot& bot)
+{
+    closeSubjobAsk(bot);
+    bot.subjobAskedItem = 0;
+    bot.subjobHelp      = false;
+}
+
+// The player is gone, said no, or the wait ended. Level first, and do not ask this step again.
+void giveUpSubjobAsk(Bot& bot, const uint16 item, const std::string& why)
+{
+    closeSubjobAsk(bot);
+    subhelpClearWindow(bot.charId);
+    bot.subjobHelp = false;
+    bot.subhelpHand = false;
+    if (!why.empty())
+    {
+        ShowInfoFmt("bots: {} help with item {}: {}", bot.name, item, why);
+    }
+    yieldSubjob(bot, item, static_cast<int>(subjobSoloLevel()));
+}
+
+auto subjobAskable(CCharEntity* who, const timer::time_point tick, const uint32 botId) -> bool
+{
+    if (who == nullptr || who->inMogHouse() || who->m_isGMHidden || charZoning(who))
+    {
+        return false;
+    }
+    if (who->status == xi::Status::Invisible || who->status == xi::Status::Disappear || who->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const bool combat  = subjobPlayerBusy(who);
+    const bool inEvent = who->isInEvent();
+    auto       open    = false;
+    auto       cooled  = false;
+    const auto it      = subjobHelpBook().find(who->id);
+    if (it != subjobHelpBook().end())
+    {
+        open   = it->second.openBot != 0 && it->second.openUntil > tick && it->second.openBot != botId;
+        cooled = it->second.last != timer::time_point{} && tick < it->second.last + kSubjobAskCool;
+    }
+    return subjob::mayAsk(true, true, true, combat, inEvent, open, cooled, false) == subjob::Ask::Send;
+}
+
+// Same zone first, then the same region. One walk of the loaded zones, and only when a tell might go out.
+auto subjobAskTarget(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> CCharEntity*
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return nullptr;
+    }
+    // Empty list: the walk below is the old pick. A listed name is not a candidate.
+    const auto& skip     = askSkipChars();
+    const bool  skipping = !skip.empty();
+    const auto  region     = PChar->loc.zone->GetRegionID();
+    const auto  home       = static_cast<uint16>(PChar->getZone());
+    CCharEntity* zonePick   = nullptr;
+    CCharEntity* regionPick = nullptr;
+    zoneutils::ForEachZone([&](CZone* zone)
+                           {
+                               if (zone == nullptr || zonePick != nullptr)
+                               {
+                                   return;
+                               }
+                               const auto zoneId    = static_cast<uint16>(zone->GetID());
+                               const bool sameZone  = zoneId == home;
+                               const bool sameRegion = zone->GetRegionID() == region;
+                               if (!sameZone && !sameRegion)
+                               {
+                                   return;
+                               }
+                               for (const auto id : realPlayerIds(static_cast<xi::ZoneId>(zoneId)))
+                               {
+                                   auto* who = zone->GetCharByID(id);
+                                   if (skipping && who != nullptr && askskip::nameListed(skip, who->getName()))
+                                   {
+                                       continue;
+                                   }
+                                   if (!subjobAskable(who, tick, bot.charId))
+                                   {
+                                       continue;
+                                   }
+                                   if (sameZone)
+                                   {
+                                       zonePick = who;
+                                       return;
+                                   }
+                                   if (regionPick == nullptr)
+                                   {
+                                       regionPick = who;
+                                   }
+                               }
+                           });
+    if (zonePick != nullptr)
+    {
+        return zonePick;
+    }
+    return regionPick;
+}
+
+auto subjobHeardFrom(Bot& bot, const std::string& name) -> subjob::HeardReply
+{
+    auto reply = subjob::HeardReply::Wait;
+    const auto take = [&](const std::string& text)
+    {
+        const auto one = subjob::heardReply(text);
+        if (one == subjob::HeardReply::No)
+        {
+            reply = subjob::HeardReply::No;
+        }
+        else if (one == subjob::HeardReply::Yes && reply != subjob::HeardReply::No)
+        {
+            reply = subjob::HeardReply::Yes;
+        }
+    };
+    for (const auto& line : bot.heard)
+    {
+        if (!isTell(line.kind) || line.from != name)
+        {
+            continue;
+        }
+        take(line.text);
+        if (reply == subjob::HeardReply::No)
+        {
+            break;
+        }
+    }
+    // A tell that arrived on a tick think returned before this poll. Chat has already cleared heard.
+    if (!bot.subjobAskHeard.empty() && reply != subjob::HeardReply::No)
+    {
+        take(bot.subjobAskHeard);
+    }
+    bot.subjobAskHeard.clear();
+    return reply;
+}
+
+// True when the caller should stop this tick. A tell was sent, a helper window is open, or the bot was sent off to level.
+auto holdSubjobAsk(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint16 item, const uint16 farmZone) -> bool
+{
+    if (item == 0 || PChar == nullptr)
+    {
+        return false;
+    }
+    if (subhelpTaken(bot.charId))
+    {
+        return true;
+    }
+    if (bot.subjobAskPlayer != 0 || subhelpWindowOpen(bot.charId))
+    {
+        return true;
+    }
+    const bool askOn  = subjobAskHelpOn();
+    const bool helpOn = subjobHelpersOn();
+    if ((!askOn && !helpOn) || bot.subjobAskedItem == item)
+    {
+        yieldSubjob(bot, item, static_cast<int>(subjobSoloLevel()));
+        return true;
+    }
+    const auto zone = farmZone != 0 ? farmZone : static_cast<uint16>(PChar->getZone());
+    auto* who = askOn ? subjobAskTarget(bot, PChar, tick) : nullptr;
+    if (who == nullptr && !helpOn)
+    {
+        yieldSubjob(bot, item, static_cast<int>(subjobSoloLevel()));
+        return true;
+    }
+    const auto label = subjobItemLabel(item);
+    if (who != nullptr)
+    {
+        tell(bot, who->getName(), subjobAskLine(bot.charId, item, label));
+        ShowInfoFmt("bots: {} asks {} for help with item {}", bot.name, who->getName(), item);
+        pruneSubjobAsks(tick);
+        auto& slot       = subjobHelpBook()[who->id];
+        slot.last        = tick;
+        slot.openBot     = bot.charId;
+        slot.openUntil   = tick + kSubjobAskWait;
+        bot.subjobAskPlayer = who->id;
+        bot.subjobAskName   = who->getName();
+        bot.subjobAskUntil  = slot.openUntil;
+    }
+    else
+    {
+        bot.subjobAskUntil = tick + kSubjobAskWait;
+    }
+    bot.subjobAskHeard.clear();
+    bot.subjobAskedItem  = item;
+    bot.subjobAskYes     = false;
+    bot.subjobAskInvited = false;
+    bot.subjobHelp       = false;
+    if (helpOn)
+    {
+        subhelpOpenWindow(bot.charId, item, zone, static_cast<uint16>(PChar->getZone()), bot.subjobAskUntil);
+        subhelpTryShout(bot, PChar, item, label, tick);
+    }
+    if (bot.mission && bot.mission->subjob)
+    {
+        dropTrip(bot);
+    }
+    bot.subjobNext = {};
+    releaseSubjobHold(bot);
+    return true;
+}
+
+// An ask that is already open. Farm once they are in the party. Otherwise wait, or level.
+auto pollSubjobAsk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> AskTick
+{
+    if (subjob::forgetAsk(subjobAskHelpOn(), bot.subjobAskPlayer != 0) &&
+        !subhelp::keepPlayerYes(subjobHelpersOn(), bot.subjobAskYes || subhelpYesId(bot.charId) != 0))
+    {
+        closeSubjobAsk(bot);
+        if (!subjobHelpersOn())
+        {
+            bot.subjobAskedItem = 0;
+            subhelpClearWindow(bot.charId);
+            return AskTick::Farm;
+        }
+    }
+    if (PChar == nullptr)
+    {
+        return AskTick::Farm;
+    }
+    // A real player's yes, tell or shout, wins over a helper claimed on the earlier pass this tick.
+    if (subjobHelpersOn() && !bot.subjobAskYes)
+    {
+        if (const auto whoId = subhelpYesId(bot.charId); whoId != 0)
+        {
+            if (auto* who = zoneutils::GetChar(whoId); who != nullptr && !askSkip(who->getName()))
+            {
+                subhelpDropFromJob(bot.charId);
+                if (PChar->PParty != nullptr && !partyHasId(PChar, who->id) && !partyHasRealPlayer(PChar->PParty))
+                {
+                    leaveParty(bot, packets);
+                }
+                bot.subjobAskPlayer = who->id;
+                bot.subjobAskName   = who->getName();
+                bot.subjobAskYes    = true;
+                if (bot.subjobAskHeard.empty())
+                {
+                    bot.subjobAskHeard = "yes";
+                }
+                if (bot.subjobAskUntil < tick + kSubjobAskWait)
+                {
+                    bot.subjobAskUntil = tick + kSubjobAskWait;
+                }
+                subhelpClearYes(bot.charId);
+                subhelpClearWindow(bot.charId);
+            }
+            else if (who != nullptr)
+            {
+                // Listed. Drop the yes. A window, or a helper who still has the bot, stays.
+                // Otherwise clear the leftover hand, and leave a bot-only party.
+                subhelpClearYes(bot.charId);
+                const bool inParty    = PChar->PParty != nullptr;
+                const bool realPlayer = inParty && partyHasRealPlayer(PChar->PParty);
+                const auto hand       = askskip::listedYes(subhelpWindowOpen(bot.charId), subhelpTaken(bot.charId), inParty, realPlayer);
+                if (hand != askskip::ListedYes::Drop)
+                {
+                    bot.subhelpHand = false;
+                }
+                if (hand == askskip::ListedYes::LeaveParty)
+                {
+                    leaveParty(bot, packets);
+                }
+            }
+            else if (!subhelpWindowOpen(bot.charId) && !subhelpTaken(bot.charId))
+            {
+                // Logged out, or already off this map, and the window is gone. Do not block the next item.
+                subhelpClearYes(bot.charId);
+            }
+        }
+    }
+    if (subhelpTaken(bot.charId))
+    {
+        if (bot.subjobAskPlayer != 0)
+        {
+            closeSubjobAsk(bot);
+        }
+        return AskTick::Wait;
+    }
+    const bool windowDue = subhelpWindowOpen(bot.charId) && bot.subjobAskUntil != timer::time_point{} && tick >= bot.subjobAskUntil;
+    if (bot.subjobAskPlayer == 0)
+    {
+        if (subhelpFailed(bot.charId) || windowDue)
+        {
+            const auto item = bot.subjobAskedItem;
+            subhelpClearWindow(bot.charId);
+            giveUpSubjobAsk(bot, item, "no reply");
+            return AskTick::Yielded;
+        }
+        if (subhelpWindowOpen(bot.charId))
+        {
+            return AskTick::Wait;
+        }
+        return AskTick::Farm;
+    }
+    const auto  item = bot.subjobAskedItem;
+    const auto& skip = askSkipChars();
+    if (!skip.empty() && bot.subjobAskPlayer != 0 && !bot.subjobHelp)
+    {
+        bool listed = askskip::nameListed(skip, bot.subjobAskName);
+        if (!listed)
+        {
+            if (auto* asked = zoneutils::GetChar(bot.subjobAskPlayer); asked != nullptr)
+            {
+                listed = askskip::nameListed(skip, asked->getName());
+            }
+        }
+        if (listed)
+        {
+            const auto* lead = PChar->PParty != nullptr ? PChar->PParty->GetLeader() : nullptr;
+            const bool  leads = lead != nullptr && lead->id == bot.subjobAskPlayer;
+            const auto  action = askskip::listedOpenAsk(true, false, true, subjobHelpersOn(), subhelpWindowOpen(bot.charId), windowDue, leads);
+            if (action == askskip::ListedAsk::WaitOpen)
+            {
+                // Their id is what still polls the window. Closing it would turn this party into a follow.
+                return AskTick::Wait;
+            }
+            if (action == askskip::ListedAsk::CloseWait)
+            {
+                // close clears the deadline. The helper window still waits on it.
+                const auto until = bot.subjobAskUntil;
+                closeSubjobAsk(bot);
+                bot.subjobAskUntil = until;
+                return AskTick::Wait;
+            }
+            if (action == askskip::ListedAsk::GiveUp)
+            {
+                giveUpSubjobAsk(bot, item, "left");
+                return AskTick::Yielded;
+            }
+        }
+    }
+    if (partyHasId(PChar, bot.subjobAskPlayer))
+    {
+        bot.subjobHelpGoneAt = {};
+        if (!bot.subjobHelp)
+        {
+            ShowInfoFmt("bots: {} help with item {}: joined", bot.name, item);
+            bot.subjobHelp = true;
+        }
+        const auto it = subjobHelpBook().find(bot.subjobAskPlayer);
+        if (it != subjobHelpBook().end() && it->second.openBot == bot.charId)
+        {
+            it->second.openBot = 0;
+        }
+        // The player has them. A later zone-in gap must not look like an unanswered shout.
+        subhelpClearWindow(bot.charId);
+        return AskTick::Farm;
+    }
+    if (bot.subjobHelp)
+    {
+        // A zone-in clears PParty for a couple of seconds (partyGapOpen) without a disband.
+        // Treating that tick as "left" drops the helper and will not ask again.
+        if (charZoning(PChar) || PChar->status == xi::Status::Disappear || partyGapOpen(PChar->id))
+        {
+            return AskTick::Wait;
+        }
+        // The helper zoning, or gone from the member list, gets the same grace as a follow.
+        // Coming back onto the list resumes the farm. The grace running out is "left".
+        if (bot.subjobHelpGoneAt == timer::time_point{})
+        {
+            bot.subjobHelpGoneAt = tick;
+        }
+        const bool graceOver = tick - bot.subjobHelpGoneAt >= kPlayerGoneGrace;
+        if (subjob::helperGap(false, graceOver) == subjob::HelperGap::Wait)
+        {
+            return AskTick::Wait;
+        }
+        giveUpSubjobAsk(bot, item, "left");
+        return AskTick::Yielded;
+    }
+    auto* who = zoneutils::GetChar(bot.subjobAskPlayer);
+    const bool zoning = who != nullptr && (who->status == xi::Status::Disappear || charZoning(who));
+    const bool missing = who == nullptr || who->loc.zone == nullptr || PChar->loc.zone == nullptr;
+    auto       otherRegion = false;
+    if (who != nullptr && who->loc.zone != nullptr && PChar->loc.zone != nullptr)
+    {
+        const bool sameZone   = who->getZone() == PChar->getZone();
+        const bool sameRegion = who->loc.zone->GetRegionID() == PChar->loc.zone->GetRegionID();
+        otherRegion           = !sameZone && !sameRegion;
+    }
+    const auto left = subhelp::playerLeft(bot.subjobAskYes, missing, zoning, otherRegion);
+    const auto heard   = who != nullptr ? subjobHeardFrom(bot, who->getName()) : subjob::HeardReply::Wait;
+    const bool silence = bot.subjobAskUntil != timer::time_point{} && tick >= bot.subjobAskUntil;
+    const auto outcome = subjob::askOutcome(heard, silence, left, false);
+    if (outcome == subjob::HeardReply::No)
+    {
+        // The window is still open for someone else, or a helper already took the farm.
+        if (subjobHelpersOn() && !bot.subjobAskYes && (subhelpTaken(bot.charId) || (bot.subjobAskUntil != timer::time_point{} && tick < bot.subjobAskUntil)))
+        {
+            return AskTick::Wait;
+        }
+        if (subhelpTaken(bot.charId))
+        {
+            closeSubjobAsk(bot);
+            return AskTick::Wait;
+        }
+        // A window that was already erased is not "still open". Waiting here stalled the turn-in.
+        if (subjobHelpersOn() && !bot.subjobAskYes && subhelpWindowOpen(bot.charId) && !windowDue)
+        {
+            return AskTick::Wait;
+        }
+        std::string why = "no reply";
+        if (left)
+        {
+            why = "left";
+        }
+        else if (heard == subjob::HeardReply::No)
+        {
+            why = "said no";
+        }
+        giveUpSubjobAsk(bot, item, why);
+        return AskTick::Yielded;
+    }
+    if (outcome == subjob::HeardReply::Yes && who != nullptr && !bot.subjobAskYes)
+    {
+        ShowInfoFmt("bots: {} help with item {}: {} said yes", bot.name, item, who->getName());
+        bot.subjobAskYes = true;
+        const auto extra = tick + kSubjobAskWait;
+        if (bot.subjobAskUntil < extra)
+        {
+            bot.subjobAskUntil = extra;
+        }
+        const auto it = subjobHelpBook().find(who->id);
+        if (it != subjobHelpBook().end() && it->second.openUntil < bot.subjobAskUntil)
+        {
+            it->second.openUntil = bot.subjobAskUntil;
+        }
+    }
+    if (bot.subjobAskYes && !bot.subjobAskInvited && who != nullptr &&
+        throttle(bot, kSubjobInviteKey, who->id, kSubjobInviteGap, tick))
+    {
+        const auto targ = who->getZone() == PChar->getZone() ? who->targid : static_cast<uint16>(0);
+        if (inviteChar(bot, packets, who->id, targ))
+        {
+            bot.subjobAskInvited = true;
+        }
+    }
+    return AskTick::Wait;
+}
+
 auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 zoneId, const position_t& pos, const float within) -> Step
 {
     auto& trip = *bot.mission;
+    // A subjob item walk used to log "(mission)". Nation, job, limit-break and artifact walks stay "mission".
+    const char* routeLabel = "mission";
+    if (trip.subjob)
+    {
+        routeLabel = "subjob";
+    }
     const auto zone = static_cast<xi::ZoneId>(zoneId);
     if (battlefieldMap(zone) || (pos.x == 0.0f && pos.z == 0.0f))
     {
@@ -1478,7 +2127,7 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
         if (moveMissionsOn())
         {
             // The 30 second wait below is only the zone change. The walk may take the hop cap.
-            const auto step = routeToZone(PChar, zone, tick, "mission", &bot, &packets, pos);
+            const auto step = routeToZone(PChar, zone, tick, routeLabel, &bot, &packets, pos);
             if (step == RouteMove::Failed)
             {
                 const auto until = routeHopUntil(PChar->id, PChar->getZone(), zone);
@@ -1491,6 +2140,21 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
                     if (slot < until)
                     {
                         slot = until;
+                    }
+                }
+                // An unfinished farm leg this bot cannot walk drops the errand. A turn-in, or an item
+                // already in the bag, keeps the hop window stopTrip is about to store.
+                if (trip.subjob && subjobLevelsFirst(PChar))
+                {
+                    auto item = bot.subjobItem;
+                    if (bot.farmItem != 0)
+                    {
+                        item = bot.farmItem;
+                    }
+                    const bool holding = item != 0 && inventoryCount(PChar, item) >= 1;
+                    if (subjob::farmPathYields(trip.act == MissionAct::Farm, item, holding) && holdSubjobAsk(bot, PChar, tick, item, zoneId))
+                    {
+                        return Step::Stopped;
                     }
                 }
                 stopTrip(bot, tick, "no path");
@@ -1511,7 +2175,7 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
         }
         if (trip.leftAt == timer::time_point{})
         {
-            travel(PChar, zone, pos, "mission");
+            travel(PChar, zone, pos, routeLabel);
             trip.leftAt  = tick;
             trip.actedAt = {};
             return Step::Moving;
@@ -1562,7 +2226,7 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
             const auto stalled = trip.walkAt != timer::time_point{} && tick - trip.walkAt >= std::chrono::seconds(fallback);
             if (!trip.walkHop && (walkBlocked(PChar->id, pos) || stalled))
             {
-                travel(PChar, zone, pos, "mission");
+                travel(PChar, zone, pos, routeLabel);
                 // A refused travel used to return here, so the bot never walked and the clock never moved.
                 trip.walkHop = true;
                 if (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear)
@@ -1571,7 +2235,7 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
                 }
             }
         }
-        walkTo(PChar, pos, within, tick, "mission");
+        walkTo(PChar, pos, within, tick, routeLabel);
         return Step::Moving;
     }
     trip.walkHop  = false;
@@ -2576,6 +3240,52 @@ auto holdsEntry(CCharEntity* PChar) -> bool
 }
 
 } // namespace
+
+// Drop only a subjob trip. The hourly wait, a nation-walk pause, and a rescue shard on this
+// errand must not keep the bot. Logged once per item.
+void yieldSubjob(Bot& bot, const uint16 item, const int soloLevel)
+{
+    if (bot.mission && bot.mission->subjob)
+    {
+        dropTrip(bot);
+    }
+    bot.subjobNext = {};
+    releaseSubjobHold(bot);
+    if (item == 0)
+    {
+        return;
+    }
+    if (bot.subjobYieldItem != item)
+    {
+        ShowInfoFmt("bots: {} levels first: item {} needs lv {}", bot.name, item, soloLevel);
+    }
+    bot.subjobYieldItem = item;
+}
+
+// A shout "yes" in the shout zone. The 2 hour book is the same one a tell ask stamps.
+// Another bot's open ask keeps the player: no second invite, and that wait is not restarted.
+auto noteSubjobShoutYes(const uint32 playerId, const uint32 botId, const timer::time_point tick) -> bool
+{
+    if (playerId == 0 || botId == 0)
+    {
+        return false;
+    }
+    pruneSubjobAsks(tick);
+    auto&      book = subjobHelpBook();
+    const auto it   = book.find(playerId);
+    if (it != book.end() && it->second.openBot != 0 && it->second.openBot != botId && tick < it->second.openUntil)
+    {
+        return false;
+    }
+    auto& slot = book[playerId];
+    slot.last  = tick;
+    slot.openBot = botId;
+    if (slot.openUntil < tick + kSubjobAskWait)
+    {
+        slot.openUntil = tick + kSubjobAskWait;
+    }
+    return true;
+}
 
 // Defined with the licence walker. A wounds step is Chocobo's Wounds, not every job trip.
 auto woundsTrip(const Bot& bot) -> bool;
@@ -7779,6 +8489,11 @@ void releaseSubjobFarm(Bot& bot, const uint16 item)
     {
         bot.wantItem = 0;
     }
+    if (bot.activity == Activity::Farm && bot.farmItem == item)
+    {
+        noteFarmStopped(bot.charId, item, timer::now());
+        bot.farmClockPending = false;
+    }
     if (bot.farmItem == item)
     {
         bot.farmItem = 0;
@@ -7789,6 +8504,7 @@ void releaseSubjobFarm(Bot& bot, const uint16 item)
         bot.activity      = Activity::None;
         bot.activityUntil = {};
         bot.activitySpot.reset();
+        bot.farmClockPending = false;
     }
     bot.focusTarget = 0;
 }
@@ -7899,8 +8615,52 @@ void armSubjob(Bot& bot, const uint16 index)
     bot.mission->af     = false;
 }
 
+// SUBJOB_FARM_SAFE: every living source is a linking pack. Ask when that path is on, otherwise the caller waits.
+static auto subjobPackAsks(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint16 item, const uint16 zone) -> bool
+{
+    if ((subjobAskHelpOn() || subjobHelpersOn() || subjobLevelFirstOn()) && holdSubjobAsk(bot, PChar, tick, item, zone))
+    {
+        return true;
+    }
+    return false;
+}
+
+// The wait line names the real miss. After two linking-pack waits, ask a player or level instead of another hour.
+static auto noteSubjobFarmMiss(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const uint16 item, const uint16 zone, const FarmMiss miss) -> void
+{
+    if (miss == FarmMiss::Pack && subjobPackWaitAsks(static_cast<int>(bot.subjobPackWaits)))
+    {
+        bot.subjobPackWaits = 0;
+        holdSubjobAsk(bot, PChar, tick, item, zone);
+        return;
+    }
+    if (miss == FarmMiss::Pack)
+    {
+        if (bot.subjobPackWaits < 2)
+        {
+            ++bot.subjobPackWaits;
+        }
+        ShowInfoFmt("bots: {} subjob quest waits: {} for item {}", bot.name, subjobFarmMissText(miss), item);
+    }
+    else if (miss == FarmMiss::EvenOnly)
+    {
+        bot.subjobPackWaits = 0;
+        ShowInfoFmt("bots: {} subjob quest waits: {} for item {}", bot.name, subjobFarmMissText(miss), item);
+    }
+    else
+    {
+        bot.subjobPackWaits = 0;
+        ShowInfoFmt("bots: {} subjob quest stopped: {} for item {}", bot.name, subjobFarmMissText(miss), item);
+    }
+    bot.subjobNext = tick + std::chrono::hours(1);
+    if (bot.mission && bot.mission->subjob)
+    {
+        dropTrip(bot);
+    }
+}
+
 // 1: this tick is the walk. 0: a farm or a fight has the tick. -1: nothing loaded drops it.
-auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 item, const uint16 preferZone) -> int
+auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const uint16 item, const uint16 preferZone, const bool allowTough) -> int
 {
     // A shop walk has to finish. The activity farm only runs while the bot is alone, and only
     // inside its level window. A party, or a drop a little outside that window, uses the mission
@@ -7915,12 +8675,24 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     }
     if (PChar->PParty == nullptr && canFarmItem(PChar, item))
     {
-        const auto took = seekPlayerItem(bot, packets, PChar, item, 1, tick);
-        // took > 0 means the activity farm or a shop started. Later, with nothing started, falls
-        // through to the mission farm. That farm has no level window.
-        if (took > 0 || bot.shop || bot.gather || bot.crafting || bot.fishing)
+        // A nearly full bag makes runFarm stop the farm on the same tick, and the next tick takes it up again.
+        // Sell first. Restock already runs on the module tick and frees what a vendor will not take.
+        if (!farmStartAllowed(bagNearlyFull(PChar)))
         {
-            return 0;
+            if (shopSellIfNeeded(bot, PChar, tick) || bot.shop)
+            {
+                return 0;
+            }
+        }
+        else
+        {
+            const auto took = seekPlayerItem(bot, packets, PChar, item, 1, tick);
+            // took > 0 means the activity farm or a shop started. Later, with nothing started, falls
+            // through to the mission farm. That farm has no level window.
+            if (took > 0 || bot.shop || bot.gather || bot.crafting || bot.fishing)
+            {
+                return 0;
+            }
         }
     }
 
@@ -7934,8 +8706,18 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     {
         if (auto* held = livingMob(PChar, bot.focusTarget); held != nullptr)
         {
-            openSubjobFight(bot, packets, PChar, tick, held);
-            return 1;
+            const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), held));
+            const bool skipHeld = subjobFarmSafeOn() && PChar->PParty == nullptr;
+            const bool pack = skipHeld && sameFamilyBeside(held, PChar->id, tick, bot.mission->farmScan);
+            const bool farmSafeTough = skipHeld && !allowTough && roadPickRefused(con, static_cast<int>(held->GetMLevel()), static_cast<int>(PChar->GetMLevel()));
+            if (!(pack || farmSafeTough))
+            {
+                openSubjobFight(bot, packets, PChar, tick, held);
+                return 1;
+            }
+            bot.focusTarget        = 0;
+            bot.mission->mobId     = 0;
+            bot.mission->farmScan  = {};
         }
     }
     bot.focusTarget = 0;
@@ -7945,6 +8727,9 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     const bool mobUp  = cached && livingMob(PChar, trip.mobId) != nullptr;
     const bool reuse  = mobUp || (cached && tick < trip.farmScan + checkGap());
     std::optional<MissionFarmSpot> spot;
+    bool linksOnly = false;
+    bool evenMiss  = false;
+    const bool skipPacks = subjobFarmSafeOn() && PChar->PParty == nullptr;
     if (reuse)
     {
         spot = MissionFarmSpot{ trip.zone, trip.at, trip.mobId };
@@ -7952,15 +8737,24 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
     else
     {
         trip.farmScan = tick;
-        spot          = farmSpotPrefer(PChar, item, preferZone);
+        spot          = farmSpotPrefer(PChar, item, preferZone, allowTough, skipPacks, &linksOnly, &evenMiss);
         if (!spot)
         {
             trip.mobId = 0;
-            ShowInfoFmt("bots: {} subjob quest stopped: no source for item {}", bot.name, item);
-            bot.subjobNext = tick + std::chrono::hours(1);
-            dropTrip(bot);
+            const auto miss = farmMissOf(linksOnly, evenMiss);
+            if (miss == FarmMiss::Pack && subjobPackAsks(bot, PChar, tick, item, preferZone))
+            {
+                bot.subjobPackWaits = 0;
+                return -1;
+            }
+            if (subjobLevelsFirst(PChar) && holdSubjobAsk(bot, PChar, tick, item, preferZone))
+            {
+                return -1;
+            }
+            noteSubjobFarmMiss(bot, PChar, tick, item, preferZone, miss);
             return -1;
         }
+        bot.subjobPackWaits = 0;
         trip.zone  = spot->zone;
         trip.at    = spot->pos;
         trip.mobId = spot->mobId;
@@ -7988,13 +8782,42 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
             goTo(bot, packets, PChar, tick, static_cast<uint16>(spot->zone), away, kStand);
             return 1;
         }
+        // SUBJOB_FARM_SAFE: a same-family mob within link range now, including one that walked up after the scan.
+        // The cached spot is dropped so the next scan can take a lone source, or wait, or ask.
+        if (skipPacks && sameFamilyBeside(mob, PChar->id, tick, trip.farmScan))
+        {
+            trip.mobId    = 0;
+            trip.farmScan = {};
+            ShowInfoFmt("bots: {} subjob quest skips a linking pack: {}", bot.name, prettyName(mob->getName()));
+            return 1;
+        }
         // S415 R52 (5, bug fix, SAFE_SOLO_PICKS): an unpartied runner does not take a Very Tough or worse farm mob (the
         // tough-pick check exempts runners, and this pick had no con check). Vushili THF18 died 1010 times to a lv23-26
         // Ghoul here. The trip stops and waits 30 min; the bot levels or groups meanwhile.
-        if (const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob));
-            questgroup::runnerFarmRefused(safeSoloPicksOn(), PChar->PParty != nullptr, con))
+        // SUBJOB_FARM_SAFE: Tough is the same refusal for an unpartied bot (the scripted keep no longer holds it).
+        const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob));
+        const bool aboveEven = subjob::yieldsAboveEven(subjobLevelFirstOn(), PChar->PParty == nullptr, static_cast<int>(PChar->GetMLevel()), static_cast<int>(subjobSoloLevel()), con);
+        const bool farmSafeTough = skipPacks && !allowTough && roadPickRefused(con, static_cast<int>(mob->GetMLevel()), static_cast<int>(PChar->GetMLevel()));
+        if (aboveEven || farmSafeTough || questgroup::runnerFarmRefused(safeSoloPicksOn(), PChar->PParty != nullptr, con, runnerFarmEvenOnly(), allowTough))
         {
-            ShowInfoFmt("bots: {} subjob quest farm too hard solo: {} (lv {})", bot.name, prettyName(mob->getName()), static_cast<int>(mob->GetMLevel()));
+            if (aboveEven && holdSubjobAsk(bot, PChar, tick, item, static_cast<uint16>(spot->zone)))
+            {
+                return -1;
+            }
+            if (aboveEven)
+            {
+                return -1;
+            }
+            const char* why = "farm too hard solo";
+            if (questgroup::runnerFarmRefused(safeSoloPicksOn(), PChar->PParty != nullptr, con, runnerFarmEvenOnly(), allowTough))
+            {
+                why = "even match only";
+            }
+            else if (farmSafeTough)
+            {
+                why = "subjob farm";
+            }
+            ShowInfoFmt("bots: {} subjob quest farm too hard solo: {} ({}, lv {})", bot.name, prettyName(mob->getName()), why, static_cast<int>(mob->GetMLevel()));
             noteRescueStuck(bot, rescueStepKey(bot), "subjob quest farm too hard solo", false);
             trip.mobId = 0;
             stopTrip(bot, tick, "farm too hard solo");
@@ -8019,6 +8842,8 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     }
     if (!subjobQuestOn())
     {
+        forgetSubjobAsk(bot);
+        bot.subjobYieldItem = 0;
         if (bot.mission && bot.mission->subjob)
         {
             dropTrip(bot);
@@ -8033,6 +8858,32 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     if (cohortMeetFirst(bot, PChar) && !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange)
     {
         return false;
+    }
+    // PARTY_HOLDS_TRIPS. A member's subjob farm is not campLeaderHold (that hold is the leader only).
+    if (partyCampBlocksTrip(bot, PChar, withRealPlayer, partytrip::Kind::Subjob, tick))
+    {
+        const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        if (zoning && bot.mission && bot.mission->subjob)
+        {
+            return true;
+        }
+        // A cutscene, a battlefield, or a swing at this trip's mob keeps a farm already set. It does not start one.
+        const bool scene = PChar->PBattlefield != nullptr || PChar->isInEvent() || tripMobFight(bot, PChar);
+        const bool have  = bot.mission && bot.mission->subjob;
+        if (!scene)
+        {
+            if (have)
+            {
+                logPartyCampDrop(bot, "subjob");
+                dropTrip(bot);
+                releaseSubjobHold(bot);
+            }
+            return false;
+        }
+        if (!have)
+        {
+            return false;
+        }
     }
     // A camp party with members already in: do not start or walk a subjob trip this tick. onMission sets it aside.
     // A fight with this trip's mob, a shared circle, and a limit-break party fight are not the hold.
@@ -8056,6 +8907,10 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     }
     if (supportUnlocked(PChar))
     {
+        forgetSubjobAsk(bot);
+        bot.subhelpHand = false;
+        subhelpForget(bot.charId);
+        bot.subjobYieldItem = 0;
         if (bot.subjobQuest != 0 && !bot.subjobNoted)
         {
             const char* name = bot.subjobQuest == 1 ? "The Old Lady" : "Elder Memories";
@@ -8068,7 +8923,40 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         }
         return false;
     }
-    if (withRealPlayer)
+    // An open ask is one player lookup and this tick's tells. It does not scan the farm.
+    // The ask switch off forgets it: no poll and no invite. Helpers keep the window.
+    if (subjob::forgetAsk(subjobAskHelpOn(), bot.subjobAskPlayer != 0) &&
+        !subhelp::keepPlayerYes(subjobHelpersOn(), bot.subjobAskYes || subhelpYesId(bot.charId) != 0))
+    {
+        if (subjobHelpersOn())
+        {
+            closeSubjobAsk(bot);
+        }
+        else
+        {
+            forgetSubjobAsk(bot);
+            subhelpClearWindow(bot.charId);
+        }
+    }
+    if (bot.subjobAskPlayer != 0 || subhelpWindowOpen(bot.charId) || subhelpTaken(bot.charId) || subhelpFailed(bot.charId) || subhelpYesId(bot.charId) != 0)
+    {
+        const auto ask = pollSubjobAsk(bot, packets, PChar, tick);
+        // Wait owns the tick. Job unlocks and the hunt sit below this, and either one walks the
+        // bot off before the reply. Yielded does not: that bot goes on to level.
+        if (ask == AskTick::Wait && !underAttack(PChar))
+        {
+            if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+            {
+                PChar->PAI->PathFind->Clear();
+            }
+            return true;
+        }
+        if (ask != AskTick::Farm)
+        {
+            return false;
+        }
+    }
+    if (withRealPlayer && !bot.subjobHelp)
     {
         if (bot.mission && bot.mission->subjob && PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {
@@ -8083,6 +8971,27 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     if (!usable(PChar))
     {
         return false;
+    }
+    // Already sent back to level. Later ticks do not scan the farm, pause a nation walk, or arm the wait.
+    // Having the item, the switch off, or the solo level clears it and the step runs again.
+    if (bot.subjobYieldItem != 0)
+    {
+        const bool haveIt = inventoryCount(PChar, bot.subjobYieldItem) >= 1;
+        const bool ready  = !subjobLevelFirstOn() || static_cast<int>(PChar->GetMLevel()) >= static_cast<int>(subjobSoloLevel());
+        if (haveIt || ready)
+        {
+            bot.subjobYieldItem = 0;
+        }
+        else if (PChar->PParty == nullptr)
+        {
+            if (bot.mission && bot.mission->subjob)
+            {
+                dropTrip(bot);
+            }
+            bot.subjobNext = {};
+            releaseSubjobHold(bot);
+            return false;
+        }
     }
     // A nation trip started after a stop must not clear this wait. Only an open subjob trip continues.
     if (!(bot.mission && bot.mission->subjob) && tick < bot.subjobNext)
@@ -8136,15 +9045,49 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         return false;
     }
 
+    bot.subjobItem = row->item;
+
     // armSubjob replaces whatever trip is set. A missing item with no vendor, craft, gather, fish,
     // or loaded drop used to do that and then stop, and the mission runner started a new trip.
+    // One farm scan serves the level-first decision and that wait. A trip already walking is left
+    // to hunt and goTo, which yield the same way if the drop cannot be taken.
     if (row->item != 0 && inventoryCount(PChar, row->item) < 1 && !(bot.mission && bot.mission->subjob) &&
         !(bot.shop || bot.gather || bot.crafting || bot.fishing || bot.wantItem == row->item || bot.wantedItem == row->item) &&
-        !itemHasPlayerSource(PChar, row->item) && !farmSpotPrefer(PChar, row->item, row->zonePrefer))
+        !itemHasPlayerSource(PChar, row->item))
     {
-        ShowInfoFmt("bots: {} subjob quest stopped: no source for item {}", bot.name, row->item);
-        bot.subjobNext = tick + std::chrono::hours(1);
-        return false;
+        const int  level      = static_cast<int>(PChar->GetMLevel());
+        const int  solo       = static_cast<int>(subjobSoloLevel());
+        const bool levelFirst = subjobLevelFirstOn() && PChar->PParty == nullptr;
+        const bool allowTough = levelFirst && level >= solo;
+        bool       linksOnly  = false;
+        bool       evenMiss   = false;
+        const bool skipPacks  = subjobFarmSafeOn() && PChar->PParty == nullptr;
+        const auto spot       = farmSpotPrefer(PChar, row->item, row->zonePrefer, allowTough, skipPacks, &linksOnly, &evenMiss);
+        if (levelFirst)
+        {
+            uint8      con     = 0;
+            const bool hasPath = subjob::sourceHasPath(spot.has_value());
+            if (spot.has_value())
+            {
+                con = subjobDropCon(PChar, spot->mobId, spot->maxLevel);
+            }
+            if (subjob::take(true, level, solo, con, hasPath, false) == subjob::Take::LevelFirst && holdSubjobAsk(bot, PChar, tick, row->item, row->zonePrefer))
+            {
+                return false;
+            }
+        }
+        if (!spot)
+        {
+            const auto miss = farmMissOf(linksOnly, evenMiss);
+            if (miss == FarmMiss::Pack && subjobPackAsks(bot, PChar, tick, row->item, row->zonePrefer))
+            {
+                bot.subjobPackWaits = 0;
+                return false;
+            }
+            noteSubjobFarmMiss(bot, PChar, tick, row->item, row->zonePrefer, miss);
+            return false;
+        }
+        bot.subjobPackWaits = 0;
     }
 
     if (bot.mission && bot.mission->af)
@@ -8176,7 +9119,10 @@ auto subjobWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     if (row->item != 0 && inventoryCount(PChar, row->item) < 1)
     {
         lotSubjobItem(bot, packets, PChar, row->item);
-        const auto hunted = huntSubjobItem(bot, packets, PChar, tick, row->item, row->zonePrefer);
+        const int  levelNow   = static_cast<int>(PChar->GetMLevel());
+        const int  soloNow    = static_cast<int>(subjobSoloLevel());
+        const bool allowTough = subjobLevelFirstOn() && PChar->PParty == nullptr && levelNow >= soloNow;
+        const auto hunted     = huntSubjobItem(bot, packets, PChar, tick, row->item, row->zonePrefer, allowTough);
         return hunted > 0;
     }
     if (row->item != 0)
@@ -10139,6 +11085,9 @@ auto errandDeathZone(const uint32 charId, const xi::ZoneId zone, const timer::ti
 // S415 R52c (review 7, agy R52 #3): the Gobbiebag and hourglass errands are recorded too (they route as "bag" /
 // "hourglass", take the same rest-of-trip fallback and, with UNBLOCK_GRANTS, the same warp); their guard backs off
 // bagNext / hourglassNext and drops the errand. A nation guard's backoff is kept by a gate that opens (questDeathHold).
+auto errandHoldSlot(Bot& bot, uint8 kind) -> timer::time_point&;
+void clearErrandGate(Bot& bot);
+
 void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     if (PChar == nullptr || (!bot.mission && !bot.bag && !bot.hourglass))
@@ -10168,8 +11117,46 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     if (n >= questgroup::kDeathLimit)
     {
         static constexpr const char* kWords[] = { "mission", "subjob quest", "job quest", "limit break", "Gobbiebag", "hourglass", "artifact quest" };
-        const timer::time_point until = tick + std::chrono::milliseconds(questgroup::kDeathBackoffMs);
-        ShowInfoFmt("bots: {} quest death guard: died {} times on its {} step in 1 h: backs off 2 h", bot.name, n, kWords[kind]);
+        const bool                    levelGate = errandDeathLevelGateOn();
+        const bool                    inParty   = PChar->PParty != nullptr;
+        const bool                    levelWait = levelGate && !inParty;
+        timer::time_point             until     = tick + std::chrono::milliseconds(questgroup::errandBackoffMs(levelGate, inParty));
+        if (levelWait)
+        {
+            if (questgroup::gateReplaces(bot.errandGateKind, bot.errandGateLevel != 0, kind))
+            {
+                clearErrandGate(bot);
+            }
+            int reachable = static_cast<int>(levelCap());
+            const int ownCap = static_cast<int>(capNow(PChar));
+            if (ownCap < reachable)
+            {
+                reachable = ownCap;
+            }
+            const int  level     = static_cast<int>(PChar->GetMLevel());
+            const bool waitLevel = questgroup::deathGateWaitLevel(kind, level, reachable);
+            bot.errandGateArmed  = tick;
+            bot.errandGateLevel  = static_cast<uint8>(level);
+            bot.errandGateKind   = kind;
+            bot.errandGateUntil  = until;
+            if (!waitLevel)
+            {
+                ShowInfoFmt("bots: {} quest death guard: died {} times on its {} step in 1 h: waits for a party", bot.name, n, kWords[kind]);
+            }
+            else
+            {
+                ShowInfoFmt("bots: {} quest death guard: died {} times on its {} step in 1 h: waits for level {} or a party", bot.name, n, kWords[kind],
+                            level + 1);
+            }
+        }
+        else
+        {
+            if (bot.errandGateLevel != 0 && (bot.errandGateKind == kind || !levelGate))
+            {
+                clearErrandGate(bot);
+            }
+            ShowInfoFmt("bots: {} quest death guard: died {} times on its {} step in 1 h: backs off 2 h", bot.name, n, kWords[kind]);
+        }
         {
             std::string key;
             if (bot.mission)
@@ -10189,13 +11176,35 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         books.erase(bot.charId);
         if (kind == 4)
         {
-            bot.bagNext = partyready::extendTo(bot.bagNext, until);
+            if (levelWait)
+            {
+                bot.bagNext = until;
+            }
+            else
+            {
+                bot.bagNext = partyready::extendTo(bot.bagNext, until);
+            }
+            if (levelWait)
+            {
+                bot.errandGateUntil = bot.bagNext;
+            }
             dropBagErrand(bot);
             return;
         }
         if (kind == 5)
         {
-            bot.hourglassNext = partyready::extendTo(bot.hourglassNext, until);
+            if (levelWait)
+            {
+                bot.hourglassNext = until;
+            }
+            else
+            {
+                bot.hourglassNext = partyready::extendTo(bot.hourglassNext, until);
+            }
+            if (levelWait)
+            {
+                bot.errandGateUntil = bot.hourglassNext;
+            }
             dropHourglassErrand(bot);
             return;
         }
@@ -10215,15 +11224,46 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
                 bot.afParkLadder = false;
             }
         }
-        auto& slot = kind == 6 ? bot.afNext : kind == 1 ? bot.subjobNext : kind == 2 ? bot.jobNext : bot.missionNext;
-        slot       = partyready::extendTo(slot, until);
-        if (kind == 0)
+        auto& slot = errandHoldSlot(bot, kind);
+        if (levelWait)
+        {
+            slot = until;
+        }
+        else
+        {
+            slot = partyready::extendTo(slot, until);
+        }
+        if (kind == 0 && !levelWait)
         {
             questDeathHold()[bot.charId] = until;
         }
         if (kind == 3)
         {
-            bot.lbBlockUntil = partyready::extendTo(bot.lbBlockUntil, until);
+            if (levelWait)
+            {
+                bot.lbBlockUntil = until;
+            }
+            else
+            {
+                bot.lbBlockUntil = partyready::extendTo(bot.lbBlockUntil, until);
+            }
+        }
+        if (levelWait)
+        {
+            bot.errandGateUntil = slot;
+            // reopenStep clears missionNext unless questDeathHold is still in the future. The level wait is that hold.
+            if (kind == 0)
+            {
+                questDeathHold()[bot.charId] = slot;
+            }
+            if (kind == 6)
+            {
+                bot.afDeathUntil = slot;
+            }
+            if (kind == 3)
+            {
+                bot.lbBlockUntil = slot;
+            }
         }
         dropTrip(bot);
         return;
@@ -10231,6 +11271,335 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     if (PChar->PParty == nullptr)
     {
         endRoute(bot.charId);
+    }
+}
+
+auto errandHoldSlot(Bot& bot, const uint8 kind) -> timer::time_point&
+{
+    if (kind == 6)
+    {
+        return bot.afNext;
+    }
+    if (kind == 5)
+    {
+        return bot.hourglassNext;
+    }
+    if (kind == 4)
+    {
+        return bot.bagNext;
+    }
+    if (kind == 1)
+    {
+        return bot.subjobNext;
+    }
+    if (kind == 2)
+    {
+        return bot.jobNext;
+    }
+    return bot.missionNext;
+}
+
+void clearErrandGate(Bot& bot)
+{
+    if (bot.errandGateLevel == 0)
+    {
+        return;
+    }
+    auto& slot = errandHoldSlot(bot, bot.errandGateKind);
+    if (bot.errandGateUntil != timer::time_point{} && slot == bot.errandGateUntil)
+    {
+        slot = {};
+    }
+    if (bot.errandGateKind == 3 && bot.lbBlockUntil == bot.errandGateUntil)
+    {
+        bot.lbBlockUntil = {};
+    }
+    if (bot.errandGateKind == 6 && bot.afDeathUntil == bot.errandGateUntil)
+    {
+        bot.afDeathUntil = {};
+        bot.afDeathJob   = 0;
+    }
+    if (bot.errandGateKind == 0)
+    {
+        questDeathHold().erase(bot.charId);
+    }
+    bot.errandGateLevel = 0;
+    bot.errandGateKind  = 0xFF;
+    bot.errandGateUntil = {};
+    bot.errandGateArmed = {};
+}
+
+// SUBJOB_FARM_SAFE. The death-guard clocks for the zone the bot is bailing out of, without waiting for three deaths.
+// The zone is stamped to the warp limit (errandDeathZone). The step uses the level gate when that switch is on,
+// and the 2 hour backoff when it is not. A gate already held still drops the trip, so the hunt stops.
+void holdErrandForZone(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr || (!bot.mission && !bot.bag && !bot.hourglass))
+    {
+        return;
+    }
+    // A nation mission is never dropped from the no-MP bail. Job, subjob, limit-break and artifact trips are not this.
+    const bool nation = bot.mission && !bot.mission->subjob && !bot.mission->job && !bot.mission->lb && !bot.mission->af;
+    if (nation)
+    {
+        return;
+    }
+    const auto zone  = static_cast<uint16>(PChar->getZone());
+    const auto ms    = msOf(tick);
+    auto&      book  = deathZones()[bot.charId];
+    const int  limit = questgroup::kDeathZoneLimit;
+    for (int guard = 0; guard < limit && book.count(zone, ms, questgroup::kDeathWindowMs) < questgroup::kDeathZoneLimit; ++guard)
+    {
+        book.note(zone, ms, questgroup::kDeathWindowMs);
+    }
+    if (bot.errandGateLevel != 0)
+    {
+        // The gate is already held. The trip still has to drop, or the bot keeps hunting this zone.
+        if (!bot.mission && bot.bag)
+        {
+            dropBagErrand(bot);
+            return;
+        }
+        if (!bot.mission && bot.hourglass)
+        {
+            dropHourglassErrand(bot);
+            return;
+        }
+        dropTrip(bot);
+        return;
+    }
+
+    uint8 kind = 0;
+    if (bot.mission)
+    {
+        const auto& trip = *bot.mission;
+        if (trip.af)
+        {
+            kind = 6;
+        }
+        else if (trip.lb)
+        {
+            kind = 3;
+        }
+        else if (trip.job)
+        {
+            kind = 2;
+        }
+        else if (trip.subjob)
+        {
+            kind = 1;
+        }
+    }
+    else if (bot.bag)
+    {
+        kind = 4;
+    }
+    else
+    {
+        kind = 5;
+    }
+
+    const bool levelGate = errandDeathLevelGateOn();
+    const bool inParty   = PChar->PParty != nullptr;
+    const bool levelWait = levelGate && !inParty;
+    auto       until     = tick + std::chrono::milliseconds(questgroup::errandBackoffMs(levelGate, inParty));
+    const auto zoneText  = prettyName(PChar->loc.zone->getName());
+    if (levelWait)
+    {
+        if (questgroup::gateReplaces(bot.errandGateKind, bot.errandGateLevel != 0, kind))
+        {
+            clearErrandGate(bot);
+        }
+        int reachable = static_cast<int>(levelCap());
+        const int ownCap = static_cast<int>(capNow(PChar));
+        if (ownCap < reachable)
+        {
+            reachable = ownCap;
+        }
+        const int  level     = static_cast<int>(PChar->GetMLevel());
+        const bool waitLevel = questgroup::deathGateWaitLevel(kind, level, reachable);
+        bot.errandGateArmed  = tick;
+        bot.errandGateLevel  = static_cast<uint8>(level);
+        bot.errandGateKind   = kind;
+        bot.errandGateUntil  = until;
+        if (!waitLevel)
+        {
+            ShowInfoFmt("bots: {} no-MP bail holds {}: waits for a party", bot.name, zoneText);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} no-MP bail holds {}: waits for level {} or a party", bot.name, zoneText, level + 1);
+        }
+    }
+    else
+    {
+        if (bot.errandGateLevel != 0 && (bot.errandGateKind == kind || !levelGate))
+        {
+            clearErrandGate(bot);
+        }
+        ShowInfoFmt("bots: {} no-MP bail holds {}: backs off 2 h", bot.name, zoneText);
+    }
+
+    if (kind == 4)
+    {
+        if (levelWait)
+        {
+            bot.bagNext = until;
+        }
+        else
+        {
+            bot.bagNext = partyready::extendTo(bot.bagNext, until);
+        }
+        if (levelWait)
+        {
+            bot.errandGateUntil = bot.bagNext;
+        }
+        dropBagErrand(bot);
+        return;
+    }
+    if (kind == 5)
+    {
+        if (levelWait)
+        {
+            bot.hourglassNext = until;
+        }
+        else
+        {
+            bot.hourglassNext = partyready::extendTo(bot.hourglassNext, until);
+        }
+        if (levelWait)
+        {
+            bot.errandGateUntil = bot.hourglassNext;
+        }
+        dropHourglassErrand(bot);
+        return;
+    }
+    if (kind == 6)
+    {
+        uint8 deathJob = bot.afJob;
+        if (bot.afHoldJob != 0)
+        {
+            deathJob = bot.afHoldJob;
+        }
+        bot.afDeathJob   = deathJob;
+        bot.afDeathUntil = until;
+        if (bot.afHoldJob == deathJob || bot.afHoldJob == 0)
+        {
+            bot.afLadder = false;
+        }
+        if (bot.afParkJob == deathJob)
+        {
+            bot.afParkLadder = false;
+        }
+    }
+    auto& slot = errandHoldSlot(bot, kind);
+    if (levelWait)
+    {
+        slot = until;
+    }
+    else
+    {
+        slot = partyready::extendTo(slot, until);
+    }
+    if (kind == 0 && !levelWait)
+    {
+        questDeathHold()[bot.charId] = until;
+    }
+    if (kind == 3)
+    {
+        if (levelWait)
+        {
+            bot.lbBlockUntil = until;
+        }
+        else
+        {
+            bot.lbBlockUntil = partyready::extendTo(bot.lbBlockUntil, until);
+        }
+    }
+    if (levelWait)
+    {
+        bot.errandGateUntil = slot;
+        if (kind == 0)
+        {
+            questDeathHold()[bot.charId] = slot;
+        }
+        if (kind == 6)
+        {
+            bot.afDeathUntil = slot;
+        }
+        if (kind == 3)
+        {
+            bot.lbBlockUntil = slot;
+        }
+    }
+    dropTrip(bot);
+}
+
+// ERRAND_DEATH_LEVEL_GATE. While the hold stands, the errand clock stays at the 24 h wall (a later short backoff must
+// not restart the step). A level gained, a party, the wall, or the switch turned off clears that clock once.
+void tendErrandLevelGate(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (bot.errandGateLevel == 0 || PChar == nullptr)
+    {
+        return;
+    }
+    if (bot.errandGateArmed == timer::time_point{})
+    {
+        bot.errandGateArmed = tick;
+    }
+    const int  level = static_cast<int>(PChar->GetMLevel());
+    int        reachable = static_cast<int>(levelCap());
+    const int  ownCap    = static_cast<int>(capNow(PChar));
+    if (ownCap < reachable)
+    {
+        reachable = ownCap;
+    }
+    const bool waitLevel = questgroup::deathGateWaitLevel(bot.errandGateKind, level, reachable);
+    const bool party     = PChar->PParty != nullptr;
+    const bool gateOn    = errandDeathLevelGateOn();
+    const auto armedMs   = partyLocalMs(bot.errandGateArmed);
+    const auto nowMs     = partyLocalMs(tick);
+    const bool holds     = gateOn && questgroup::deathLevelHolds(static_cast<int>(bot.errandGateLevel), level, party, waitLevel, armedMs, nowMs);
+    if (!holds)
+    {
+        const bool wall = gateOn && !party && armedMs > 0 && nowMs >= armedMs + questgroup::kLevelGateMaxMs;
+        clearErrandGate(bot);
+        if (!gateOn)
+        {
+            ShowInfoFmt("bots: {} quest death guard lifts: level gate off", bot.name);
+        }
+        else if (party)
+        {
+            ShowInfoFmt("bots: {} quest death guard lifts: in a party", bot.name);
+        }
+        else if (wall)
+        {
+            ShowInfoFmt("bots: {} quest death guard lifts: 24 h", bot.name);
+        }
+        else
+        {
+            ShowInfoFmt("bots: {} quest death guard lifts: level {}", bot.name, level);
+        }
+        return;
+    }
+    const auto wall = bot.errandGateArmed + std::chrono::milliseconds(questgroup::kLevelGateMaxMs);
+    auto&      slot = errandHoldSlot(bot, bot.errandGateKind);
+    if (slot != wall)
+    {
+        slot                = wall;
+        bot.errandGateUntil = wall;
+    }
+    if (bot.errandGateKind == 3 && bot.lbBlockUntil != wall)
+    {
+        bot.lbBlockUntil = wall;
+    }
+    if (bot.errandGateKind == 6 && bot.afDeathUntil != wall)
+    {
+        bot.afDeathUntil = wall;
+    }
+    if (bot.errandGateKind == 0)
+    {
+        questDeathHold()[bot.charId] = slot;
     }
 }
 
@@ -10497,6 +11866,32 @@ auto onJobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
 auto subjobQuestStep(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
     return subjobWalk(bot, packets, PChar, withRealPlayer, tick, campLeaderHold);
+}
+
+void noteSubjobTell(Bot& bot, const uint8 kind, const std::string& from, const std::string& text)
+{
+    // Shout or tell, and helpers or an open ask, before the skip list. A listed sender is not stored.
+    const bool tell = isTell(kind);
+    if (askskip::noteGate(isShout(kind), tell, subjobHelpersOn(), bot.subjobAskPlayer != 0) == askskip::NoteGate::Ignore)
+    {
+        return;
+    }
+    if (askSkip(from))
+    {
+        return;
+    }
+    subhelpNoteHeard(bot, kind, from, text);
+    if (bot.subjobAskPlayer == 0 || bot.subjobAskName.empty() || !tell || from != bot.subjobAskName)
+    {
+        return;
+    }
+    bot.subjobAskHeard = text;
+}
+
+void subjobOnLogout(Bot& bot)
+{
+    closeSubjobAsk(bot);
+    subhelpForget(bot.charId);
 }
 
 // Once per character, when the party is on a Beadeaux step and this character's own next step is one too.
@@ -10803,6 +12198,172 @@ auto leaderHoldView(const Bot& bot, CCharEntity* PChar, const bool realParty, co
     return view;
 }
 
+namespace
+{
+
+auto partyHeading(const Bot& bot) -> bool
+{
+    return bot.headingOut || bot.returnUntil != timer::time_point{};
+}
+
+// One recruit lookup. camp: a non-farm row that has picked a camp, or a head-out (this bot or its
+// leader). forming: that row exists and has neither. A farm row is neither.
+struct PartyCampLook
+{
+    bool camp{};
+    bool forming{};
+};
+
+auto partyCampLook(const Bot& bot, const CCharEntity* PChar) -> PartyCampLook
+{
+    PartyCampLook out;
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return out;
+    }
+    const auto* rec = recruitFor(PChar);
+    if (rec == nullptr || rec->farm)
+    {
+        return out;
+    }
+    if (rec->campAvg > 0 || rec->atCamp || partyHeading(bot))
+    {
+        out.camp = true;
+        return out;
+    }
+    const auto* lead = PChar->PParty->GetLeader();
+    if (lead != nullptr && lead != PChar)
+    {
+        const auto* leadBot = missionBot(lead->id);
+        if (leadBot != nullptr && partyHeading(*leadBot))
+        {
+            out.camp = true;
+            return out;
+        }
+    }
+    out.forming = true;
+    return out;
+}
+
+// The same exemptions decideLeaderHold uses. Computed here: hourglass and bags run before leaderHoldView,
+// and that view is empty when PARTY_LOCAL_FIRST is off.
+void noteLeaderExemptions(const Bot& bot, CCharEntity* PChar, const timer::time_point tick, partytrip::Facts& facts)
+{
+    facts.questGrouped = bot.questGrouped;
+    facts.questMission = bot.afGrouped || bot.questGrouped;
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return;
+    }
+    auto* lead = PChar->PParty->GetLeader();
+    const bool leads = lead == PChar;
+    const Bot* rowBot = &bot;
+    if (!leads && lead != nullptr)
+    {
+        if (const auto* other = missionBot(lead->id))
+        {
+            rowBot = other;
+        }
+    }
+    CBattleEntity* eventChar = PChar;
+    if (lead != nullptr)
+    {
+        eventChar = lead;
+    }
+    // partyCampLook already rejected a missing or farm row, so this is not a second recruit lookup.
+    const bool inField     = eventChar->PBattlefield != nullptr;
+    const bool inEventZone = eventChar->loc.zone != nullptr && eventZone(eventChar->getZone());
+    const bool inEvent     = rowBot->egFarm || rowBot->egSit || inField || inEventZone;
+    // Wider than hold.cohortMission, which also needs the cohort party. decideLeaderHold exempts this event.
+    facts.cohortMission = endgameBot(*rowBot) && inEvent;
+    if (facts.questMission || facts.cohortMission)
+    {
+        return;
+    }
+    if (leads)
+    {
+        bool others = PChar->PParty->members.size() >= 2;
+        if (!others)
+        {
+            others = partyAway(PChar, tick).size > static_cast<uint32>(PChar->PParty->members.size());
+        }
+        if (bot.mission && others && (limitPartyFightNow(bot, PChar) || partyAtTripCircle(bot, PChar, true)))
+        {
+            facts.battlefieldMission = true;
+        }
+        if (tripMobFight(bot, PChar))
+        {
+            facts.battlefieldMission = true;
+        }
+    }
+    else
+    {
+        facts.leaderHasTrip = rowBot != &bot && rowBot->mission.has_value();
+        if (!facts.leaderHasTrip)
+        {
+            facts.leaderAtCircle = leaderAtCircle(PChar);
+        }
+    }
+}
+
+} // namespace
+
+auto partyCampBlocksTrip(Bot& bot, CCharEntity* PChar, const bool realPlayer, const partytrip::Kind kind,
+                             const timer::time_point tick) -> bool
+{
+    if (!partyHoldsTripsOn())
+    {
+        return false;
+    }
+    // Camp first. No camp, and not a forming row under PARTY_HOLDS_FORMING, is not this hold.
+    // The lookups below stay off that path. One recruit read, inside partyCampLook.
+    const auto look = partyCampLook(bot, PChar);
+    if (!look.camp && !(look.forming && partyHoldsFormingOn()))
+    {
+        return false;
+    }
+    if (kind == partytrip::Kind::Other)
+    {
+        return false;
+    }
+    const bool player = realPlayer || bot.withPlayer;
+    // A flagged helper with no job is a normal camp member. A live job, or a claimed needy bot, is not.
+    const bool helper = bot.subjobHelp || bot.subhelpHand || subhelpTaken(bot.charId) || subhelpOnJob(bot.charId);
+    if (player || helper)
+    {
+        return false;
+    }
+    // Split mode: more members than this process lists. The missing one may be a real player. Same 30 s cache
+    // as the nation hold. Do not drop the trip and walk to camp while that member is unseen.
+    if (missionRemoteUnseen(PChar, tick))
+    {
+        return false;
+    }
+    partytrip::Facts facts;
+    facts.on        = true;
+    facts.camp      = look.camp;
+    facts.forming   = look.forming;
+    facts.formingOn = look.forming && partyHoldsFormingOn();
+    facts.trip      = kind;
+    noteLeaderExemptions(bot, PChar, tick, facts);
+    if (partytrip::soloTripAllowed(facts))
+    {
+        return false;
+    }
+    // Close the ask. Waiting on it would skip the camp walk, and yielding would not farm again after the party.
+    if (bot.subjobAskPlayer != 0 || subhelpWindowOpen(bot.charId))
+    {
+        closeSubjobAsk(bot);
+        subhelpClearWindow(bot.charId);
+    }
+    return true;
+}
+
+void logPartyCampDrop(const Bot& bot, const char* kind)
+{
+    ShowInfoFmt("bots: {} drops its {} trip: party camp (resumes once the party ends)", bot.name, kind);
+}
+
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool nationRuns,
                const partyready::LeaderHoldView& hold) -> bool
 {
@@ -10810,6 +12371,29 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     if (bot.woundsFarm)
     {
         return false;
+    }
+    // PARTY_HOLDS_TRIPS. Typed trips are dropped by their own runners. This is the nation walk.
+    if (PChar != nullptr && partyCampBlocksTrip(bot, PChar, withRealPlayer, partytrip::Kind::Mission, tick))
+    {
+        const bool typed = bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af);
+        if (!typed)
+        {
+            const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+            if (zoning && bot.mission)
+            {
+                return true;
+            }
+            const bool scene = PChar->PBattlefield != nullptr || PChar->isInEvent() || tripMobFight(bot, PChar);
+            if (bot.mission && !scene)
+            {
+                logPartyCampDrop(bot, "mission");
+                dropTrip(bot);
+            }
+            if (!scene || !bot.mission)
+            {
+                return false;
+            }
+        }
     }
     // A job, subjob, limit break, or artifact trip never used to reach the hold below, so a camp leader kept it and
     // sat (missionHolds skips the head-out). Set it aside here; the hold then logs once. A cohort or quest party

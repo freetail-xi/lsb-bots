@@ -5,7 +5,7 @@
 //
 // Once a minute per party idle kIdleMs or more (no "is going for" since the party was first seen or since its last
 // pull), bot_pull.cpp watchIdleParty prints
-//   bots: idle party: <leader> (<n> members, <k> at camp|here, camp <zone|none|heading to ...>, idle <m> min): <state> - <reason>
+//   bots: idle party: <leader> (<n> members, <k> at camp|in zone, camp <zone|none|heading to ...>, idle <m> min): <state> - <reason>
 // and once an hour a summary by state and by reason category. The facts are the pull/hold state the code already
 // keeps (Pull's last wait key, the "nothing to pull" stamp, the skip flags, the head-out notes); nothing is recomputed
 // except the cap level for a "nothing pullable" line.
@@ -30,7 +30,8 @@ enum class State
     Heading,   // walking out to the camp (or back to it)
     Gathering, // camp held, the party has not gathered there yet
     AtCamp,
-    NoCamp, // in town (or a field) with no camp
+    Arrived, // camp zone reached, camp claimed, no Pull yet
+    NoCamp,  // in town (or a field) with no camp
 };
 
 inline auto stateName(const State s, const bool town) -> std::string
@@ -45,6 +46,8 @@ inline auto stateName(const State s, const bool town) -> std::string
             return "gathering at camp";
         case State::AtCamp:
             return "at camp";
+        case State::Arrived:
+            return "arrived, waiting for members";
         case State::NoCamp:
             return town ? "in town with no camp" : "in the field with no camp";
     }
@@ -57,8 +60,10 @@ struct Facts
     bool        heading{};    // headingOut or a walk back (returnUntil)
     bool        hasCamp{};    // a Pull is held for this leader
     bool        gathering{};  // camp held, not gathered there yet (gather gate open / ready's campAtMs unset)
+    bool        arrived{};    // in the camp zone, camp claimed, no Pull yet (label only, not a switch)
     bool        town{};
     int         members{};
+    int         here{}; // members in the leader's zone. No Pull: the line says "in zone". A Pull says "at camp".
     std::string busy;      // the leader's own errand: "mission", "shop", "afk", "dead", ... (empty: none)
     std::string away;      // a member alive in another zone (or zoning), empty: none
     int         awayZone{}; // its zone (0: zoning)
@@ -69,6 +74,7 @@ struct Facts
     bool        compCap{};  // the composition cap is in force / refused a mob
     bool        linkCap{};  // the link rule refused a mob
     std::string note;       // a fresh head-out note: "no camp to head to", "no healer / recruiting"
+    std::string noLook;     // why no puller is in a Waiting look: "dead", "missing", "no Waiting look", ...
 };
 
 struct Verdict
@@ -92,6 +98,10 @@ inline auto stateOf(const Facts& f) -> State
     if (f.heading)
     {
         return State::Heading;
+    }
+    if (f.arrived)
+    {
+        return State::Arrived;
     }
     if (f.recruiting)
     {
@@ -137,6 +147,10 @@ inline auto classify(const Facts& f) -> Verdict
     if (!f.busy.empty())
     {
         return out({ {}, "leader busy (" + f.busy + ")", "leader busy" });
+    }
+    if (state == State::Arrived)
+    {
+        return out({ {}, "arrived, waiting for members (" + std::to_string(f.here) + " here)", "arrived waiting" });
     }
     if (state == State::AtCamp || state == State::Gathering)
     {
@@ -185,6 +199,10 @@ inline auto classify(const Facts& f) -> Verdict
         {
             return out(awayReason(f));
         }
+        if (!f.noLook.empty())
+        {
+            return out({ {}, "no puller look (" + f.noLook + ")", "no puller look" });
+        }
         return out({ {}, "unknown", "unknown" });
     }
     if (!f.note.empty())
@@ -193,6 +211,11 @@ inline auto classify(const Facts& f) -> Verdict
     }
     if (!f.away.empty())
     {
+        // No pull in progress: the party has no camp yet. "waiting for X to arrive" is the at-camp line.
+        if (!f.hasCamp)
+        {
+            return out({ {}, "no camp yet (" + stateName(state, f.town) + ")", "no camp yet" });
+        }
         return out(awayReason(f));
     }
     if (state == State::Heading)

@@ -26,6 +26,7 @@
 
 #include "bots.h"
 
+#include "bot_lvl18.h"
 #include "bot_route.h"
 #include "bot_path_share.h"
 #include "bot_quest_group.h"
@@ -60,6 +61,7 @@
 #include "map/zone.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <ctime>
 #include <fstream>
@@ -69,6 +71,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -760,6 +763,33 @@ auto zoneLabel(const xi::ZoneId zone) -> std::string
         return prettyName(PZone->getName());
     }
     return fmt::format("zone {}", static_cast<uint16>(zone));
+}
+
+// LVL18_FIX. A party-meet search does not enter a zone of this bot's road-hunt deaths.
+// Unpartied level 18 only. One lookup for this bot. The first skipped edge into a zone logs.
+auto skipRoadDeathZone(const CCharEntity* PChar, const uint16 zone, const uint16 goal, const std::string_view what) -> bool
+{
+    if (PChar == nullptr || what != "party" || !lvl18FixOn())
+    {
+        return false;
+    }
+    const bool inParty = PChar->PParty != nullptr;
+    const int  level   = static_cast<int>(PChar->GetMLevel());
+    if (inParty || level != kLvl18Level)
+    {
+        return false;
+    }
+    const auto nowSec  = std::chrono::duration_cast<std::chrono::seconds>(timer::now().time_since_epoch()).count();
+    const bool blocked = lvl18DeathBook().blocks(PChar->id, zone, goal, nowSec);
+    if (!lvl18SkipRoad(true, inParty, level, true, blocked))
+    {
+        return false;
+    }
+    if (lvl18DeathBook().takeTell(PChar->id, zone))
+    {
+        ShowInfoFmt("bots: {} takes another road: {} cooling", PChar->getName(), zoneLabel(static_cast<xi::ZoneId>(zone)));
+    }
+    return true;
 }
 
 // A past landing is not a step on the way somewhere else. A free-time errand never enters the past.
@@ -1826,6 +1856,55 @@ auto planLineDead(const Edge& edge) -> bool
     return partylocal::deadLine(from, edge.tag, edge.lineId) && partylocal::deadLineClosed(unblockGrantsOn(), from, edge.tag, edge.lineId);
 }
 
+// A line the floor rule may count as a closer sibling. planner: resumeSearch's dead test (planLineDead, open while
+// UNBLOCK_GRANTS is on). Otherwise nearestExit's deadLine, which refuses the line whether or not grants are on.
+// A blocked line, a past zone, or that dead line is not a sibling: it must not hide the last gate still open.
+auto floorSibling(const Walk& walk, const uint32 ei, const bool planner) -> bool
+{
+    if (ei >= gEdges.size() || lineBlocked(walk, ei))
+    {
+        return false;
+    }
+    // Copy. The calls below must not see a reference into gEdges.
+    const Edge edge = gEdges[ei];
+    if (blocksPast(edge.to, walk.goal, walk.tripWhat))
+    {
+        return false;
+    }
+    if (planner)
+    {
+        return !planLineDead(edge);
+    }
+    return !partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId);
+}
+
+// FAR_ROUTE_FIX. Smallest |origin.y - standY| among `exits` to `to` that `keep` still takes (lineBlocked, blocksPast,
+// and the caller's dead-line test). Negative when none remain, so a sole usable line is never the other floor.
+// Reads by index: the y is copied before keep, and a later loadZone may grow gEdges.
+template <typename Keep>
+auto closestFloorDy(const std::vector<uint32>& exits, const xi::ZoneId to, const float standY, Keep&& keep) -> float
+{
+    // One destination's lines. Past this the rule keeps every line rather than drop one it did not see.
+    constexpr std::size_t kFloorSiblings = 32;
+    std::array<partylocal::FloorSibling, kFloorSiblings> lines{};
+    std::size_t n = 0;
+    for (const auto ei : exits)
+    {
+        if (ei >= gEdges.size() || gEdges[ei].to != to)
+        {
+            continue;
+        }
+        if (n >= lines.size())
+        {
+            return -1.0f;
+        }
+        lines[n].y    = gEdges[ei].origin.y;
+        lines[n].take = keep(ei);
+        ++n;
+    }
+    return partylocal::closestFloorDy(std::span<const partylocal::FloorSibling>(lines.data(), n), standY);
+}
+
 auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, const bool extra = false) -> PlanResult
 {
     gSliceFull = false;
@@ -2092,6 +2171,19 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         {
             exits = gExits[zone];
         }
+        // FAR_ROUTE_FIX. Northern San d'Oria only (kNorthernSanDoria). The stand is this node's entry: the bot's own
+        // position at the start, the landing y of the line that entered the zone later.
+        const bool floorFix = farRouteFixOn() && search.nodes.zone(u) == partylocal::kNorthernSanDoria;
+        float      standY   = 0.0f;
+        if (floorFix && u < search.entry.size())
+        {
+            standY = search.entry[u].y;
+        }
+        // Planner dead test: a dead line stays a road while UNBLOCK_GRANTS is on, and then it is a real sibling.
+        const auto floorKeep = [&](const uint32 ei) -> bool
+        {
+            return floorSibling(walk, ei, true);
+        };
         const auto exitOpen = [&](const uint32 ei) -> bool
         {
             if (ei >= gEdges.size() || lineBlocked(walk, ei))
@@ -2100,7 +2192,15 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             // Copy. dungeonZone and anything it calls must not see a reference into gEdges.
             const Edge out = gEdges[ei];
+            if (floorFix && partylocal::fartherFloorLine(true, out.origin.y, standY, closestFloorDy(exits, out.to, standY, floorKeep), partylocal::kSameFloorGap))
+            {
+                return false;
+            }
             if (blocksPast(out.to, walk.goal, walk.tripWhat))
+            {
+                return false;
+            }
+            if (skipRoadDeathZone(PChar, static_cast<uint16>(out.to), static_cast<uint16>(walk.goal), walk.tripWhat))
             {
                 return false;
             }
@@ -2165,8 +2265,17 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             // Copy before dungeonZone and relaxLine. relaxLine calls zoneReach, which loadZone's
             // and can reallocate gEdges. An index stays valid; a reference does not.
             const Edge edge = gEdges[ei];
+            // Same floor test as exitOpen. A line it dropped must not be priced here either.
+            if (floorFix && partylocal::fartherFloorLine(true, edge.origin.y, standY, closestFloorDy(exits, edge.to, standY, floorKeep), partylocal::kSameFloorGap))
+            {
+                continue;
+            }
             // A present-day mission has no business walking into a [S] zone to get somewhere else.
             if (blocksPast(edge.to, walk.goal, walk.tripWhat))
+            {
+                continue;
+            }
+            if (skipRoadDeathZone(PChar, static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), walk.tripWhat))
             {
                 continue;
             }
@@ -2444,13 +2553,9 @@ void stepBack(CCharEntity* PChar, const position_t& origin, const timer::time_po
 // ZoneHop keeps this pointer after the walk string is gone. Every trip name is a literal.
 auto tripLiteral(const std::string& what) -> const char*
 {
-    if (what == "hourglass")
+    if (const auto* own = questgroup::ownTripLiteral(what))
     {
-        return "hourglass";
-    }
-    if (what == "bag")
-    {
-        return "bag";
+        return own;
     }
     if (what == "follow" || what == "pfollow")
     {
@@ -2467,10 +2572,6 @@ auto tripLiteral(const std::string& what) -> const char*
     if (what == "starter")
     {
         return "starter";
-    }
-    if (what == "mission")
-    {
-        return "mission";
     }
     if (what == "party")
     {
@@ -3314,6 +3415,10 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
                 {
                     continue;
                 }
+                if (skipRoadDeathZone(PChar, dest.zone, search.goal, what))
+                {
+                    continue;
+                }
                 if (!holdsBit(access, static_cast<uint8>(index % 32), static_cast<uint8>(index / 32)))
                 {
                     continue;
@@ -3372,6 +3477,10 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
                 {
                     continue;
                 }
+                if (skipRoadDeathZone(PChar, dest.zone, search.goal, what))
+                {
+                    continue;
+                }
                 if (!holdsBit(access, dest.bit, dest.set))
                 {
                     continue;
@@ -3388,7 +3497,8 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
     const bool mounted = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::Mounted);
     const auto& home = PChar->profile.home_point;
     if (!mounted && zoneIndex(home.destination) >= 0 && static_cast<uint16>(home.destination) != zone && !(home.p.x == 0.0f && home.p.z == 0.0f) &&
-        !blockMount(home.destination) && !blocksPast(home.destination, static_cast<xi::ZoneId>(search.goal), what))
+        !blockMount(home.destination) && !blocksPast(home.destination, static_cast<xi::ZoneId>(search.goal), what) &&
+        !skipRoadDeathZone(PChar, static_cast<uint16>(home.destination), search.goal, what))
     {
         xi::Spell pick = xi::Spell::Warp;
         float   best = std::numeric_limits<float>::infinity();
@@ -3817,6 +3927,10 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         {
             continue;
         }
+        if (skipRoadDeathZone(PChar, ex.to, search.goal, what))
+        {
+            continue;
+        }
         const auto stand = placed(ex.x, ex.y, ex.z);
         const auto walk  = walkSeconds(PChar, here, stand);
         WarpLink   link;
@@ -3854,6 +3968,10 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         const auto arrive = earth_time::vanadiel_timestamp() + static_cast<uint32>(ahead);
         const auto wait   = static_cast<float>(untilDepart(ride, arrive) + ride.voyageSec);
         const auto edge   = walk + wait + kZoneSeconds;
+        if (skipRoadDeathZone(PChar, ride.to, search.goal, what))
+        {
+            continue;
+        }
         // A wait past the hop cap used to drop the boat, and the trip then took the instant hop.
         const auto before = search.links.size();
         WarpLink link;
@@ -4617,6 +4735,11 @@ auto destRank(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId dest)
         return 0;
     }
     if (blocksPast(dest, walk.goal, walk.tripWhat))
+    {
+        return 0;
+    }
+    // LVL18_FIX: a nearer warp must not land in a cooled road-hunt zone.
+    if (skipRoadDeathZone(PChar, static_cast<uint16>(dest), static_cast<uint16>(walk.goal), walk.tripWhat))
     {
         return 0;
     }
@@ -5558,12 +5681,13 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
 // drops the point and the next plan is the same hop. The cross still uses the real origin
 // and the 40-yalm check, so a mesh point farther than that can never be crossed.
 constexpr float kMeshGap = 8.0f;
+static_assert(kMeshGap == partylocal::kSameFloorGap, "FAR_ROUTE_FIX floor gap is the stand's floor gap");
 
-auto lineMeshPoint(CZone* zone, const position_t& origin) -> MeshPick
+auto lineMeshPoint(CZone* zone, const position_t& origin, const float maxY) -> MeshPick
 {
     return asMeshPick(snapToMesh(zone, origin, MeshSnapOpt{
         .maxFlat = kLineRange,
-        .maxY    = kMeshGap,
+        .maxY    = maxY,
         .flat    = true,
     }));
 }
@@ -5571,13 +5695,21 @@ auto lineMeshPoint(CZone* zone, const position_t& origin) -> MeshPick
 // The stand the walker aims at. A mesh point on another floor (a cliff the 1-yalm probe still calls
 // valid) is not a place the bot can walk, so the stand stays on the bot's floor when that floor is
 // still inside the 40-yalm cross. The cross itself keeps the real origin.
-auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot) -> MeshPick
+// wideFloor (z2w2, town-walk fix): the line's own floor counts too. A bot 23 yalms down in the ravine
+// used to reject that floor (kMeshGap is 8) and log stand none.
+auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot, const bool wideFloor) -> MeshPick
 {
-    if (const auto mesh = lineMeshPoint(zone, origin); mesh.take == MeshTake::Later)
+    float gap = kMeshGap;
+    if (wideFloor)
+    {
+        gap = kJugnerLineGap;
+    }
+    const auto mesh = lineMeshPoint(zone, origin, gap);
+    if (mesh.take == MeshTake::Later)
     {
         return mesh;
     }
-    else if (mesh.take == MeshTake::Point && std::fabs(mesh.point.y - bot.y) <= kMeshGap)
+    if (mesh.take == MeshTake::Point && lineStandKept(wideFloor, mesh.point.y, bot.y, origin.y, kMeshGap, kJugnerLineGap))
     {
         return mesh;
     }
@@ -5600,7 +5732,7 @@ auto lineStandPoint(CZone* zone, const position_t& origin, const position_t& bot
         {
             return { MeshTake::Later, {} };
         }
-        if (near.point && std::fabs(near.point->y - bot.y) <= kMeshGap)
+        if (near.point && lineStandKept(wideFloor, near.point->y, bot.y, origin.y, kMeshGap, kJugnerLineGap))
         {
             on = *near.point;
         }
@@ -5620,6 +5752,8 @@ static_assert(partylocal::kNewtonMovalpolos == static_cast<uint16>(xi::ZoneId::N
 static_assert(partylocal::kMineShaft2716 == static_cast<uint16>(xi::ZoneId::MineShaft2716), "S415 R31: Mine Shaft #2716's id");
 static_assert(partylocal::kKonschtatHighlands == static_cast<uint16>(xi::ZoneId::KonschtatHighlands), "S415 R34: Konschtat Highlands's id");
 static_assert(partylocal::kValkurmDunes == static_cast<uint16>(xi::ZoneId::ValkurmDunes), "S415 R34: Valkurm Dunes's id");
+static_assert(partylocal::kNorthernSanDoria == static_cast<uint16>(xi::ZoneId::NorthernSanDoria), "FAR_ROUTE_FIX: Northern San d'Oria's id");
+static_assert(kFarProbeMeriph == static_cast<uint16>(xi::ZoneId::MeriphataudMountains), "FAR_PROBE: Meriphataud Mountains");
 
 // S415 R30 (2): sameLandY set (a failed line into North Gustaberg) also requires the alternative to land on that level.
 auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo,
@@ -5636,7 +5770,13 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
     std::vector<LineOption> paired;
     const auto              nowMs  = tickMs(timer::now());
     const bool              inFrom = PChar->loc.zone != nullptr && PChar->getZone() == from;
-    const float             standY = inFrom ? ngStandY(PChar) : 0.0f; // S415 R30 (1): the level the bot entered on
+    const float             standY   = inFrom ? ngStandY(PChar) : 0.0f; // S415 R30 (1): the level the bot entered on
+    const bool              nsdFloor = farRouteFixOn() && inFrom && static_cast<uint16>(from) == partylocal::kNorthernSanDoria;
+    // Next-line pick: deadLine refuses the line with or without grants, so a dead closer gate is not a sibling.
+    const auto floorKeep = [&](const uint32 ei) -> bool
+    {
+        return floorSibling(walk, ei, false);
+    };
     for (const auto ei : gExits[static_cast<std::size_t>(zone)])
     {
         if (ei >= gEdges.size() || lineBlocked(walk, ei))
@@ -5645,6 +5785,11 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         }
         const auto& edge = gEdges[ei];
         if (blocksPast(edge.to, walk.goal, walk.tripWhat))
+        {
+            continue;
+        }
+        // LVL18_FIX: the escape and the next-best line must not re-enter a cooled road-hunt zone.
+        if (skipRoadDeathZone(PChar, static_cast<uint16>(edge.to), static_cast<uint16>(walk.goal), walk.tripWhat))
         {
             continue;
         }
@@ -5667,6 +5812,13 @@ auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId fr
         }
         // S415 R34: nor a line known unwalkable this way (Konschtat z304 -> Valkurm).
         if (partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId))
+        {
+            continue;
+        }
+        // FAR_ROUTE_FIX. In Northern San d'Oria, a West Ronfaure gate on the other floor from where the bot stands
+        // is not the next line (the street gate from Home Point #1; the lower gate stays when the bot is already down).
+        // A blocked or dead closer gate does not count, so the remaining gate stays.
+        if (nsdFloor && partylocal::fartherFloorLine(true, edge.origin.y, standY, closestFloorDy(gExits[static_cast<std::size_t>(zone)], edge.to, standY, floorKeep), partylocal::kSameFloorGap))
         {
             continue;
         }
@@ -5693,6 +5845,30 @@ auto routeNoted(const uint32 id, const char kind, const uint32 key) -> bool
 {
     static std::set<std::tuple<uint32, char, uint32>> seen;
     return seen.emplace(id, kind, key).second;
+}
+
+// The first snap of a line, without the re-snap log. A later re-judge still runs from the walk when meshFar is set.
+void noteLineMesh(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const MeshPick& at)
+{
+    walk.resnapOld.reset();
+    walk.meshSet   = true;
+    walk.meshLine  = lineIndex;
+    walk.stepOn    = false;
+    walk.meshFar   = distance(PChar->loc.p, hop.origin, true) > kMeshResnapFar;
+    walk.rejudging = false;
+    if (at.take == MeshTake::Point)
+    {
+        walk.meshOk           = true;
+        walk.meshAt           = at.point;
+        gLineSnaps[PChar->id] = { lineIndex, timer::now() };
+        if (distance(at.point, hop.origin) > 0.05f && routeNoted(PChar->id, 's', lineIndex))
+        {
+            ShowInfoFmt("bots: {} snap zone line {} to the mesh at {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag, at.point.x, at.point.y, at.point.z);
+        }
+        clearStuck(PChar->id);
+        return;
+    }
+    walk.meshOk = false;
 }
 
 void adoptLine(Walk& walk, CCharEntity* PChar, const uint32 index)
@@ -6805,8 +6981,9 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
             const bool wanted = PChar->GetMLevel() >= 20 && !charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense) &&
                                 !charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons) &&
                                 charutils::getQuestStatus(PChar, 3, 4) != 2;
-            // A stable skipped only because the ride lands in the past is not a license refusal.
-            if (!blocksPast(static_cast<xi::ZoneId>(stable->to), static_cast<xi::ZoneId>(search.goal), what))
+            // A stable skipped because the ride lands in the past, or in a cooled road-hunt zone, is not a license refusal.
+            if (!blocksPast(static_cast<xi::ZoneId>(stable->to), static_cast<xi::ZoneId>(search.goal), what) &&
+                !skipRoadDeathZone(PChar, static_cast<uint16>(stable->to), search.goal, what))
             {
                 if (chocoLegal(PChar, *stable) && canAffordChoco(PChar, *stable, search.gil[node], search.notes))
                 {
@@ -6909,6 +7086,10 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
             continue;
         }
         if (rental && !zoneMountOk(static_cast<xi::ZoneId>(land->zone)))
+        {
+            continue;
+        }
+        if (skipRoadDeathZone(PChar, static_cast<uint16>(land->zone), search.goal, what))
         {
             continue;
         }
@@ -7321,7 +7502,8 @@ auto deadLineCross(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32
         gCityStuck.erase(PChar->id);
         walk.deadRefusedMs = 0;
         dropPaidPlan(walk);
-        ShowInfoFmt("bots: {} warped to {} (unblock: {})", PChar->getName(), zoneLabel(to), partylocal::kDeadLineWhy);
+        ShowInfoFmt("bots: {} warped to {} (unblock: {})", PChar->getName(), zoneLabel(to),
+                    partylocal::deadLineWhy(static_cast<uint16>(hop.from), hop.tag, hop.lineId));
         return RouteMove::Zoning;
     }
     if (deadRefusedStep(walk.deadRefusedMs, std::max<std::int64_t>(1, tickMs(tick))) == DeadRefused::Wait)
@@ -7468,6 +7650,54 @@ enum class FarPlan : uint8
     Wait, // a search or a snap waited on the path budget: the plan goes on next time, nothing is paid twice
     Fail, // no navmesh
 };
+
+// FAR_PROBE. A slice id no character uses. The probe asks the far slice under it and leaves when the hour's
+// searches are done, or when the switch goes off.
+constexpr uint32 kFarProbeSliceId = 0xF00DF00Du;
+
+struct FarProbeState
+{
+    bool       touched{};
+    bool       active{};
+    bool       hourSet{};
+    int64      hour{};
+    int        step{};
+    bool       aimSet{};
+    bool       aimOk{};
+    position_t aim{};
+    bool       meshNoted{};
+    int64      meshHour{};
+    uint64     tick{};
+};
+
+FarProbeState                gFarProbe;
+std::vector<FarProbeDedupe> gFarProbeSeen;
+
+// One "partial final", once per zone, line and end (10 yalms) per hour. Reads the searches the plan already made.
+void noteFarProbeFinal(const CCharEntity* PChar, const Edge& hop, const Walk::FarPending& pend, const timer::time_point tick)
+{
+    if (PChar == nullptr || pend.fwd.empty())
+    {
+        return;
+    }
+    const auto& end = pend.fwd.back();
+    const auto  key = farProbeDedupe(static_cast<uint16>(PChar->getZone()), hop.lineId, end.x, end.y, end.z, tickMs(tick));
+    std::erase_if(gFarProbeSeen, [&](const FarProbeDedupe& old) { return old.hour != key.hour; });
+    if (std::find(gFarProbeSeen.begin(), gFarProbeSeen.end(), key) != gFarProbeSeen.end())
+    {
+        return;
+    }
+    gFarProbeSeen.push_back(key);
+    FarProbeVec rev{};
+    if (pend.revOk && !pend.rev.empty())
+    {
+        const auto& at = pend.rev.back();
+        rev            = FarProbeVec{ at.x, at.y, at.z, true };
+    }
+    const auto line = farProbeFinalLine(zoneLabel(PChar->getZone()), hop.tag, FarProbeVec{ end.x, end.y, end.z, true }, rev, pend.revPartial,
+                                         FarProbeVec{ pend.aim.x, pend.aim.y, pend.aim.z, true }, FarProbeVec{ hop.origin.x, hop.origin.y, hop.origin.z, true });
+    ShowInfoFmt("{}", line);
+}
 
 // The forward search, then (partial) the search from the line back to the bot, then (both partial) one joining
 // their ends. Aimed at farAimPoint, else the origin. S415 R3: the searches already made are kept on the Walk
@@ -7698,6 +7928,11 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         {
             ShowInfoFmt("bots: {} far route to zone line {} ({}): partial final after {} links (ends flat {:.1f}, bar {:.1f}) at {:.1f},{:.1f},{:.1f}", PChar->getName(),
                         hop.tag, walk.tripWhat, links, endFlat, bar, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+            // FAR_PROBE: the plan above is unchanged. One extra line per zone, line and rounded end per hour.
+            if (farProbeRuns(farProbeOn()))
+            {
+                noteFarProbeFinal(PChar, hop, pend, tick);
+            }
         }
     }
     // S415 R10: a searched Full route is kept for later walkers on this line from the same start cell.
@@ -7799,7 +8034,196 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
     }
 }
 
+// FAR_PROBE. Once an hour, on the Meriphataud map only: the fixed paths in bot_stall.h, one findPath a tick,
+// through farPath (the far slice and the far budget). Called after the tick's walks have asked, so a probe
+// does not take a walk's turn. The switch off returns before any of that.
+void stepFarProbe(const timer::time_point tick)
+{
+    if (!farProbeRuns(farProbeOn()))
+    {
+        if (gFarProbe.touched)
+        {
+            gFarProbe = {};
+            gFarSlice.leave(kFarProbeSliceId, tickMs(tick));
+        }
+        return;
+    }
+    if (gWalks.find(kFarProbeSliceId) != gWalks.end())
+    {
+        return;
+    }
+    if (!zoneLocal(static_cast<xi::ZoneId>(kFarProbeMeriph)))
+    {
+        if (gFarProbe.active)
+        {
+            gFarProbe.active = false;
+            gFarSlice.leave(kFarProbeSliceId, tickMs(tick));
+        }
+        return;
+    }
+    const auto* set = farProbeForZone(kFarProbeMeriph);
+    if (set == nullptr)
+    {
+        return;
+    }
+    const auto nowMs = tickMs(tick);
+    if (!gFarProbe.active)
+    {
+        if (gFarProbe.hourSet && !farProbeHourDue(gFarProbe.hour, true, nowMs))
+        {
+            return;
+        }
+        auto* area = zoneutils::GetZone(static_cast<xi::ZoneId>(kFarProbeMeriph));
+        if (area == nullptr || area->navMesh() == nullptr)
+        {
+            const auto hour = farProbeHour(nowMs);
+            if (!gFarProbe.meshNoted || gFarProbe.meshHour != hour)
+            {
+                gFarProbe.meshNoted = true;
+                gFarProbe.meshHour  = hour;
+                gFarProbe.touched   = true;
+                ShowInfoFmt("{}", farProbeNoMeshLine(set->zoneName));
+            }
+            return;
+        }
+        gFarProbe.touched = true;
+        gFarProbe.active  = true;
+        gFarProbe.hour    = farProbeHour(nowMs);
+        gFarProbe.hourSet = true;
+        gFarProbe.step    = 0;
+        gFarProbe.aimSet  = false;
+        gFarProbe.aimOk   = false;
+        gFarProbe.tick    = 0;
+    }
+    const auto key = tickKey(tick);
+    if (gFarProbe.tick == key)
+    {
+        return;
+    }
+    gFarProbe.tick = key;
+
+    auto* area = zoneutils::GetZone(static_cast<xi::ZoneId>(kFarProbeMeriph));
+    auto* mesh = area != nullptr ? area->navMesh() : nullptr;
+    if (area == nullptr || mesh == nullptr)
+    {
+        gFarProbe.active = false;
+        gFarSlice.leave(kFarProbeSliceId, nowMs);
+        return;
+    }
+    if (!gFarProbe.aimSet)
+    {
+        position_t origin{};
+        bool       haveLine = false;
+        loadZone(kFarProbeMeriph, true);
+        const auto zi = zoneIndex(static_cast<xi::ZoneId>(kFarProbeMeriph));
+        if (zi >= 0 && static_cast<std::size_t>(zi) < gExits.size())
+        {
+            for (const auto ei : gExits[static_cast<std::size_t>(zi)])
+            {
+                if (ei < gEdges.size() && gEdges[ei].tag == set->lineTag)
+                {
+                    origin   = gEdges[ei].origin;
+                    haveLine = true;
+                    break;
+                }
+            }
+        }
+        if (!haveLine)
+        {
+            gFarProbe.aimSet = true;
+            gFarProbe.aimOk  = false;
+            return;
+        }
+        const auto snap = farAimPoint(area, origin);
+        if (snap.take == MeshTake::Later)
+        {
+            return;
+        }
+        // The planner aims at the origin itself when the snap finds no poly. Same aim here.
+        gFarProbe.aim   = origin;
+        gFarProbe.aimOk = true;
+        if (snap.take == MeshTake::Point)
+        {
+            gFarProbe.aim = snap.point;
+        }
+        gFarProbe.aimSet = true;
+        return;
+    }
+    if (gFarProbe.step < 0 || gFarProbe.step >= static_cast<int>(set->hopCount))
+    {
+        gFarProbe.active = false;
+        gFarSlice.leave(kFarProbeSliceId, nowMs);
+        return;
+    }
+    const auto  hop    = set->hops[gFarProbe.step];
+    const auto* fromPt = hop.from < set->pointCount ? &set->points[hop.from] : nullptr;
+    const auto* toPt   = hop.to < set->pointCount ? &set->points[hop.to] : nullptr;
+    const auto  finish = [&]()
+    {
+        ++gFarProbe.step;
+        if (gFarProbe.step >= static_cast<int>(set->hopCount))
+        {
+            gFarProbe.active = false;
+            gFarSlice.leave(kFarProbeSliceId, nowMs);
+        }
+    };
+    if (fromPt == nullptr || toPt == nullptr)
+    {
+        finish();
+        return;
+    }
+    const auto place = [&](const FarProbePoint& point, bool& ok) -> position_t
+    {
+        if (point.lineAim)
+        {
+            ok = gFarProbe.aimOk;
+            return gFarProbe.aim;
+        }
+        ok = true;
+        position_t at{};
+        at.x = point.x;
+        at.y = point.y;
+        at.z = point.z;
+        return at;
+    };
+    bool       fromOk = false;
+    bool       toOk   = false;
+    const auto from   = place(*fromPt, fromOk);
+    const auto to     = place(*toPt, toOk);
+    if (!fromOk || !toOk)
+    {
+        ShowInfoFmt("{}", farProbePathLine(set->zoneName, set->lineTag, fromPt->name, toPt->name, farProbeKind(false, false), false, 0.0f, 0.0f, 0.0f, 0, 0.0f));
+        finish();
+        return;
+    }
+    std::vector<position_t> points;
+    bool                    partial = false;
+    // continuing false: the probe waits behind a walk that already paid a search.
+    const auto got = farPath(mesh, from, to, points, partial, kFarProbeSliceId, tick, false);
+    if (got == FarPath::Later)
+    {
+        return;
+    }
+    const bool found = got == FarPath::Ok && !points.empty();
+    if (!found)
+    {
+        ShowInfoFmt("{}", farProbePathLine(set->zoneName, set->lineTag, fromPt->name, toPt->name, farProbeKind(false, false), false, 0.0f, 0.0f, 0.0f, 0, 0.0f));
+    }
+    else
+    {
+        const auto& end = points.back();
+        ShowInfoFmt("{}", farProbePathLine(set->zoneName, set->lineTag, fromPt->name, toPt->name, farProbeKind(true, partial), true, end.x, end.y, end.z,
+                                            static_cast<int>(points.size()), farProbePathYalms(points)));
+    }
+    finish();
+}
+
 } // namespace
+
+void farProbeTick(const timer::time_point tick)
+{
+    stepFarProbe(tick);
+}
 
 void stand(CCharEntity* PChar)
 {
@@ -9852,7 +10276,27 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
         }
 
-        if (distance(PChar->loc.p, hop.origin, true) <= kLineRange)
+        // Town-walk fix: inside the cross with no stand, walk the door. The stop is the stand radius.
+        // Stopping at the cross radius takes no step at 23.5, and the fallback then logs "no path".
+        const float lineFlat = distance(PChar->loc.p, hop.origin, true);
+        const bool  lineWide = campWalkFromTownFixOn() && hop.tag == "z2w2" && static_cast<uint16>(hop.from) == partylocal::kJugnerForest;
+        bool        walkDoor = false;
+        if (campWalkFromTownFixOn() && lineFlat <= kLineRange)
+        {
+            if (!walk.meshSet || walk.meshLine != lineIndex)
+            {
+                const auto at = lineStandPoint(PChar->loc.zone, hop.origin, PChar->loc.p, lineWide);
+                if (at.take == MeshTake::Later)
+                {
+                    moveToward(PChar, hop.origin, noStandStepWithin(lineFlat, kLineRange, kLineStand), tick);
+                    return RouteMove::Moving;
+                }
+                noteLineMesh(walk, PChar, hop, lineIndex, at);
+            }
+            walkDoor = noStandSkipCross(true, walk.meshOk, lineFlat, kLineRange, kLineStand);
+        }
+
+        if (!walkDoor && lineFlat <= kLineRange)
         {
             walk.progressAt   = tick;
             walk.progressDist = distance(PChar->loc.p, hop.origin, true);
@@ -9959,11 +10403,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         const std::optional<position_t> resnapFrom = walk.meshLine == lineIndex ? walk.resnapOld : std::nullopt;
         if (!walk.meshSet || walk.meshLine != lineIndex)
         {
-            const auto at = lineStandPoint(PChar->loc.zone, hop.origin, PChar->loc.p);
+            const auto at = lineStandPoint(PChar->loc.zone, hop.origin, PChar->loc.p, lineWide);
             if (at.take == MeshTake::Later)
             {
                 // Leave meshSet clear so the next tick asks again. Keep walking the line instead of stopping.
-                moveToward(PChar, hop.origin, kLineRange, tick);
+                moveToward(PChar, hop.origin, noStandStepWithin(lineFlat, kLineRange, kLineStand), tick);
                 return RouteMove::Moving;
             }
             else
@@ -10023,8 +10467,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         {
             // The stand is judged from the bot's floor. Failing it from across the zone is not
             // "no path": walk to the line and judge it again once the cross is in range.
+            // Town-walk fix: already inside the cross with no stand walks the same way. The progress
+            // clock fails it. Off, that case still fails at once below.
             // MOVE_FALLBACK 0 has no stall clock, so that walk would never give up. Replan instead.
-            if (moveFallbackSeconds() > 0 && distance(PChar->loc.p, hop.origin, true) > kLineRange)
+            if (moveFallbackSeconds() > 0 &&
+                noStandInRange(campWalkFromTownFixOn(), distance(PChar->loc.p, hop.origin, true), kLineRange) == NoStandStep::Walk)
             {
                 if (progressStalled(walk, PChar, hop.origin, tick))
                 {
@@ -10050,7 +10497,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     farLineWalk(walk, PChar, hop, lineIndex, tick);
                     return RouteMove::Moving;
                 }
-                moveToward(PChar, hop.origin, kLineRange, tick);
+                moveToward(PChar, hop.origin, noStandStepWithin(lineFlat, kLineRange, kLineStand), tick);
                 return RouteMove::Moving;
             }
             // WALKS2 fix: no stand, judged from beside the line: the dead line is crossed here too.

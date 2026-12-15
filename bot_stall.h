@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -575,6 +577,400 @@ inline constexpr auto deadRefusedStep(std::int64_t& sinceMs, const std::int64_t 
     }
     sinceMs = 0;
     return DeadRefused::Old;
+}
+
+// z2w2's origin sits about 16 yalms under the nearest ground, and a walker in the ravine is about 23 under the
+// origin. The stand snap's floor gap (8) rejects both. Only that line, and only with the town-walk fix on.
+inline constexpr float kJugnerLineGap = 24.0f;
+
+// A mesh point is the stand when it is on the bot's floor. wide: also when it is on the line's own floor, so a bot
+// standing in the ravine still aims at the line instead of "no stand".
+inline auto lineStandKept(const bool wide, const float pointY, const float botY, const float originY, const float meshGap, const float wideGap) -> bool
+{
+    if (std::fabs(pointY - botY) <= meshGap)
+    {
+        return true;
+    }
+    if (!wide)
+    {
+        return false;
+    }
+    return std::fabs(pointY - originY) <= wideGap;
+}
+
+// No stand inside the cross radius. Off: fail at once ("no path"). On, and any distance past the radius: walk
+// toward the origin. The progress clock is what fails a walk that does not move.
+enum class NoStandStep : std::uint8_t
+{
+    Fail = 0,
+    Walk,
+};
+
+inline auto noStandInRange(const bool fixOn, const float flat, const float lineRange) -> NoStandStep
+{
+    if (flat > lineRange)
+    {
+        return NoStandStep::Walk;
+    }
+    if (fixOn)
+    {
+        return NoStandStep::Walk;
+    }
+    return NoStandStep::Fail;
+}
+
+// moveToward takes no step once the bot is inside `within`. The cross radius is 40, so a bot already
+// 23.5 yalms from the door (Upper Jeuno crystal to z6s0) looks arrived and never moves. Inside the
+// cross, stop at the stand radius. Past it, the cross radius is still the arrival.
+inline auto noStandStepWithin(const float flat, const float lineRange, const float standWithin) -> float
+{
+    if (flat <= lineRange)
+    {
+        return standWithin;
+    }
+    return lineRange;
+}
+
+// No stand inside the cross: walk, do not zone from the crystal. Within the stand radius the cross
+// runs. A stand, or the switch off, still crosses at the cross radius.
+inline auto noStandSkipCross(const bool fixOn, const bool hasStand, const float flat, const float lineRange, const float standWithin) -> bool
+{
+    if (!fixOn || hasStand || flat > lineRange)
+    {
+        return false;
+    }
+    return flat > standWithin;
+}
+
+// FAR_PROBE. Logging only: why a far partial dies where it dies. No walk reads these.
+// One clock hour is nowMs / kFarProbeHourMs (a restart logs again; the set is per process).
+inline constexpr std::int64_t kFarProbeHourMs = 3'600'000;
+// Meriphataud Mountains. The probe table's zone. Jugner (z2w2) is a later row, not this one.
+inline constexpr std::uint16_t kFarProbeMeriph = 119;
+
+inline constexpr auto farProbeRuns(const bool settingOn) -> bool
+{
+    return settingOn;
+}
+
+inline constexpr auto farProbeHour(const std::int64_t nowMs) -> std::int64_t
+{
+    if (nowMs <= 0)
+    {
+        return 0;
+    }
+    return nowMs / kFarProbeHourMs;
+}
+
+// haveRun false: the process has not probed this zone yet, so the first tick is due.
+inline constexpr auto farProbeHourDue(const std::int64_t lastHour, const bool haveRun, const std::int64_t nowMs) -> bool
+{
+    if (!haveRun)
+    {
+        return true;
+    }
+    return farProbeHour(nowMs) != lastHour;
+}
+
+// Nearest 10 yalms. Halves go away from zero (-15 -> -20, 15 -> 20). A non-finite value is 0.
+inline auto farProbeRound10(const float v) -> int
+{
+    if (!std::isfinite(v))
+    {
+        return 0;
+    }
+    return static_cast<int>(std::lround(static_cast<double>(v) / 10.0)) * 10;
+}
+
+// Once per zone, line and rounded end per hour. Equal keys are the same log.
+struct FarProbeDedupe
+{
+    std::uint16_t zone{};
+    std::uint32_t line{};
+    int           x{};
+    int           y{};
+    int           z{};
+    std::int64_t  hour{};
+
+    constexpr auto operator==(const FarProbeDedupe& other) const -> bool
+    {
+        return zone == other.zone && line == other.line && x == other.x && y == other.y && z == other.z && hour == other.hour;
+    }
+};
+
+inline auto farProbeDedupe(const std::uint16_t zone, const std::uint32_t line, const float x, const float y, const float z, const std::int64_t nowMs) -> FarProbeDedupe
+{
+    return FarProbeDedupe{ zone, line, farProbeRound10(x), farProbeRound10(y), farProbeRound10(z), farProbeHour(nowMs) };
+}
+
+// One fixed point. lineAim: the caller fills it with the line's far aim (farAimPoint), not x/y/z.
+struct FarProbePoint
+{
+    const char* name;
+    float       x;
+    float       y;
+    float       z;
+    bool        lineAim;
+};
+
+struct FarProbeHop
+{
+    std::uint8_t from;
+    std::uint8_t to;
+};
+
+// points and hops are fixed at 4 so a later zone (Jugner z2w2) is another row, not a new type.
+struct FarProbeSet
+{
+    std::uint16_t zone;
+    const char*   zoneName;
+    const char*   lineTag;
+    FarProbePoint points[4];
+    FarProbeHop   hops[4];
+    std::uint8_t  pointCount;
+    std::uint8_t  hopCount;
+};
+
+// a guide -> z3b2 aim. b link-2 start -> guide. c basin -> guide. d aim -> basin.
+inline constexpr FarProbeSet kFarProbeSets[] = {
+    {
+        .zone      = kFarProbeMeriph,
+        .zoneName  = "Meriphataud Mountains",
+        .lineTag   = "z3b2",
+        .points    = {
+            { "guide", -298.8f, 16.9f, 421.2f, false },
+            { "link2", -248.8f, 6.6f, -126.0f, false },
+            { "basin", -277.0f, -13.0f, 171.0f, false },
+            { "aim", 0.0f, 0.0f, 0.0f, true },
+        },
+        .hops = {
+            { 0, 3 },
+            { 1, 0 },
+            { 2, 0 },
+            { 3, 2 },
+        },
+        .pointCount = 4,
+        .hopCount   = 4,
+    },
+};
+
+inline constexpr auto farProbeZoneCount() -> std::size_t
+{
+    return sizeof(kFarProbeSets) / sizeof(kFarProbeSets[0]);
+}
+
+inline constexpr auto farProbeHopsInRange(const FarProbeSet& set) -> bool
+{
+    if (set.pointCount == 0 || set.pointCount > 4 || set.hopCount > 4)
+    {
+        return false;
+    }
+    for (std::uint8_t i = 0; i < set.hopCount; ++i)
+    {
+        if (set.hops[i].from >= set.pointCount || set.hops[i].to >= set.pointCount)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(farProbeZoneCount() >= 1);
+static_assert(farProbeHopsInRange(kFarProbeSets[0]));
+
+inline auto farProbeForZone(const std::uint16_t zone) -> const FarProbeSet*
+{
+    for (const auto& row : kFarProbeSets)
+    {
+        if (row.zone == zone)
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+inline auto farProbePointAt(const FarProbeSet& set, const std::uint8_t index) -> const FarProbePoint*
+{
+    if (index >= set.pointCount || index >= 4)
+    {
+        return nullptr;
+    }
+    return &set.points[index];
+}
+
+inline auto farProbeHopAt(const FarProbeSet& set, const std::uint8_t index) -> const FarProbeHop*
+{
+    if (index >= set.hopCount || index >= 4)
+    {
+        return nullptr;
+    }
+    return &set.hops[index];
+}
+
+// One findPath: full reached the goal, partial stopped early, none found nothing.
+inline auto farProbeKind(const bool found, const bool partial) -> const char*
+{
+    if (!found)
+    {
+        return "none";
+    }
+    return partial ? "partial" : "full";
+}
+
+inline auto farProbeFlat(const float ax, const float az, const float bx, const float bz) -> float
+{
+    const float dx = ax - bx;
+    const float dz = az - bz;
+    return std::sqrt(dx * dx + dz * dz);
+}
+
+// Polyline length of the points findPath returned, yalms, height included. An empty path is 0.
+template <typename Pos>
+auto farProbePathYalms(const std::vector<Pos>& points) -> float
+{
+    float len = 0.0f;
+    for (std::size_t i = 1; i < points.size(); ++i)
+    {
+        const float dx = points[i].x - points[i - 1].x;
+        const float dy = points[i].y - points[i - 1].y;
+        const float dz = points[i].z - points[i - 1].z;
+        len += std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    return len;
+}
+
+inline void farProbeAppend1(std::string& out, const float v)
+{
+    char buf[32];
+    (void)std::snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(v));
+    out.append(buf);
+}
+
+struct FarProbeVec
+{
+    float x{};
+    float y{};
+    float z{};
+    bool  ok{};
+};
+
+// "bots: farprobe <zone> line <tag> fwd x,y,z rev x,y,z partial 0|1|none flat <yalms>|none aim x,y,z gap <yalms>|none"
+// flat is the reverse end to the zone line. gap is the two ends, flat. A missing end is "none".
+inline auto farProbeFinalLine(const std::string_view zone, const std::string_view tag, const FarProbeVec& fwd, const FarProbeVec& rev, const bool revPartial,
+                               const FarProbeVec& aim, const FarProbeVec& line) -> std::string
+{
+    std::string out = "bots: farprobe ";
+    out.append(zone);
+    out.append(" line ");
+    out.append(tag);
+    out.append(" fwd ");
+    if (!fwd.ok)
+    {
+        out.append("none");
+    }
+    else
+    {
+        farProbeAppend1(out, fwd.x);
+        out.push_back(',');
+        farProbeAppend1(out, fwd.y);
+        out.push_back(',');
+        farProbeAppend1(out, fwd.z);
+    }
+    out.append(" rev ");
+    if (!rev.ok)
+    {
+        out.append("none partial none flat none");
+    }
+    else
+    {
+        farProbeAppend1(out, rev.x);
+        out.push_back(',');
+        farProbeAppend1(out, rev.y);
+        out.push_back(',');
+        farProbeAppend1(out, rev.z);
+        out.append(revPartial ? " partial 1" : " partial 0");
+        out.append(" flat ");
+        if (line.ok)
+        {
+            farProbeAppend1(out, farProbeFlat(rev.x, rev.z, line.x, line.z));
+        }
+        else if (aim.ok)
+        {
+            farProbeAppend1(out, farProbeFlat(rev.x, rev.z, aim.x, aim.z));
+        }
+        else
+        {
+            out.append("none");
+        }
+    }
+    out.append(" aim ");
+    if (!aim.ok)
+    {
+        out.append("none");
+    }
+    else
+    {
+        farProbeAppend1(out, aim.x);
+        out.push_back(',');
+        farProbeAppend1(out, aim.y);
+        out.push_back(',');
+        farProbeAppend1(out, aim.z);
+    }
+    out.append(" gap ");
+    if (fwd.ok && rev.ok)
+    {
+        farProbeAppend1(out, farProbeFlat(fwd.x, fwd.z, rev.x, rev.z));
+    }
+    else
+    {
+        out.append("none");
+    }
+    return out;
+}
+
+// "bots: farprobe <zone> <tag> <from>-><to> full|partial|none end x,y,z|none points N len <yalms>"
+// len is farProbePathYalms. points is how many findPath returned.
+inline auto farProbePathLine(const std::string_view zone, const std::string_view tag, const std::string_view from, const std::string_view to,
+                              const std::string_view kind, const bool haveEnd, const float x, const float y, const float z, const int points,
+                              const float length) -> std::string
+{
+    std::string out = "bots: farprobe ";
+    out.append(zone);
+    out.push_back(' ');
+    out.append(tag);
+    out.push_back(' ');
+    out.append(from);
+    out.append("->");
+    out.append(to);
+    out.push_back(' ');
+    out.append(kind);
+    out.append(" end ");
+    if (!haveEnd)
+    {
+        out.append("none");
+    }
+    else
+    {
+        farProbeAppend1(out, x);
+        out.push_back(',');
+        farProbeAppend1(out, y);
+        out.push_back(',');
+        farProbeAppend1(out, z);
+    }
+    out.append(" points ");
+    out.append(std::to_string(points));
+    out.append(" len ");
+    farProbeAppend1(out, length);
+    return out;
+}
+
+inline auto farProbeNoMeshLine(const std::string_view zone) -> std::string
+{
+    std::string out = "bots: farprobe ";
+    out.append(zone);
+    out.append(" no mesh");
+    return out;
 }
 
 } // namespace bots

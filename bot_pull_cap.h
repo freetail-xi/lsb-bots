@@ -117,9 +117,11 @@ inline auto releaseBoundOver(const int present, const bool healerOk) -> int
 // real player's party, a farm): the con top only lowers the old window (band and size gap stay), it never raises it.
 inline constexpr int kConGapAny = 99; // with conTop, the size gap does not limit (the ceiling does)
 
+// sizeByPresent: ARRIVED_CAMP_CAP's arrival pull. The gap and the short cap use `present` even when localFirst
+// is off, so a far member's level does not size the pull. An established camp passes false.
 inline auto pullLevelsBase(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
                            const bool notch, const bool lifted, const std::optional<int> conTop = std::nullopt, const bool conRaise = true,
-                           const bool lowHealerOnly = false) -> PullLevels
+                           const bool lowHealerOnly = false, const bool sizeByPresent = false) -> PullLevels
 {
     PullLevels out;
     out.present    = present;
@@ -130,18 +132,28 @@ inline auto pullLevelsBase(const int level, const int size, const int avgAll, co
     const auto gapOf   = [&](const int n) { return raise ? kConGapAny : sizeGap(n); };
     // The highest member so far above the average that the ceiling sits under its own level: measure from the
     // average, or the weak side would be empty too and nothing could be pulled.
-    out.level   = ceiling < level ? avgAll : level;
-    out.isShort = localFirst && presentAvg > 0 && shortCapOver(present).has_value();
-    if (!localFirst || (out.isShort && lifted))
+    const bool byHere = sizeByPresent && present > 0;
+    const auto counted = [&]() -> int
     {
-        out.toughest = std::min(gapOf(size), ceiling - out.level);
+        if (byHere)
+        {
+            return present;
+        }
+        return size;
+    }();
+    const bool sizing = localFirst || byHere;
+    out.level   = ceiling < level ? avgAll : level;
+    out.isShort = sizing && presentAvg > 0 && shortCapOver(present).has_value();
+    if (!sizing || (out.isShort && lifted))
+    {
+        out.toughest = std::min(gapOf(counted), ceiling - out.level);
         out.uncapped = out.toughest;
         return out;
     }
     const auto over = shortCapOver(present, lowHealerOnly);
     // The lifted (pre-R19) window's top, measured before the short cap moves the base: a mob above the cap but inside
     // this window must count as skipped, or the stall clock never starts and the lift never fires (R22 audit).
-    const int liftedTop = out.level + std::min(gapOf(size), ceiling - out.level);
+    const int liftedTop = out.level + std::min(gapOf(counted), ceiling - out.level);
     // A short party measures from its present average when that is lower, so the weak side follows the cap down.
     if (over && presentAvg > 0)
     {
@@ -173,9 +185,9 @@ inline auto pullLevelsBase(const int level, const int size, const int avgAll, co
 inline auto pullLevels(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
                        const bool notch = false, const bool lifted = false, const std::optional<int> healerTop = std::nullopt,
                        const bool released = false, const bool healerOk = true, const std::optional<int> conTop = std::nullopt,
-                       const bool conRaise = true, const bool lowHealerOnly = false) -> PullLevels
+                       const bool conRaise = true, const bool lowHealerOnly = false, const bool sizeByPresent = false) -> PullLevels
 {
-    auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted, conTop, conRaise, lowHealerOnly);
+    auto out         = pullLevelsBase(level, size, avgAll, localFirst, present, presentAvg, notch, lifted, conTop, conRaise, lowHealerOnly, sizeByPresent);
     out.beforeHealer = out.toughest;
     if (localFirst && healerTop)
     {

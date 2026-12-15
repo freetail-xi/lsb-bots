@@ -61,6 +61,7 @@ struct MeetHopClock
 {
     std::int64_t since{};  // last progress, or when the meet was assigned; 0 is not running
     std::int64_t queued{}; // when the reason became "search queue"; 0 is not in the queue
+    std::int64_t held{};   // last fight tick that paused the clocks; 0 is not in a fight
 };
 
 // The assignment starts the clock, before the first visit.
@@ -70,8 +71,38 @@ inline void meetClockStart(MeetHopClock& clock, const std::int64_t nowSec)
     clock.since = nowSec > 0 ? nowSec : 1;
 }
 
+// A fight on the meet returns before meetWatch, so the clock would keep running and travel().
+// The first fight tick keeps the wait so far. Later fight ticks move both clocks forward by
+// the gap, so fight time does not count. A clock that was never started stays stopped.
+// meetNoHopDue clears the mark, so the quiet time after the fight counts again.
+inline void meetHopHold(MeetHopClock& clock, const std::int64_t nowSec)
+{
+    std::int64_t now = nowSec;
+    if (now <= 0)
+    {
+        now = 1;
+    }
+    if (clock.held > 0 && now >= clock.held)
+    {
+        const std::int64_t gap = now - clock.held;
+        if (clock.since > 0)
+        {
+            clock.since += gap;
+        }
+        if (clock.queued > 0)
+        {
+            clock.queued += gap;
+        }
+    }
+    if (clock.since > 0 || clock.queued > 0)
+    {
+        clock.held = now;
+    }
+}
+
 inline auto meetNoHopDue(MeetHopClock& clock, const std::int64_t nowSec, const bool progress) -> bool
 {
+    clock.held = 0;
     const std::int64_t now = nowSec > 0 ? nowSec : 1;
     if (progress || clock.since <= 0 || now < clock.since)
     {
