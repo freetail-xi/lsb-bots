@@ -104,9 +104,25 @@ int main()
         f.recruiting = true;
         f.away     = "Fatah";
         f.awayZone = 0;
-        check(classify(f).state == State::Heading && classify(f).reason == "waiting for Fatah to arrive (zoning)", "heading, member zoning");
+        const auto heading = classify(f);
+        check(heading.state == State::Heading && heading.reason == "no camp yet (heading out / walking)" && heading.category == "no camp yet",
+              "heading, no pull: no camp yet, not waiting for the member");
         f.away.clear();
         check(classify(f).reason == "on the way to camp", "heading, nothing else");
+    }
+    {
+        Facts f;
+        f.arrived = true;
+        f.here    = 3;
+        f.members = 6;
+        f.away    = "Rongel";
+        f.town    = false;
+        const auto v = classify(f);
+        check(v.state == State::Arrived && v.reason == "arrived, waiting for members (3 here)" && v.category == "arrived waiting",
+              "arrived, waiting for members, not in the field with no camp");
+        check(stateName(v.state, false) != "in the field with no camp", "arrived state is not the no-camp name");
+        f.busy = "shop";
+        check(classify(f).reason == "leader busy (shop)", "arrived, leader busy still wins");
     }
     {
         Facts f;

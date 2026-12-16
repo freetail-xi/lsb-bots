@@ -46,6 +46,33 @@ inline auto soloConAllowed(const std::uint8_t con, const bool party, const bool 
     return con <= static_cast<std::uint8_t>(SoloCon::EvenMatch);
 }
 
+// LVL18_FIX road hunt. Even Match and easier. Tough and worse stay refused.
+// A mob above the bot's level is refused even when the con table is kinder.
+// botLevel 0 means the caller did not fill the levels, so only the con applies.
+inline auto roadConAllowed(const std::uint8_t con) -> bool
+{
+    return con <= static_cast<std::uint8_t>(SoloCon::EvenMatch);
+}
+
+inline auto roadPickRefused(const std::uint8_t con, const int mobLevel, const int botLevel) -> bool
+{
+    if (!roadConAllowed(con))
+    {
+        return true;
+    }
+    if (botLevel <= 0)
+    {
+        return false;
+    }
+    return mobLevel > botLevel;
+}
+
+// SAFE_SOLO_PICKS off does not waive a road hunt. Not a road pick: the caller keeps that switch's old answer.
+inline auto lvl18RoadGate(const bool road, const std::uint8_t con, const int mobLevel, const int botLevel) -> bool
+{
+    return road && roadPickRefused(con, mobLevel, botLevel);
+}
+
 // SAFE_SOLO_PICKS off is the old answer for every function below. The switch lives in settings;
 // these functions only see the bool, so the header test can lock the off path.
 
@@ -266,6 +293,19 @@ struct ToughPickFacts
     // limit-break runner). That exemption no longer covers Incredibly Tough (missionFightRefused).
     bool         tripOwned{};
     std::uint8_t con{};
+    // Label only. A subjob trip kept by the scripted exemption says "subjob errand" instead of "mission".
+    bool         subjobErrand{};
+    // LVL18_FIX: unpartied, on the meet walk, no party in this zone. Tough is not kept.
+    // mobLevel and botLevel are the engage check's own levels. 0 leaves the level compare off.
+    bool         road{};
+    int          mobLevel{};
+    int          botLevel{};
+    // SUBJOB_FARM_SAFE: the road cap (Tough, or a higher level) applies only to a subjob errand, and to
+    // that errand's item farm. A battlefield, an hourglass, a nation NM, and a job or limit-break runner
+    // keep the old fight. allowTough (SUBJOB_LEVEL_FIRST at the solo level) skips the cap.
+    bool         subjobFarmSafe{};
+    bool         subjobItemFarm{};
+    bool         allowTough{};
 };
 
 // S415 R10 (SAFE_SOLO_PICKS). Warchief Vatgit lv16 killed three unpartied bots: a nation mission's NM leg (walkNm)
@@ -293,11 +333,14 @@ enum class EngageKept : std::uint8_t
     Company,   // with a real player
     Farm,      // Activity::Farm
     Weak,      // Even Match or easier
+    Road,      // unused: a road hunt no longer keeps Tough. The label stays so an old line still reads.
 };
 
 inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
 {
-    if (!f.safe)
+    // SAFE_SOLO_PICKS off keeps the old fight, except a road hunt and SUBJOB_FARM_SAFE: those still
+    // refuse Tough and a mob above this bot. A party, an order, and a mob already on the bot are read first.
+    if (!f.safe && !f.road && !f.subjobFarmSafe)
     {
         return EngageKept::Off;
     }
@@ -322,8 +365,13 @@ inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
         return EngageKept::Helping;
     }
     // S415 R10: a nation-mission trip's own fight is not kept at Incredibly Tough (party and order already returned).
+    // SUBJOB_FARM_SAFE: only a subjob errand loses this keep. Every other scripted fight stays.
     if (f.scripted && !(f.tripOwned && missionFightRefused(f.safe, f.party, false, f.ordered, f.con)))
     {
+        if (f.subjobFarmSafe && f.subjobErrand && !f.allowTough && roadPickRefused(f.con, f.mobLevel, f.botLevel))
+        {
+            return EngageKept::Refused;
+        }
         return EngageKept::Scripted;
     }
     if (f.company)
@@ -332,7 +380,21 @@ inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
     }
     if (f.farm)
     {
+        if (f.subjobFarmSafe && f.subjobItemFarm && !f.allowTough && roadPickRefused(f.con, f.mobLevel, f.botLevel))
+        {
+            return EngageKept::Refused;
+        }
         return EngageKept::Farm;
+    }
+    // After the exemptions that are not a road pick (a mob already on the bot, help, a party).
+    // kept: lvl18 cannot hold a Tough fight or a mob above this bot.
+    if (f.road && roadPickRefused(f.con, f.mobLevel, f.botLevel))
+    {
+        return EngageKept::Refused;
+    }
+    if (!f.safe)
+    {
+        return EngageKept::Off;
     }
     if (f.con < static_cast<std::uint8_t>(SoloCon::Tough))
     {
@@ -360,6 +422,7 @@ inline constexpr auto engageKeptLabel(const EngageKept kept) -> const char*
         case EngageKept::Company: return "company";
         case EngageKept::Farm: return "farm";
         case EngageKept::Weak: return "even or easier";
+        case EngageKept::Road: return "lvl18";
         case EngageKept::Refused: break;
     }
     return "";
@@ -386,6 +449,10 @@ inline auto engageKeptNote(const ToughPickFacts& f, const char* label) -> const 
     if (kept == EngageKept::Refused)
     {
         return "";
+    }
+    if (kept == EngageKept::Scripted && f.subjobErrand)
+    {
+        return "subjob errand";
     }
     return engageKeptLabel(kept);
 }
@@ -550,6 +617,132 @@ inline constexpr auto farmSpotRiskNote(const FarmSpotRisk risk) -> const char*
 inline auto soloLinkRefused(const bool weak, const bool lowMage, const bool safe, const bool party, const bool ordered) -> bool
 {
     return weak || lowMage || (safe && !party && !ordered);
+}
+
+// SUBJOB_FARM_SAFE. A runner target is a link risk when another mob of the same family is within link range of it
+// now. Sharing a spawn is not the test: a mate that has roamed out of range is not a pack. Off, or a party: false.
+inline auto runnerPackLinks(const bool on, const bool unpartied, const bool sameFamily, const bool withinRangeNow) -> bool
+{
+    if (!on || !unpartied)
+    {
+        return false;
+    }
+    return sameFamily && withinRangeNow;
+}
+
+inline auto runnerPackRisk(const bool on, const bool unpartied, const bool sameFamily, const bool withinRangeNow) -> FarmSpotRisk
+{
+    if (runnerPackLinks(on, unpartied, sameFamily, withinRangeNow))
+    {
+        return FarmSpotRisk::Links;
+    }
+    return FarmSpotRisk::Ok;
+}
+
+// Unpartied, with an MP pool, under 10% MP and 50% HP, while the mob is still over 50% HP.
+inline auto noMpBail(const bool unpartied, const bool hasMpPool, const int mpp, const int hpp, const int mobHpp) -> bool
+{
+    if (!unpartied || !hasMpPool)
+    {
+        return false;
+    }
+    return mpp < 10 && hpp < 50 && mobHpp > 50;
+}
+
+// The no-MP escape. A subjob trip may take it. An unpartied fight that is not a mission trip may take it.
+// A nation mission, a job or limit-break runner, and a mob whose battle target is the pet: never.
+inline auto noMpBailApplies(const bool subjobTrip, const bool missionTrip, const bool unpartied, const bool targetIsBot) -> bool
+{
+    if (!unpartied || !targetIsBot)
+    {
+        return false;
+    }
+    if (subjobTrip)
+    {
+        return true;
+    }
+    return !missionTrip;
+}
+
+// RUNNER_FARM_EVEN_ONLY at the engage. Only an unpartied subjob runner, and not when allowTough.
+// Tough and worse are refused. A battlefield, a nation mission, a job or a limit-break runner is not this rule.
+inline auto runnerEvenEngageRefused(const bool tripRunner, const bool subjob, const bool unpartied, const bool evenOnly, const bool allowTough, const std::uint8_t con) -> bool
+{
+    if (!tripRunner || !subjob || !unpartied || !evenOnly || allowTough)
+    {
+        return false;
+    }
+    return con >= static_cast<std::uint8_t>(SoloCon::Tough);
+}
+
+// A farm is not started with a nearly full bag. runFarm would stop it on the same tick.
+inline auto farmStartAllowed(const bool bagFull) -> bool
+{
+    return !bagFull;
+}
+
+// After a farm stops, the same item is not taken up again for a minute. A different item is free.
+inline constexpr int kFarmRetakeSec = 60;
+
+inline auto farmRetakeReady(const int secondsSinceStop, const bool sameItem) -> bool
+{
+    if (!sameItem)
+    {
+        return true;
+    }
+    if (secondsSinceStop < 0)
+    {
+        return false;
+    }
+    return secondsSinceStop >= kFarmRetakeSec;
+}
+
+// Why a subjob farm pick found nothing. The wait line uses these words.
+enum class FarmMiss : std::uint8_t
+{
+    Empty = 0,
+    Pack,
+    EvenOnly,
+};
+
+inline auto farmMissOf(const bool pack, const bool evenOnly) -> FarmMiss
+{
+    if (pack)
+    {
+        return FarmMiss::Pack;
+    }
+    if (evenOnly)
+    {
+        return FarmMiss::EvenOnly;
+    }
+    return FarmMiss::Empty;
+}
+
+inline auto subjobFarmMissText(const FarmMiss miss) -> const char*
+{
+    switch (miss)
+    {
+        case FarmMiss::Pack: return "linking pack";
+        case FarmMiss::EvenOnly: return "even match only";
+        case FarmMiss::Empty: break;
+    }
+    return "no source";
+}
+
+// Two "waits: linking pack" results, then ask a player or level instead of another hour.
+inline auto subjobPackWaitAsks(const int priorWaits) -> bool
+{
+    return priorWaits >= 2;
+}
+
+// The engage line's MP token. Switch on and no MP pool: "mp -". Otherwise the old percent.
+inline auto soloMpText(const bool on, const int maxMp, const int mpp) -> std::string
+{
+    if (on && maxMp <= 0)
+    {
+        return "-";
+    }
+    return std::to_string(mpp) + "%";
 }
 
 // soloFarmRisk: the item farm's check on one dropper (no con cap here: the farm's level window is its own, and the

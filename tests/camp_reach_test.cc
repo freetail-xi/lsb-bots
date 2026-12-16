@@ -152,6 +152,35 @@ int main()
         check(pickWithReachFallback(c, some) == std::optional<int>(3) && c.reach, "R29: a pick with the reach test stands");
     }
 
+    // CAMP_POINT_SHARED_BAN: three different leaders, a 24 h ban, and points 20 yalms apart stay separate.
+    {
+        CampBanBook book;
+        constexpr std::uint16_t kHorutoto = 194;
+        const float             x         = -253.0f;
+        const float             z         = 734.0f;
+        check(noteCampPointFail(book, kHorutoto, x, z, 1, t0) == CampBanNote::Noted, "one leader: counted, not banned");
+        check(noteCampPointFail(book, kHorutoto, x, z, 1, t0 + kMin) == CampBanNote::Noted, "the same leader again: still one leader");
+        check(noteCampPointFail(book, kHorutoto, x, z, 1, t0 + 2 * kMin) == CampBanNote::Noted, "three notes from one leader do not ban");
+        check(!campPointBanned(book, kHorutoto, x, z, t0 + 2 * kMin), "one leader: the point is still open");
+        check(noteCampPointFail(book, kHorutoto, x, z, 2, t0 + 3 * kMin) == CampBanNote::Noted, "a second leader: not yet");
+        check(noteCampPointFail(book, kHorutoto, x, z, 3, t0 + 4 * kMin) == CampBanNote::Banned, "a third leader: banned");
+        check(campPointBanned(book, kHorutoto, x, z, t0 + 4 * kMin), "the ban is in force");
+        check(noteCampPointFail(book, kHorutoto, x, z, 4, t0 + 5 * kMin) == CampBanNote::Held, "a later leader does not ban it again");
+        const auto bannedAt = t0 + 4 * kMin;
+        check(campPointBanned(book, kHorutoto, x, z, bannedAt + kCampBanMs - 1), "still banned just before 24 h");
+        check(!campPointBanned(book, kHorutoto, x + 20.0f, z, bannedAt), "a point 20 yalms away is a different point");
+        check(!campPointBanned(book, kHorutoto, x, z, bannedAt + kCampBanMs), "the ban expires after 24 h");
+
+        CampBanBook later;
+        check(noteCampPointFail(later, kHorutoto, x, z, 1, t0) == CampBanNote::Noted, "day-old leaders: the first");
+        check(noteCampPointFail(later, kHorutoto, x, z, 2, t0 + kMin) == CampBanNote::Noted, "day-old leaders: the second");
+        const auto dayLater = t0 + kMin + kCampBanMs + 1;
+        check(noteCampPointFail(later, kHorutoto, x, z, 3, dayLater) == CampBanNote::Noted, "a day later the leader set starts over");
+        check(!campPointBanned(later, kHorutoto, x, z, dayLater), "three leaders a day apart do not ban");
+        check(later.notes == 3, "three notes, no prune yet");
+        check(campPointKeyOf(kHorutoto, x, z) != campPointKeyOf(kHorutoto, x + 20.0f, z), "20 yalms is a different cell");
+    }
+
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;
 }

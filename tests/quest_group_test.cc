@@ -32,6 +32,8 @@ int main()
     check(qg::tripCapMinutes(false, "mission", 30, 90) == 30, "off: a mission keeps MOVE_HOP_MINUTES (the 41.5.32 refusal)");
     check(39.0 > qg::tripCapMinutes(false, "bag", 30, 90), "off: a 39-min Gobbiebag road is over the cap (red before R52)");
     check(qg::tripCapMinutes(true, "mission", 30, 90) == 90, "on: a mission plans against QUEST_TRIP_MINUTES");
+    check(qg::tripCapMinutes(true, "subjob", 30, 90) == 90, "on: a subjob item walk keeps the errand cap");
+    check(qg::legClock(true, "subjob"), "leg clock: a subjob item walk is an errand");
     check(39.0 <= qg::tripCapMinutes(true, "bag", 30, 90), "on: the 39-min Gobbiebag road fits");
     check(qg::tripCapMinutes(true, "hourglass", 30, 90) == 90, "on: the hourglass is an errand");
     check(qg::tripCapMinutes(true, "camp", 30, 90) == 30, "on: a camp head-out keeps the hop cap");
@@ -205,6 +207,59 @@ int main()
         check(qg::noteDeath(bag, 4, 0, 2 * min) == qg::kDeathLimit, "R52c: three Gobbiebag deaths in the hour: the guard fires");
     }
     check(qg::kGrantRetryMs == 10LL * 60 * 1000 && qg::kGateTickMs == 5000 && qg::kReinviteMs == 30LL * 60 * 1000, "R52c: retry, tick and re-invite clocks");
+
+    // RUNNER_FARM_EVEN_ONLY: Tough is refused only with the switch on. A party is never refused.
+    check(qg::runnerFarmRefused(true, false, qg::kTough, true), "even only: Tough, alone, refused");
+    check(qg::runnerFarmRefused(false, false, qg::kTough, true), "even only: Tough refused even when SAFE_SOLO_PICKS is off");
+    check(!qg::runnerFarmRefused(true, false, qg::kTough, false), "even only off: Tough, alone, kept");
+    check(!qg::runnerFarmRefused(true, false, qg::kEvenMatch, true), "even only: Even Match, alone, kept");
+    check(!qg::runnerFarmRefused(true, true, qg::kTough, true), "even only: a party keeps Tough");
+    check(qg::runnerFarmRefused(true, false, qg::kVeryTough, true), "even only: Very Tough still refused");
+
+    // farmSpotPrefer's rank: an Even Match spawn beats a Tough one in the same zone when both are up.
+    {
+        qg::FarmCandidate tough;
+        tough.up       = true;
+        tough.prefer   = true;
+        tough.conKnown = true;
+        tough.con      = qg::kTough;
+        qg::FarmCandidate even;
+        even.up       = true;
+        even.prefer   = true;
+        even.conKnown = true;
+        even.con      = qg::kEvenMatch;
+        const std::vector<qg::FarmCandidate> rows{ tough, even };
+        check(qg::farmSpotIndex(rows, false) == 0, "even only off: the first up spawn in the preferred zone");
+        check(qg::farmSpotIndex(rows, true) == 1, "even only: the Even Match spawn, not the Tough one");
+        qg::FarmCandidate onlyTough = tough;
+        check(qg::farmSpotIndex({ onlyTough }, true) == -1, "even only: no Even Match source, the step waits");
+        qg::FarmCandidate down;
+        down.prefer = true;
+        check(qg::farmSpotIndex({ tough, down }, true) == 1, "even only: a down preferred spawn is kept when the up one is Tough");
+    }
+
+    // ERRAND_DEATH_LEVEL_GATE: held until level+1 or a party.
+    check(qg::deathLevelHolds(18, 18, false), "level gate: still 18, alone, held");
+    check(qg::deathLevelHolds(18, 17, false), "level gate: a lower level is still held");
+    check(!qg::deathLevelHolds(18, 19, false), "level gate: level 19 lifts it");
+    check(!qg::deathLevelHolds(18, 18, true), "level gate: a party lifts it");
+
+    const std::int64_t gateAt = 1'700'000'000'000;
+    const std::int64_t day    = qg::kLevelGateMaxMs;
+    check(qg::deathGateWaitLevel(3, 50, 75) == false, "limit break: do not wait for a level");
+    check(qg::deathGateWaitLevel(0, 75, 75) == false, "at the level cap: do not wait for a level");
+    check(qg::deathGateWaitLevel(0, 18, 75), "below the cap: wait for a level");
+    check(qg::deathLevelHolds(18, 18, false, true, gateAt, gateAt + day - 1), "nation: still held just before 24 h");
+    check(!qg::deathLevelHolds(18, 18, false, true, gateAt, gateAt + day), "nation: the 24 h wall lifts, the mission does not freeze");
+    check(qg::deathLevelHolds(50, 50, false, false, gateAt, gateAt + 60LL * 60 * 1000), "at the cap, no party: held");
+    check(!qg::deathLevelHolds(50, 50, true, false, gateAt, gateAt + 60LL * 60 * 1000), "at the cap, a party lifts it");
+    check(!qg::deathLevelHolds(50, 51, false, false, gateAt, gateAt + day), "at the cap: 24 h lifts it without a level");
+    check(qg::errandBackoffMs(true, false) == qg::kLevelGateMaxMs, "solo level gate: the backoff is the 24 h wall");
+    check(qg::errandBackoffMs(true, true) == qg::kDeathBackoffMs, "in a party: the old 2 h backoff");
+    check(qg::errandBackoffMs(false, false) == qg::kDeathBackoffMs, "gate off: the old 2 h backoff");
+    check(qg::gateReplaces(1, true, 0), "a nation gate replaces a subjob gate");
+    check(!qg::gateReplaces(0, true, 0), "the same kind does not replace itself");
+    check(!qg::gateReplaces(1, false, 0), "nothing held: nothing to replace");
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;

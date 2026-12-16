@@ -718,6 +718,33 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
     {
         return false;
     }
+    // PARTY_HOLDS_TRIPS. A camp party does not start or keep a bag errand.
+    if (partyCampBlocksTrip(bot, PChar, withRealPlayer, partytrip::Kind::Errand, tick))
+    {
+        const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        if (zoning && bot.bag)
+        {
+            return true;
+        }
+        // A cutscene or a battlefield keeps an errand already set. It does not start one.
+        const bool scene = PChar->PBattlefield != nullptr || PChar->isInEvent();
+        if (!scene)
+        {
+            if (bot.bag)
+            {
+                logPartyCampDrop(bot, "bag");
+                release(bot);
+            }
+            // bagSeek is not a zone trip. Leaving it set skips onMission and standIdle for the whole party.
+            bot.bagSeek = 0;
+            return false;
+        }
+        if (!bot.bag)
+        {
+            bot.bagSeek = 0;
+            return false;
+        }
+    }
 
     // Fame rank 1 is 0 points, so Gobbiebag Part I is open on a fresh character. The walk
     // leaves the starter zone through King Ranperre's Tomb, the mesh stalls, and the

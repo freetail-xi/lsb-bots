@@ -116,6 +116,70 @@ xi.settings.bots =
     -- dropped ("can't reach") and its seat refilled locally; the 15-minute "never reached" kick stays the limit.
     -- false keeps the 1bb8d68 rules. The test server turns this on in its own bots.lua.
     PARTY_LOCAL_FIRST     = false,
+    -- A bot in a bot-only party whose recruit row has a camp or a head-out does not start a solo
+    -- mission, subjob-item, or errand trip, and one already walking is dropped so it goes to the
+    -- camp. It may start again after the party ends. A subjob helper's party and a party with a
+    -- real player are unchanged. false keeps today's walks.
+    PARTY_HOLDS_TRIPS     = false,
+    -- With PARTY_HOLDS_TRIPS: a forming party (recruit row, no camp, no head-out) holds those
+    -- same solo trips. The forming clock starts when the row becomes forming. Once it is
+    -- FORM_CAMP_MIN old, the party tries the camp pick once and disbands if that finds no camp
+    -- ("disbands: no camp after N minutes forming"), even when everyone is in one zone. A real
+    -- player, or a split-mode member this map cannot see, is left alone. false keeps today's
+    -- walks, and the 20-minute disband for a party short of 6.
+    PARTY_HOLDS_FORMING   = false,
+    FORM_CAMP_MIN         = 10, -- Minutes. 0 never applies that disband.
+    -- A party with no camp yet used to sit forever: the leader away from the group held every drop with no
+    -- time limit, a party with no recruit row never ran that drop check, and a head-out timer skipped it.
+    -- On, each of those ends after 30 minutes (the leader hands the lead to someone alive with the group, or leaves
+    -- when no real player is in the party; the drop check runs; a head-out that is idle, not walking, is cleared
+    -- and that walk ends, one log line). A walk that is making progress is not idle. false keeps the holds.
+    APART_HOLD_CAP        = false,
+    -- A camp point three different leaders cannot reach, within a day of each other, is skipped by every camp
+    -- pick for 24 hours. The point is rounded to 15 yalms. Nothing is written down: a restart forgets the bans.
+    -- false: each leader forgets its own stuck point after 30 minutes, and the next leader can pick it.
+    CAMP_POINT_SHARED_BAN = false,
+    -- Gusgen Mines low floors (about 15-30) and a Valkurm Dunes camp near the outpost.
+    -- Off: those rows are not camps. A banned camp point there is skipped like any other.
+    -- Not forced by FRESH_START.
+    CAMPS_GUSGEN_OUTPOST  = false,
+    -- A full party at camp used to sit there once its puller left or died: nothing named a new puller, so the
+    -- camp clock never moved and the camp was never dropped. On: a missing, dead, zoning or out-of-zone puller
+    -- is replaced, unless a real player is in the party or the camp was ordered. A bot-only party with no pull
+    -- look for 10 minutes drops the camp; fighting, raising and resting start that 10 minutes over. A head-out
+    -- that runs out of time inside the camp zone, short of the spot, counts as a failed walk (the second one
+    -- picks another camp). The idle line says "no puller look" instead of "unknown"; that label is not this switch.
+    -- false keeps the puller as named, and a cap inside the zone still counts as arrived.
+    CAMP_STALL_GUARD      = false,
+    -- Two failures of the head-out walk itself, started in the same city and still inside that
+    -- head-out's cap, break the party up through the zone-loop path and hold far camps from that
+    -- town for 30 minutes. A later head-out there takes only a camp inside the 25-minute head-out,
+    -- or waits. A zone line inside 40 yalms with no stand is walked, and Jugner z2w2 keeps a stand
+    -- on the line's floor. false: a failed zone is avoided for 30 minutes and the next far zone is
+    -- picked at once.
+    CAMP_WALK_FROM_TOWN_FIX = false,
+    -- Northern San d'Oria only. Of the two West Ronfaure gates, the one more than 8 yalms further
+    -- from the walker's height than the closer gate is not a road. The lower gate (z6f8, y -9.4)
+    -- is that line from Home Point #1 (y 4); the street gate (z6f2, y 1.7) is the one walked. A
+    -- walker already on the lower landing keeps both. A closer gate this walk will not take does
+    -- not count, so the remaining gate stays. Other zones are unchanged. false: the closer gate
+    -- in x/z wins.
+    FAR_ROUTE_FIX = false,
+    -- Logging only. A far plan that ends "partial final" logs once an hour per zone, line and end
+    -- (rounded to 10 yalms): where the forward search stopped, where the reverse search stopped,
+    -- and the gap between them. Once an hour, on the Meriphataud Mountains map, four fixed
+    -- navmesh searches log full, partial or none. false: nothing is logged and no search runs.
+    FAR_PROBE = false,
+    -- A party that reaches its camp with members still walking used to sit there with no pull: every member had to
+    -- stand within 15 yalms before a puller was named, and the seats of the ones who never arrived were filled from
+    -- other regions, whose walks were over the hop cap, so the 15-minute wait started again. On: a healer and
+    -- min(3, party size) members at the spot (40 yalms, HP at least 70) is enough; the party pulls with who is
+    -- there, sized by those members, and a far bot does not hold that pull. An established camp, an ordered camp,
+    -- a mission pull and a real player's party still wait. After a head-out arrival a replacement invite has to be
+    -- in the camp zone, or on a walk inside the hop cap when MOVE_PARTY is on. Still no pull 20 calm minutes after
+    -- arrival drops the camp (not while fighting, resting or raising; an empty zone does not run the clock).
+    -- The idle line "arrived, waiting for members (n here)" is not this switch. false keeps the 15-yalm wait.
+    ARRIVED_CAMP_CAP      = false,
     -- S415 R37. Needs PARTY_LOCAL_FIRST. One camp clock instead of the stall escapes (step-up, short-cap lift,
     -- composition escape, link lift, dry clock). Each look at camp says why nothing was pulled; only "no prey it may
     -- pull" time counts (resting and waiting for members pause it), and after 6 minutes of it the party moves: the
@@ -161,6 +225,21 @@ xi.settings.bots =
     -- An order for that mob, a party, and an NM's con are not gated.
     -- false is the old windows and no death book. The test server turns this on.
     SAFE_SOLO_PICKS      = false,
+    -- An unpartied subjob, job or limit-break runner does not take a farm mob that cons Tough or
+    -- worse, and the farm pick skips those spawns when an Even Match source of the same item is up.
+    -- None left: the step waits. false keeps Very Tough (SAFE_SOLO_PICKS) as the only farm refusal.
+    RUNNER_FARM_EVEN_ONLY = false,
+    -- After three deaths on one errand step inside an hour, a solo bot waits until it gains a level or is
+    -- in a party, and never longer than 24 hours. A limit-break step, or a bot already at its level cap,
+    -- waits for a party only. In a party the guard keeps the 2 hour backoff. false is that backoff for everyone.
+    ERRAND_DEATH_LEVEL_GATE = false,
+    -- An unpartied subjob errand skips a same-family mob within link range now (not only its spawn
+    -- party). That look is once per farm scan, or every 5 seconds. Tough is refused only for that
+    -- errand and its item farm, not for a battlefield, an hourglass, a nation NM, or a job or
+    -- limit-break runner. SUBJOB_LEVEL_FIRST at the solo level keeps Tough. A healer under 10% MP
+    -- and 50% HP flees once only on that errand, or on an unpartied fight that is not a mission,
+    -- and only when the mob is on the bot. false is the old pick.
+    SUBJOB_FARM_SAFE = false,
     -- A fresh bot party waits for its members before it pulls. On: the leader does not pull until
     -- min(3, party size) members stand within 40 yalms of the camp in the camp zone, or 4 minutes
     -- have passed since "heading to camp" (or a wipe's "heading back"); then it pulls anyway.
@@ -273,6 +352,32 @@ xi.settings.bots =
     -- Elder Memories (Isacio, Selbina). A party that has already started one stays on that one.
     -- FRESH_START forces this on.
     SUBJOB_QUEST          = false,
+    -- A solo bot under SUBJOB_SOLO_LEVEL drops a subjob step it cannot take now (the drop checks
+    -- above Even Match, or there is no walk) and levels. At that level a Tough drop is farmed solo.
+    -- Off: the hourly retry. Not forced by FRESH_START.
+    SUBJOB_LEVEL_FIRST    = false,
+    SUBJOB_SOLO_LEVEL     = 30, -- level that retries a dropped subjob step
+    -- Before that bot goes off to level, one tell asks a real player in the same zone or region.
+    -- Yes joins the farm. No, no reply in 3 minutes, or the player leaving levels instead.
+    -- A player is asked at most once per 2 hours. Each bot asks once per step. Off: no tell.
+    -- Not forced by FRESH_START.
+    SUBJOB_ASK_HELP       = false,
+    -- Characters the subjob ask never tells, and whose yes it does not take.
+    -- Comma-separated. Spaces and line breaks around a name are ignored, and case does not matter.
+    -- Empty asks whoever is online, the same as before. An ask already open on a listed name is dropped.
+    ASK_SKIP_CHARS        = "",
+    -- After the 3 minute ask window closes with no yes, a reserved high-level bot farms the item
+    -- with up to five bots who need the same item in the same zone. They shout once as well as the tell.
+    -- The helpers stay in Lower Jeuno and do not count toward MAX_ONLINE or MAP_CAP.
+    -- A real player's yes still wins. Off: the level-first path is unchanged. Not forced by FRESH_START.
+    -- Leave it false on Freetail.
+    SUBJOB_HELPERS        = false,
+    SUBJOB_HELPERS_ONLINE = 2, -- helpers kept online, 1 to 8. Not part of MAX_ONLINE or MAP_CAP
+    -- A subjob farm keeps the quest zone, where the bot already stands, and any other zone
+    -- whose on-foot walk fits the hop cap. A zone past that cap is not the walk (Pashhow at
+    -- night, while Valkurm's ghoul is down). Off: the old rank, which can pick that far drop.
+    -- Not forced by FRESH_START.
+    SUBJOB_ROUTE_FIX      = false,
     -- Beastmaster solo. false leaves parties, camps, and jug pets as they are.
     -- On: a BST main at 30 or higher, with the job unlocked, does not seek or join a bot party.
     -- It charms a tough mob and fights easier ones with it, and calls a jug when charm is unsafe.
@@ -383,6 +488,7 @@ xi.settings.bots =
     HAREM_HOME           = 'jeuno', -- Harem's home city. Idle members gather in Lower Jeuno. jeuno, bastok, sandoria, or windurst
     HAREM_NM             = false, -- Hunt the NM table, and ask a real player of that level in first. false keeps ordinary camps
     HUNT_HELP            = false, -- A hunt member answers a real player's say, shout, yell, or tell asking for help killing an NM. They party up, walk to the placeholders, and pass the NM drops. false leaves those lines as chat
+    HUNTHELP_FIX         = false, -- A mistyped NM still resolves (small edit, or initials of an NM in the asker's zone). A follow helper told to camp or to pull only X really pulls from the player's spot, within leash. Nothing in range is one line instead of "camp set here". false: exact names, and follow only walks along
     SAGE_BOTS            = false, -- Sages: a few level-75 helper cards (WHM, RDM, THF, PLD, BRD, NIN) who wear the PLAYER_LS_NAME pearl and stay online. In that shell or by tell, one answers a game question in a line, and up to two take a help request (an NM camp, a quest, a mission, an escort) through HUNT_HELP's flow. false: none flagged, none answers
     SAGE_BOTS_ONLINE     = 5, -- Sages kept online, 4 to 6. They do not count toward MAX_ONLINE, MAP_CAP, or the cohort caps
     CRAFTER_BOTS         = false, -- One master crafter per craft (woodworking through cooking), ordinary pool rows, standing in Lower Jeuno. A real player's shout there asking for an item gets one /tell, then a synth and a trade. false: none flagged, none answers. FRESH_START does not force this on
@@ -422,6 +528,15 @@ xi.settings.bots =
     -- false: a hop-cap deny holds the meet until that deny ends, and a missing ship pass holds it for MOVE_HOP_MINUTES.
     -- true also backs off a "no vendor" want for 6 hours. The test server turns this on.
     MEET_FIX               = false,
+    -- An unpartied level-18 bot hunts Even Match or easier on the way to its party meet,
+    -- and only a mob at or below its own level. Tough is not kept, including when
+    -- SAFE_SOLO_PICKS is off. A hop list in hand, HUNT on, and no party already in that zone.
+    -- It kneels under 70% HP, and under 50% MP when the job has an MP pool, and the pick
+    -- uses that same bar. It does not kneel while engaged. A death while that hunt is in
+    -- hand keeps the zone off that bot's meet route for 60 minutes, up to four zones. If no
+    -- walk remains, it waits out the soonest cooldown instead of travelling. A fight holds
+    -- the no-hop clock. Off: the meet walk owns the tick.
+    LVL18_FIX              = false,
     MOVE_TIE_SECONDS       = 60, -- Two routes this close, in seconds, are the same trip: take the one that spends less gil
     MOVE_DETOUR_MINUTES    = 2,  -- Extra minutes a registration may add to the current hop
     MOVE_HOP_MINUTES       = 30, -- A mission walk longer than this is not started. 0 is treated as 1

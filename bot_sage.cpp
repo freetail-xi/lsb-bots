@@ -132,7 +132,8 @@ auto firstNumber(const std::string& line) -> int
 // "Bastok 2-3", "mission 2 3" after the fold drops the dash.
 auto namesMission(const std::string& line) -> bool
 {
-    if (has(line, "mission") || has(line, "rank"))
+    // "(subjob)" is the item-walk label that used to be "(mission)". The fold drops the parentheses.
+    if (has(line, "mission") || has(line, "(subjob)") || word(line, "subjob") || has(line, "rank"))
     {
         return true;
     }
@@ -674,6 +675,13 @@ void noteSageChat(std::vector<Bot>& online)
             const auto what    = escort ? std::string("the escort") : mission ? std::string("the mission") : quest ? std::string("the quest") : std::string("that");
             // A tell may be answered by any free Sage. The one told speaks if nobody is free.
             auto offer = sageOffer(online, player, folded, sages, follow, what);
+            if (!offer.ask.empty())
+            {
+                reply(*first, player, shell, offer.ask);
+                ShowInfoFmt("bots: sage {} asks {} which nm ({})", first->name, player->getName(), offer.ask);
+                taken.insert(key);
+                continue;
+            }
             if (offer.taken && offer.lead != nullptr)
             {
                 const auto line = offer.invite ? fmt::format("I can help with {}, inviting you", offer.what) : fmt::format("I can help with {}, on my way", offer.what);

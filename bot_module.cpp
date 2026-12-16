@@ -6,6 +6,7 @@
 //
 
 #include "bots.h"
+#include "bot_arrived.h"
 #include "bot_ground.h"
 #include "bot_recruit.h"
 #include "bot_route.h"
@@ -1076,6 +1077,7 @@ class BotModule : public CPPModule
         bots::flagSages(pool_);
         bots::flagCrafters(pool_);
         bots::flagFillers(pool_);
+        bots::flagSubhelpers(pool_);
         if (bots::haremOn())
         {
             bots::flagHarem(pool_);
@@ -1274,7 +1276,7 @@ class BotModule : public CPPModule
             return false;
         }
 
-        if (it->citizen)
+        if (it->citizen || bots::subhelpBot(*it))
         {
             return false;
         }
@@ -1355,7 +1357,7 @@ class BotModule : public CPPModule
         if (it->entity()->PParty != nullptr && it->entity()->PParty != PChar->PParty)
         {
             // Synced on a call: stay. The server refuses the invite while the party and Level Sync are still there.
-            if (bots::fillerSyncedCall(*it))
+            if (bots::fillerSyncedCall(*it) || bots::subhelpBot(*it))
             {
                 return false;
             }
@@ -1385,7 +1387,7 @@ class BotModule : public CPPModule
         {
             return true;
         }
-        if (bots::sageBot(bot) || bots::crafterBot(bot) || bots::fillerBot(bot) || bots::pilotDecisionPending(bot))
+        if (bots::sageBot(bot) || bots::crafterBot(bot) || bots::fillerBot(bot) || bots::subhelpBot(bot) || bots::pilotDecisionPending(bot))
         {
             return true;
         }
@@ -1584,6 +1586,7 @@ class BotModule : public CPPModule
                           bots::fillerForget(bot.charId);
                           bots::forgetQuestLog(bot.charId);
                           bots::shardOnLogout(bot);
+                          bots::subjobOnLogout(bot);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -1620,6 +1623,8 @@ class BotModule : public CPPModule
         std::size_t crafterRows = 0;
         const bool  fillersOn   = bots::fillerBotsOn();
         std::size_t fillerRows  = 0;
+        const bool  subhelpsOn  = bots::subjobHelpersOn();
+        std::size_t subhelpRows = 0;
         for (const auto& entry : pool_)
         {
             if (sagesOn && entry.sage)
@@ -1635,6 +1640,11 @@ class BotModule : public CPPModule
             if (fillersOn && entry.filler)
             {
                 ++fillerRows;
+                continue;
+            }
+            if (subhelpsOn && entry.subhelp)
+            {
+                ++subhelpRows;
                 continue;
             }
             if (entry.cohort >= 2 && entry.cohort < rows.size() && !(entry.cohort == 4 && !bots::haremOn()))
@@ -1719,6 +1729,15 @@ class BotModule : public CPPModule
                 sideTarget_[0] += fillersHere;
             }
         }
+        std::size_t subhelpsHere = 0;
+        if (subhelpsOn)
+        {
+            subhelpsHere = static_cast<std::size_t>(std::ranges::count_if(online_, [](const bots::Bot& bot) { return bots::subhelpBot(bot); }));
+            if (wanted)
+            {
+                sideTarget_[0] += subhelpsHere;
+            }
+        }
         for (uint8 id = 1; id < rows.size(); ++id)
         {
             sideTarget_[id] = cohortGoal(id, rows[id]);
@@ -1772,7 +1791,7 @@ class BotModule : public CPPModule
             {
                 // A handoff just landed. Over the share, a free bot can wait.
                 const bool justArrived = bot.arrivedAt != timer::time_point{} && now - bot.arrivedAt < std::chrono::seconds(60);
-                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot) && !bots::crafterBot(bot) && !bots::fillerBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId);
+                return !justArrived && isFree(bot) && !releaseAfterZone_.contains(bot.charId) && !bots::sageBot(bot) && !bots::crafterBot(bot) && !bots::fillerBot(bot) && !bots::subhelpBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId);
             };
             auto it = online_.rend();
             for (uint8 id = 0; id < on.size() && it == online_.rend(); ++id)
@@ -1820,6 +1839,14 @@ class BotModule : public CPPModule
         {
             nextFillerLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
             loginFiller();
+        }
+
+        // Subjob helpers stay on beside the pool cap, in Lower Jeuno, the same way the fillers do.
+        if (subhelpsOn && wanted && subhelpsHere < std::min<std::size_t>(bots::subjobHelpersOnline(), subhelpRows) && now >= nextSubhelpLogin_ &&
+            (!bots::splitMode() || bots::zoneLocal(static_cast<xi::ZoneId>(245))))
+        {
+            nextSubhelpLogin_ = now + std::chrono::seconds(bots::settingOr<uint32>("bots.LOGIN_INTERVAL", 8));
+            loginSubhelp();
         }
 
         // OP: a piloted bot stays on while a real player is, like a Sage, so the pilot is not left with nobody to
@@ -1916,6 +1943,7 @@ class BotModule : public CPPModule
 
         // Before formParties and think, so a sync the server dropped is back before any band check.
         bots::fillerMaintain(online_, *packets_, now);
+        bots::subhelpMaintain(online_, *packets_, now);
 
         if (wanted && now >= nextGrouping_)
         {
@@ -2703,6 +2731,10 @@ class BotModule : public CPPModule
                 {
                     timed("filler", [&] { bots::fillerSupply(bot, lua, now); });
                 }
+                if (bots::subhelpBot(bot))
+                {
+                    timed("subhelp", [&] { bots::subhelpSupply(bot, lua, now); });
+                }
                 if (thinkThisTick(bot, PChar, nearZone))
                 {
                     const auto thinkStart = bots::tickprof::clock();
@@ -2739,6 +2771,8 @@ class BotModule : public CPPModule
                 }
             }
         }
+        // FAR_PROBE: after this tick's walks have asked the far slice, so a probe search does not take their turn.
+        bots::farProbeTick(now);
         bots::clearLootBots();
 
         // After this tick's enterZone, so a zone change just finished is visible to the hold check.
@@ -2793,6 +2827,7 @@ class BotModule : public CPPModule
                           bots::fillerForget(bot.charId);
                           bots::forgetQuestLog(bot.charId);
                           bots::shardOnLogout(bot);
+                          bots::subjobOnLogout(bot);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -2831,6 +2866,7 @@ class BotModule : public CPPModule
                           bots::fillerForget(bot.charId);
                           bots::forgetQuestLog(bot.charId);
                           bots::shardOnLogout(bot);
+                          bots::subjobOnLogout(bot);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -2890,6 +2926,20 @@ class BotModule : public CPPModule
             {
                 bots::placeAt(chosen.charId, *place);
                 ShowInfoFmt("bots: filler {} logs in at {}", chosen.name, zoneText(place->zone));
+                login(chosen);
+                return true;
+            }
+            bots::releaseBot(chosen.charId);
+            return false;
+        }
+
+        // A subjob helper stands in Lower Jeuno until a farm starts. Another map owns that zone: leave the claim.
+        if (chosen.subhelp && bots::subjobHelpersOn())
+        {
+            if (const auto place = bots::subhelpLoginPlace(online_))
+            {
+                bots::placeAt(chosen.charId, *place);
+                ShowInfoFmt("bots: subhelp {} logs in at {}", chosen.name, zoneText(place->zone));
                 login(chosen);
                 return true;
             }
@@ -3144,6 +3194,26 @@ class BotModule : public CPPModule
         }
     }
 
+    void loginSubhelp()
+    {
+        std::vector<const bots::PoolEntry*> order;
+        for (const auto& entry : pool_)
+        {
+            if (entry.subhelp && available(entry))
+            {
+                order.push_back(&entry);
+            }
+        }
+        std::ranges::sort(order, [](const bots::PoolEntry* a, const bots::PoolEntry* b) { return a->name < b->name; });
+        for (const auto* entry : order)
+        {
+            if (placeAndLogin(*entry))
+            {
+                return;
+            }
+        }
+    }
+
     void loginCrafter()
     {
         std::vector<const bots::PoolEntry*> order;
@@ -3331,6 +3401,7 @@ class BotModule : public CPPModule
         {
             if (!available(entry) || citizens.contains(entry.charId) || (entry.sage && bots::sageBotsOn()) ||
                 (entry.crafter != 0 && bots::crafterBotsOn()) || (entry.filler && bots::fillerBotsOn()) ||
+                (entry.subhelp && bots::subjobHelpersOn()) ||
                 (entry.cohort >= 2 && !(entry.cohort == 4 && !bots::haremOn())) || (bots::keyBotsOn() && entry.keyBot))
             {
                 continue;
@@ -3809,24 +3880,90 @@ class BotModule : public CPPModule
             }
 
             const bool full = PChar->PParty != nullptr && (PChar->PParty->IsFull() || PChar->PParty->members.size() >= 6);
+            const bool heading = bot->headingOut || bot->returnUntil != timer::time_point{};
+            const bool formingRow = !rec->atCamp && rec->campAvg == 0 && !heading;
+            const auto age = now - rec->since;
+            const bool recruitDue = formingRow && minutes > 0 && age >= std::chrono::minutes(minutes);
+            // The forming phase has its own stamp. A camp or a head-out clears it, so losing the camp
+            // starts FORM_CAMP_MIN again. The recruit row's `since` is the short-party timer only.
+            const auto nowSec = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+            bots::partytrip::FormStamp prior;
+            prior.forming = rec->formingSince != timer::time_point{};
+            if (prior.forming)
+            {
+                prior.sinceSec = std::chrono::duration_cast<std::chrono::seconds>(rec->formingSince.time_since_epoch()).count();
+            }
+            const auto next = bots::partytrip::stepFormingStamp(prior, formingRow, nowSec);
+            if (!next.forming)
+            {
+                rec->formingSince = {};
+                rec->formPick     = false;
+                rec->formTried    = false;
+            }
+            else if (!prior.forming)
+            {
+                rec->formingSince = now;
+            }
+            const auto formAgeSec = bots::partytrip::formingAgeSec(next, nowSec);
+            // PARTY_HOLDS_FORMING. Once the stamp is old, ask for one camp pick whether or not anyone
+            // is apart. The next pass disbands if that pick found no camp, including a full party.
+            bool formDue = false;
+            if (formingRow && bots::partyHoldsTripsOn() && bots::partyHoldsFormingOn())
+            {
+                bots::partytrip::FormClock clock;
+                clock.tripsOn      = true;
+                clock.formingOn    = true;
+                clock.forming      = true;
+                clock.realPlayer   = PChar->PParty != nullptr && (bot->withPlayer || bots::partyHasRealPlayer(PChar->PParty));
+                clock.remoteUnseen = PChar->PParty != nullptr && bots::missionRemoteUnseen(PChar, now);
+                clock.pickAsked    = rec->formPick || rec->formTried;
+                clock.ageSec       = formAgeSec;
+                clock.limitSec     = static_cast<std::int64_t>(bots::formCampMin()) * 60;
+                const auto act     = bots::partytrip::formingAct(clock);
+                if (act == bots::partytrip::FormAct::Pick)
+                {
+                    rec->formPick = true;
+                }
+                // Disband only after the pick has run (formTried), or when it has not run within a second
+                // FORM_CAMP_MIN, so a party is not broken up between the ask and the pick.
+                else if (act == bots::partytrip::FormAct::Disband && (rec->formTried || formAgeSec >= 2 * clock.limitSec))
+                {
+                    formDue = true;
+                }
+            }
             // The slot is held for a real player who was just invited. Bots refill once that wait ends.
-            if (full || bots::partySwapHolds(PChar->id, now))
+            // A full party still skips this pass unless the forming clock says it disbands.
+            if (bots::partySwapHolds(PChar->id, now) || (full && !formDue))
             {
                 continue;
             }
 
-            const bool heading = bot->headingOut || bot->returnUntil != timer::time_point{};
-            if (!rec->atCamp && rec->campAvg == 0 && !heading && minutes > 0 && now - rec->since >= std::chrono::minutes(minutes))
+            if (recruitDue || formDue)
             {
                 // A real player in this party, or its alliance, stays. Recruiting continues.
                 if (PChar->PParty != nullptr && (bot->withPlayer || bots::partyHasRealPlayer(PChar->PParty)))
                 {
                     bots::notePartyKeeps(PChar->PParty, "short");
                 }
-                else if (std::ranges::any_of(dueInvites_, [&](const DueInvite& due) { return due.charId == bot->charId && now < due.when; }) ||
+                // PARTY_HOLDS_FORMING: the camp pick already failed, so a healer filler on its way cannot
+                // give this party a camp. formDue disbands without waiting on fillerConsider.
+                else if (formDue ||
+                         std::ranges::any_of(dueInvites_, [&](const DueInvite& due) { return due.charId == bot->charId && now < due.when; }) ||
                          !bots::fillerConsider(*bot, *packets_, now, false, true))
                 {
-                    ShowInfoFmt("bots: {}'s party disbands: short for {} minutes", bot->name, minutes);
+                    if (formDue)
+                    {
+                        auto ageMin = formAgeSec / 60;
+                        if (ageMin < 0)
+                        {
+                            ageMin = 0;
+                        }
+                        ShowInfoFmt("bots: {}'s party disbands: no camp after {} minutes forming", bot->name, static_cast<uint32>(ageMin));
+                    }
+                    else
+                    {
+                        ShowInfoFmt("bots: {}'s party disbands: short for {} minutes", bot->name, minutes);
+                    }
                     bot->invites.clear();
                     bots::noteInvitesChanged();
                     if (PChar->PParty != nullptr)
@@ -3836,6 +3973,11 @@ class BotModule : public CPPModule
                     bots::endRecruit(PChar->id, now);
                     continue;
                 }
+            }
+            // A full party does not invite. The forming clock is the only reason it reached here.
+            if (full)
+            {
+                continue;
             }
 
             if (now < rec->nextInvite || !bot->invites.empty() || PChar->loc.zone == nullptr || PChar->isDead() || PChar->status != xi::Status::Normal || inCutscene(*bot))
@@ -3878,7 +4020,7 @@ class BotModule : public CPPModule
                 const bool poolErrand = (bots::botCohort(candidate) == 0 || bots::haremErrandFree(candidate)) && (candidate.mission || candidate.hourglass || candidate.bag);
                 if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || poolErrand ||
                     bots::bstSoloer(PCand) ||
-                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) || bots::crafterBot(candidate) || bots::fillerBot(candidate) ||
+                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) || bots::crafterBot(candidate) || bots::fillerBot(candidate) || bots::subhelpBot(candidate) || bots::subhelpTaken(candidate.charId) || bots::subhelpWindowOpen(candidate.charId) ||
                     bots::partySwapSkips(candidate.charId, PChar->id, now) || bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
@@ -4222,6 +4364,36 @@ class BotModule : public CPPModule
                               });
             }
 
+            // ARRIVED_CAMP_CAP: after a head-out arrival (not an alliance refill, not a real player's party),
+            // a replacement has to be in that zone, or on a walk inside the hop cap when parties walk.
+            // MOVE_PARTY off warps, so the hop cap is not applied, and a same-zone candidate does not ask it.
+            if (bots::arrivedCampCapOn() && rec->atCamp && !rec->farm && rec->campAvg > 0 && PChar->PParty != nullptr &&
+                !bots::partyHasRealPlayer(PChar->PParty))
+            {
+                const bool onFoot = bots::movePartyOn();
+                const auto reaches = [&](const bots::Bot* one) -> bool
+                {
+                    if (one == nullptr)
+                    {
+                        return false;
+                    }
+                    const auto* PCand = one->entity();
+                    if (PCand == nullptr || PCand->loc.zone == nullptr)
+                    {
+                        return false;
+                    }
+                    const bool sameZone = PCand->getZone() == rec->zone;
+                    if (sameZone || !onFoot)
+                    {
+                        return bots::arrived::inviteOk(true, true, sameZone, onFoot, false);
+                    }
+                    const int hops = bots::recruitFootHops(rec->zone, PCand->getZone(), bots::ngStandY(PCand));
+                    return bots::arrived::inviteOk(true, true, false, true, hops >= 0);
+                };
+                std::erase_if(same, [&](const bots::Bot* one) { return !reaches(one); });
+                std::erase_if(far, [&](const bots::Bot* one) { return !reaches(one); });
+            }
+
             // A band of 10 or higher that is not at its gathering spot or camp does not invite from where it is standing.
             // A party with a real player still fills. A farm or an errand is left on its spot, and still invites.
             // Walking out or back, or a Harem hunt leading: holdPartyToBand leaves those alone, so they keep inviting too.
@@ -4471,7 +4643,7 @@ class BotModule : public CPPModule
             const uint8 side = bots::botCohort(bot);
             // Same as eligible: a Famiglia (or Keystone, or Yamato) bot on an errand can still start the party.
             const bool poolErrand = (side == 0 || bots::haremErrandFree(bot)) && (bot.mission || bot.hourglass || bot.bag); // S415 R52c HAREM_ERRANDS
-            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || bots::crafterBot(bot) || bots::fillerBot(bot) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || bots::crafterBot(bot) || bots::fillerBot(bot) || bots::subhelpBot(bot) || bots::subhelpTaken(bot.charId) || bots::subhelpWindowOpen(bot.charId) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
@@ -5031,7 +5203,7 @@ class BotModule : public CPPModule
                                                     [&](const auto& bot)
                                                     {
                                                         auto* PChar = bot.entity();
-                                                        return PChar != nullptr && !bot.citizen && !bots::crafterBot(bot) && !bots::fillerBot(bot) && !bot.withPlayer && bots::botCohort(bot) == 0 &&
+                                                        return PChar != nullptr && !bot.citizen && !bots::crafterBot(bot) && !bots::fillerBot(bot) && !bots::subhelpBot(bot) && !bot.withPlayer && bots::botCohort(bot) == 0 &&
                                                                PChar->getZone() == zone && !leveling(PChar->GetMLevel());
                                                     });
             if (static_cast<uint32>(here) >= wantedPerZone)
@@ -5093,7 +5265,7 @@ class BotModule : public CPPModule
             for (auto& bot : online_)
             {
                 auto* PChar = bot.entity();
-                if (isFree(bot) && !bot.mission && !bot.citizen && !bots::crafterBot(bot) && !bots::fillerBot(bot) && bots::botCohort(bot) == 0 && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
+                if (isFree(bot) && !bot.mission && !bot.citizen && !bots::crafterBot(bot) && !bots::fillerBot(bot) && !bots::subhelpBot(bot) && bots::botCohort(bot) == 0 && !inCutscene(bot) && !leveling(PChar->GetMLevel()) && PChar->loc.zone != nullptr && PChar->status == xi::Status::Normal && !zones.contains(PChar->getZone()) &&
                     (best == nullptr || gap(PChar->GetMLevel()) < gap(best->entity()->GetMLevel())))
                 {
                     best = &bot;
@@ -5187,7 +5359,7 @@ class BotModule : public CPPModule
 
         // Citizens, Yamato, and Famiglia stay up. Those two cohorts have no spare roster, so a session logout would leave the group short.
         const auto roster  = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) || bots::crafterBot(bot) || bots::fillerBot(bot) || bots::pilotNamed(bot.name) || bots::shellLeader(bot.charId) ? std::optional<uint32>{} : sessionMinutes();
+        const auto minutes = bot.citizen || bots::cohortStaysUp(roster) || bots::sageBot(bot) || bots::crafterBot(bot) || bots::fillerBot(bot) || bots::subhelpBot(bot) || bots::pilotNamed(bot.name) || bots::shellLeader(bot.charId) ? std::optional<uint32>{} : sessionMinutes();
         if (minutes)
         {
             bot.sessionEnds = timer::now() + std::chrono::minutes(*minutes);
@@ -5587,6 +5759,7 @@ class BotModule : public CPPModule
         bots::noteLastSeen(bot);
         // The character is still here. A shard on it has to leave before the entity is dropped.
         bots::shardOnLogout(bot);
+        bots::subjobOnLogout(bot);
         // Destroy first, while the session still names this map, so the destructor's party reload lands here.
         // Then retarget the row. A delete would cascade accounts_parties before the other map can reload it.
         bot.session->PChar.reset();
@@ -5906,6 +6079,7 @@ class BotModule : public CPPModule
         bots::clearHopDeny(bot.charId);
         bots::pilotOnLogout(bot.charId);
         bots::shardOnLogout(bot);
+        bots::subjobOnLogout(bot);
         bots::crafterForget(bot); // Grok merge fix round (Claude #7): a no-op when logout() already did it
         bots::forgetQuestLog(bot.charId); // Grok merge fix round (Claude #9): the next login is a fresh baseline
         if (bot.citizen)
@@ -6235,7 +6409,7 @@ class BotModule : public CPPModule
         for (auto& bot : online_)
         {
             const auto roster = bot.jpBot ? static_cast<uint8>(2) : bot.windyBot ? static_cast<uint8>(3) : bot.haremBot ? static_cast<uint8>(4) : static_cast<uint8>(0);
-            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !bots::crafterBot(bot) && !bots::fillerBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
+            if (isFree(bot) && !leaving(bot) && !bot.citizen && !bots::cohortStaysUp(roster) && !bots::sageBot(bot) && !bots::crafterBot(bot) && !bots::fillerBot(bot) && !bots::subhelpBot(bot) && !bots::pilotNamed(bot.name) && !bots::shellLeader(bot.charId) && !inCutscene(bot) && !bots::bazaarSitting(bot, bot.entity()))
             {
                 free.push_back(&bot);
             }
@@ -6335,6 +6509,7 @@ class BotModule : public CPPModule
     timer::time_point             nextSageLogin_{}; // SG
     timer::time_point             nextCrafterLogin_{};
     timer::time_point             nextFillerLogin_{};
+    timer::time_point             nextSubhelpLogin_{};
     timer::time_point             nextPilotLogin_{}; // OP
     timer::time_point             nextLeaderLogin_{}; // SG shell leaders
     timer::time_point             nextLogout_{};

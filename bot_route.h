@@ -184,4 +184,7 @@ auto partyRouteOn(const CCharEntity* PChar, timer::time_point tick) -> bool;
 // One step toward the dock. True means the caller must not end the event yet.
 auto routeRideHold(CCharEntity* PChar, timer::time_point tick) -> bool;
 
+// FAR_PROBE. One Meriphataud mesh search a tick, after that tick's walks have asked the far slice. Off: returns at once.
+void farProbeTick(timer::time_point tick);
+
 } // namespace bots

@@ -484,10 +484,23 @@ auto markAt(const uint32 dbId) -> std::optional<std::size_t>
     return std::nullopt;
 }
 
+auto optionalCampHidden(const camps::Spot& spot) -> bool
+{
+    if (campsGusgenOn() || spot.row >= camps::kCamps.size())
+    {
+        return false;
+    }
+    return camps::optionalRow(camps::kCamps[spot.row]);
+}
+
 auto overlapsBand(const uint16 zone, const uint8 lo, const uint8 hi) -> bool
 {
     for (const auto& row : camps::kCamps)
     {
+        if (camps::optionalRow(row) && !campsGusgenOn())
+        {
+            continue;
+        }
         if (row.zone == zone && row.lo <= hi && lo <= row.hi)
         {
             return true;
@@ -1160,6 +1173,10 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
         }
         for (const auto& spot : campBuiltSpots())
         {
+            if (optionalCampHidden(spot))
+            {
+                continue;
+            }
             if (!all && spot.zone != filter)
             {
                 continue;
@@ -1221,7 +1238,7 @@ auto botCampLines(const std::string& charName, const uint16 zone, const float x,
         }
         for (const auto& spot : campBuiltSpots())
         {
-            if (spot.zone == zone)
+            if (spot.zone == zone && !optionalCampHidden(spot))
             {
                 consider(lineFromBuilt(spot, op, zone, x, y, z));
             }

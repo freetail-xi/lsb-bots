@@ -754,6 +754,31 @@ auto afFactIndex(const ms::Fact* fact) -> uint16
     return 0xFFFF;
 }
 
+void settleAfGroup(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    if (!bot.afGrouped || PChar == nullptr)
+    {
+        return;
+    }
+    const bool listed   = PChar->PParty != nullptr && PChar->PParty->members.size() >= 2;
+    const bool mateAway = !listed && partyMateAccounted(PChar, tick);
+    if (!listed && !mateAway)
+    {
+        bot.afGrouped = false;
+        return;
+    }
+    if (!listed)
+    {
+        return;
+    }
+    const auto  job  = static_cast<uint8>(PChar->GetMJob());
+    const auto* meta = questMeta(job);
+    if (meta == nullptr || !questParty(PChar, meta->log, meta->quest))
+    {
+        bot.afGrouped = false;
+    }
+}
+
 auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
 {
     if (PChar == nullptr)

@@ -14,10 +14,13 @@
 // The camp pickers ask avoidLeft (bot_ai.cpp CampAvoid), so the next pick is another camp.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <utility>
 
@@ -552,6 +555,347 @@ inline auto nextOpenSpot(const StuckSpots& stuck, const std::uint32_t leader, co
         }
     }
     return best;
+}
+
+// CAMP_POINT_SHARED_BAN (default false). One map for every leader: a camp point rounded to 15 yalms, how many
+// "can't reach" notes it has, which leaders sent them, and when a ban ends. Three different leaders ban it for 24 h.
+// Not kept across a restart. The lookup is one hash of (zone, cell).
+
+inline constexpr std::int64_t kCampBanMs         = 24LL * 60 * 60 * 1000;
+inline constexpr int          kCampBanLeaders    = 3;
+inline constexpr int          kCampBanPruneEvery = 64;
+
+struct CampPointKey
+{
+    std::uint16_t zone{};
+    std::int32_t  x{};
+    std::int32_t  z{};
+
+    auto operator==(const CampPointKey& other) const -> bool
+    {
+        return zone == other.zone && x == other.x && z == other.z;
+    }
+};
+
+struct CampPointKeyHash
+{
+    auto operator()(const CampPointKey& key) const noexcept -> std::size_t
+    {
+        std::size_t h = key.zone;
+        h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(key.x)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(key.z)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+inline auto campPointCell(const float v) -> std::int32_t
+{
+    return static_cast<std::int32_t>(std::lround(static_cast<double>(v) / 15.0));
+}
+
+inline auto campPointKeyOf(const std::uint16_t zone, const float x, const float z) -> CampPointKey
+{
+    return CampPointKey{ zone, campPointCell(x), campPointCell(z) };
+}
+
+enum class CampBanNote : std::uint8_t
+{
+    Noted = 0,
+    Banned,
+    Held,
+};
+
+struct CampBanRow
+{
+    std::unordered_set<std::uint32_t> leaders;
+    int                               fails{};
+    std::int64_t                      banUntil{};
+    std::int64_t                      lastMs{};
+};
+
+struct CampBanBook
+{
+    std::unordered_map<CampPointKey, CampBanRow, CampPointKeyHash> rows;
+    int                                                            notes{};
+};
+
+inline auto campPointBanned(const CampBanBook& book, const std::uint16_t zone, const float x, const float z, const std::int64_t nowMs) -> bool
+{
+    const auto it = book.rows.find(campPointKeyOf(zone, x, z));
+    if (it == book.rows.end())
+    {
+        return false;
+    }
+    return it->second.banUntil != 0 && nowMs < it->second.banUntil;
+}
+
+inline auto noteCampPointFail(CampBanBook& book, const std::uint16_t zone, const float x, const float z, const std::uint32_t leader,
+                              const std::int64_t nowMs) -> CampBanNote
+{
+    auto& row = book.rows[campPointKeyOf(zone, x, z)];
+    if (row.banUntil != 0 && nowMs >= row.banUntil)
+    {
+        row = {};
+    }
+    CampBanNote result = CampBanNote::Noted;
+    if (row.banUntil != 0 && nowMs < row.banUntil)
+    {
+        result = CampBanNote::Held;
+    }
+    else
+    {
+        // Leaders from a previous day do not count toward the next ban.
+        if (row.banUntil == 0 && row.lastMs > 0 && nowMs - row.lastMs > kCampBanMs)
+        {
+            row.leaders.clear();
+            row.fails = 0;
+        }
+        ++row.fails;
+        row.leaders.insert(leader);
+        row.lastMs = nowMs;
+        if (static_cast<int>(row.leaders.size()) >= kCampBanLeaders)
+        {
+            row.banUntil = nowMs + kCampBanMs;
+            result       = CampBanNote::Banned;
+        }
+    }
+    ++book.notes;
+    if (book.notes >= kCampBanPruneEvery)
+    {
+        book.notes = 0;
+        if (book.rows.size() > 2048)
+        {
+            std::erase_if(book.rows, [&](const auto& item) {
+                const auto& held    = item.second;
+                const bool  expired = held.banUntil != 0 && nowMs >= held.banUntil;
+                const bool  stale   = held.banUntil == 0 && nowMs - held.lastMs > kCampBanMs;
+                return expired || stale;
+            });
+        }
+    }
+    return result;
+}
+
+inline auto sharedCampBans() -> CampBanBook&
+{
+    static CampBanBook book;
+    return book;
+}
+
+// UJPATH. Failures of head-outs that started in one city. Two inside 30 minutes stop the far-camp fallback.
+inline constexpr std::int64_t kTownWalkWindowMs = 30 * 60 * 1000;
+inline constexpr int          kTownWalkFails    = 2;
+
+struct TownWalk
+{
+    std::uint16_t town{};
+    int           fails{};
+    std::int64_t  lastMs{};
+};
+
+// True when this failure is the second (or later) from `town` inside the window. Town 0 is not a city start.
+inline auto noteTownWalkFail(TownWalk& row, const std::uint16_t town, const std::int64_t nowMs) -> bool
+{
+    if (town == 0)
+    {
+        return false;
+    }
+    const bool same = row.town == town && row.lastMs > 0 && nowMs >= row.lastMs && nowMs - row.lastMs <= kTownWalkWindowMs;
+    if (!same)
+    {
+        row.town   = town;
+        row.fails  = 1;
+        row.lastMs = nowMs;
+        return false;
+    }
+    ++row.fails;
+    row.lastMs = nowMs;
+    return row.fails >= kTownWalkFails;
+}
+
+enum class TownWalkChoice : std::uint8_t
+{
+    Keep = 0,
+    Near,
+    Disband,
+};
+
+// stop: the counter above tripped. nearFits: a camp the head-out can still reach (current level, or one band down).
+inline auto townWalkChoice(const bool stop, const bool nearFits) -> TownWalkChoice
+{
+    if (!stop)
+    {
+        return TownWalkChoice::Keep;
+    }
+    if (nearFits)
+    {
+        return TownWalkChoice::Near;
+    }
+    return TownWalkChoice::Disband;
+}
+
+// The level one band below the rows that cover `level`. bandLo is their lowest lo. 0: no such band.
+inline auto townWalkDownLevel(const int level, const int bandLo) -> int
+{
+    if (bandLo <= 1 || bandLo > level)
+    {
+        return 0;
+    }
+    return bandLo - 1;
+}
+
+// One leader's town head-out. start is the city it left from; startedMs is when. An arrival clears the
+// row. A failed end leaves both, so a note that runs after the end still sees the town, and the next
+// failure from that town can be the second. The next head-out overwrites start.
+struct TownHeadRow
+{
+    std::uint16_t start{};
+    std::int64_t  startedMs{};
+    TownWalk      walk{};
+};
+
+inline void clearTownHead(TownHeadRow& row)
+{
+    row = {};
+}
+
+inline void resetTownHeadOnArrive(TownHeadRow& row)
+{
+    row.start     = 0;
+    row.startedMs = 0;
+    row.walk      = {};
+}
+
+// Drops the town and keeps the failure count. A failed end does not call this: doing so before the
+// note made the note see town 0. A head-out that does not start in a city, and an aborted walk, do.
+inline void clearTownHeadStart(TownHeadRow& row)
+{
+    row.start     = 0;
+    row.startedMs = 0;
+}
+
+// A failed head-out. The start stays until a later note or the next head-out. Clearing it here is what
+// made the note see town 0 and leave the counter at 1.
+inline void endTownHeadFailed(TownHeadRow& row)
+{
+    static_cast<void>(row);
+}
+
+// A cap is an arrival only when this walk did not fail and the party reached the camp. A cap that
+// runs out on the road used to count as an arrival and wipe the town counter.
+inline auto headOutCapArrived(const bool walkFailed, const bool arrived) -> bool
+{
+    return !walkFailed && arrived;
+}
+
+// An in-zone spot walk does not count, and neither does a failure after the head-out's own cap.
+inline auto townFailInWindow(const bool headOutWalk, const std::uint16_t start, const std::int64_t startedMs, const std::int64_t nowMs,
+                             const std::int64_t capMs) -> bool
+{
+    if (!headOutWalk || start == 0 || startedMs <= 0 || nowMs < startedMs)
+    {
+        return false;
+    }
+    return nowMs - startedMs <= capMs;
+}
+
+// Count this head-out failure. Does not clear start: the caller that stops the walk still needs the town.
+inline auto noteTownHeadFail(TownHeadRow& row, const bool headOutWalk, const std::int64_t nowMs, const std::int64_t capMs) -> bool
+{
+    if (!townFailInWindow(headOutWalk, row.start, row.startedMs, nowMs, capMs))
+    {
+        return false;
+    }
+    return noteTownWalkFail(row.walk, row.start, nowMs);
+}
+
+// Far camps from one town, shared by every leader. Fixed slots: a new town replaces the oldest when the table is full.
+inline constexpr int kTownFarSlots = 8;
+
+struct TownFarSlot
+{
+    std::uint16_t zone{};
+    std::int64_t  untilMs{};
+};
+
+struct TownFarTable
+{
+    TownFarSlot slot[kTownFarSlots]{};
+
+    void arm(const std::uint16_t zone, const std::int64_t untilMs)
+    {
+        if (zone == 0)
+        {
+            return;
+        }
+        int free   = -1;
+        int oldest = 0;
+        for (int i = 0; i < kTownFarSlots; ++i)
+        {
+            if (slot[i].zone == zone)
+            {
+                slot[i].untilMs = untilMs;
+                return;
+            }
+            if (slot[i].zone == 0 && free < 0)
+            {
+                free = i;
+            }
+            if (slot[i].untilMs < slot[oldest].untilMs)
+            {
+                oldest = i;
+            }
+        }
+        int at = oldest;
+        if (free >= 0)
+        {
+            at = free;
+        }
+        slot[at].zone    = zone;
+        slot[at].untilMs = untilMs;
+    }
+
+    auto cooling(const std::uint16_t zone, const std::int64_t nowMs) const -> bool
+    {
+        if (zone == 0)
+        {
+            return false;
+        }
+        for (const auto& one : slot)
+        {
+            if (one.zone == zone && nowMs < one.untilMs)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+enum class TownCoolPick : std::uint8_t
+{
+    Far = 0, // the far fallback is allowed
+    Near,    // only a camp inside the head-out
+    Wait,    // nothing inside the head-out: do not leave
+};
+
+inline auto townCoolPick(const bool fixOn, const bool cooling, const bool nearFits) -> TownCoolPick
+{
+    if (!fixOn || !cooling)
+    {
+        return TownCoolPick::Far;
+    }
+    if (nearFits)
+    {
+        return TownCoolPick::Near;
+    }
+    return TownCoolPick::Wait;
+}
+
+// A foot road inside the head-out. No road (hops < 0) is not a near camp.
+inline auto townCoolKeeps(const int hops) -> bool
+{
+    return hops >= 0 && fitsHeadOut(hops);
 }
 
 } // namespace bots::campreach

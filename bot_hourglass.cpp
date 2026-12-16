@@ -663,6 +663,30 @@ auto onHourglass(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool
     {
         return false;
     }
+    // PARTY_HOLDS_TRIPS. A camp party does not start or keep an hourglass errand.
+    if (partyCampBlocksTrip(bot, PChar, withRealPlayer, partytrip::Kind::Errand, tick))
+    {
+        const bool zoning = PChar->status == xi::Status::Disappear || PChar->requestedZoneChange;
+        if (zoning && bot.hourglass)
+        {
+            return true;
+        }
+        // A cutscene or a battlefield keeps an errand already set. It does not start one.
+        const bool scene = PChar->PBattlefield != nullptr || PChar->isInEvent();
+        if (!scene)
+        {
+            if (bot.hourglass)
+            {
+                logPartyCampDrop(bot, "hourglass");
+                release(bot);
+            }
+            return false;
+        }
+        if (!bot.hourglass)
+        {
+            return false;
+        }
+    }
 
     // The duty stays asleep until six of this cohort are at 75. A member below that does not start an errand.
     // ENDGAME_WAKE off skips this, and the checks below are the ones that already existed.

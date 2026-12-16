@@ -2934,7 +2934,7 @@ auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
     // A level-75 Sage or an endgame shell's leader keeps its job: Bokuza went RNG 75 -> RDM 1 after a help and
     // would have stopped being a Sage at the next start.
     // Under 75 (FRESH_START) both still climb the card's job ladder.
-    if (sageFull(bot) || crafterBot(bot) || fillerBot(bot) || (shellLeader(bot.charId) && PChar->GetMLevel() >= 75))
+    if (sageFull(bot) || crafterBot(bot) || fillerBot(bot) || subhelpBot(bot) || (shellLeader(bot.charId) && PChar->GetMLevel() >= 75))
     {
         return false;
     }
@@ -3140,7 +3140,7 @@ void reviewJob(Bot& bot)
     {
         return;
     }
-    if (crafterBot(bot) || fillerBot(bot))
+    if (crafterBot(bot) || fillerBot(bot) || subhelpBot(bot))
     {
         bot.jobSeenLogin = true;
         return;

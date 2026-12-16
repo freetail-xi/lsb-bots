@@ -701,6 +701,10 @@ auto highCamp(const int level) -> bool
         {
             continue;
         }
+        if (camps::optionalRow(row) && !campsGusgenOn())
+        {
+            continue;
+        }
         if (level >= static_cast<int>(row.lo) && level <= static_cast<int>(row.hi) && !afterEra(row.zone))
         {
             return true;
@@ -709,16 +713,37 @@ auto highCamp(const int level) -> bool
     return false;
 }
 
+// SUBJOB_LEVEL_FIRST sent this bot to level. The subjob step stays on the ladder. The walk clears the
+// flag at the solo level, or once the item is in the bag, and the step is current again on the next tick.
+// A party keeps the step: the solo refusal does not apply.
+auto subjobYielding(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (bot.subjobYieldItem == 0 || PChar == nullptr || PChar->PParty != nullptr || !subjobLevelFirstOn())
+    {
+        return false;
+    }
+    if (static_cast<int>(PChar->GetMLevel()) >= static_cast<int>(subjobSoloLevel()))
+    {
+        return false;
+    }
+    return true;
+}
+
 auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const bool steer) -> uint8
 {
     if (!steer)
     {
         for (std::size_t i = 0; i < bot.goals.size(); ++i)
         {
-            if (!stepDone(PChar, bot.goals[i]))
+            if (stepDone(PChar, bot.goals[i]))
             {
-                return static_cast<uint8>(i);
+                continue;
             }
+            if (bot.goals[i].kind == GoalKind::Subjob && subjobYielding(bot, PChar))
+            {
+                continue;
+            }
+            return static_cast<uint8>(i);
         }
         return 0xFF;
     }
@@ -826,6 +851,10 @@ auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, cons
                 blockStep(bot, step, "not progressing", tick + std::chrono::hours(1));
                 continue;
             }
+        }
+        if (step.kind == GoalKind::Subjob && subjobYielding(bot, PChar))
+        {
+            continue;
         }
         return static_cast<uint8>(i);
     }
@@ -1048,6 +1077,15 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     const int gateLevel = gateLive ? static_cast<int>(bot.gateNeed) : static_cast<int>(bot.afGateNeed);
     if (steer && questGroupsOn() && (gateLive || afGateLive) && !bot.goalLeveling && PChar->PParty == nullptr &&
         static_cast<int>(PChar->GetMLevel()) < gateLevel)
+    {
+        bot.goalLeveling     = true;
+        bot.goalJob          = static_cast<uint8>(PChar->GetMJob());
+        const auto soloBelow = settingOr<uint32>("bots.SOLO_BELOW", 10);
+        bot.goalSeek         = soloBelow > 0 && static_cast<uint32>(PChar->GetMLevel()) >= soloBelow;
+    }
+    // The subjob step was skipped. If the next step is not already a level goal, camp and seek anyway
+    // until the solo level. A party is not yielding, so this does not pull a grouped bot off the quest.
+    if (subjobYielding(bot, PChar) && !bot.goalLeveling)
     {
         bot.goalLeveling     = true;
         bot.goalJob          = static_cast<uint8>(PChar->GetMJob());

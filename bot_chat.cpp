@@ -3681,6 +3681,35 @@ auto confirmNote(const std::string& note, Bot& bot) -> std::string
 // Orders from one line: a bot given more than one does them in turn, and answers once with all of them in mind.
 void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard)
 {
+    const auto honest = huntFollowGate(plans, heard);
+    const auto placed = takeFollowCampPlaced();
+    if (honest.has_value())
+    {
+        if (placed != 0)
+        {
+            undoPlacedFollowCamp(placed);
+        }
+        Bot* who = nullptr;
+        for (const auto& plan : plans)
+        {
+            if (plan.bot != nullptr && !plan.quiet)
+            {
+                who = plan.bot;
+                break;
+            }
+        }
+        if (who == nullptr && !plans.empty())
+        {
+            who = plans.front().bot;
+        }
+        if (who != nullptr && !honest->empty())
+        {
+            partySay(*who, *honest);
+            ShowInfoFmt("bots: {} tells the party {}", who->name, *honest);
+        }
+        return;
+    }
+
     std::map<Bot*, std::string> notes;
     std::vector<Bot*>           answering;
     for (const auto& plan : plans)
@@ -3751,6 +3780,10 @@ void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard)
                     else
                     {
                         canned = "nothing to pull right now";
+                    }
+                    if (placed != 0)
+                    {
+                        undoPlacedFollowCamp(placed);
                     }
                     who = plan.bot;
                     break;
@@ -3827,6 +3860,27 @@ void carryOut(const std::vector<OrderPlan>& plans, const Heard& heard)
         }
         ask(*bot, heard, false, notes[bot]);
         partners[heard.from] = { bot->charId, timer::now() };
+    }
+
+    // The gate already placed or removed the follow camp. A Camp or Pull order left here
+    // would run setCamp or setPuller next, and a leader in another zone would replace it.
+    if (placed != 0)
+    {
+        for (const auto& plan : plans)
+        {
+            if (plan.bot == nullptr)
+            {
+                continue;
+            }
+            if (plan.bot->order && (plan.bot->order->kind == OrderKind::Camp || plan.bot->order->kind == OrderKind::Pull))
+            {
+                plan.bot->order.reset();
+            }
+            std::erase_if(plan.bot->queued, [](const Order& order)
+                          {
+                              return order.kind == OrderKind::Camp || order.kind == OrderKind::Pull;
+                          });
+        }
     }
 }
 
@@ -4061,7 +4115,7 @@ void chatter(std::vector<Bot>& online, const std::set<std::string>& botNames, co
                                : fmt::format("Start a conversation in party chat about {}.", topics[which]));
         }
         // A level-75 Sage is not looking for a party; it answers the Waypoint shell instead.
-        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && !crafterBot(bot) && !fillerBot(bot) && PChar->GetMLevel() >= 10 && bot.helpMob == 0 && !huntHelpActive(bot.charId))
+        else if (PChar->PParty == nullptr && shoutMinutes > 0 && tick >= bot.nextChatter && !sageFull(bot) && !crafterBot(bot) && !fillerBot(bot) && !subhelpBot(bot) && !subhelpTaken(bot.charId) && PChar->GetMLevel() >= 10 && bot.helpMob == 0 && !huntHelpActive(bot.charId))
         {
             bot.nextChatter = tick + jitter(shoutMinutes);
 
@@ -4460,6 +4514,17 @@ void tell(const Bot& bot, const std::string& to, const std::string& text)
 {
     std::lock_guard lock(shared.mutex);
     shared.replies.push_back({ bot.charId, MESSAGE_TELL, to, text, timer::now() });
+}
+
+// A fixed /shout. say() logs it. The model shout cap does not apply.
+void shoutFixed(const Bot& bot, const std::string& text)
+{
+    if (text.empty())
+    {
+        return;
+    }
+    std::lock_guard lock(shared.mutex);
+    shared.replies.push_back({ bot.charId, MESSAGE_SHOUT, {}, text, timer::now(), false, true });
 }
 
 auto linkshellSay(const Bot& bot, const std::string& text) -> bool

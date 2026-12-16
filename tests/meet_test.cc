@@ -251,6 +251,29 @@ int main()
         check(size && newest && oldest && kept && expired && under.size() == 1, "10 vendor cap", "evict the oldest down to the cap; keep the newest");
     }
 
+    // A fight returns before meetWatch. Fight time does not count. The wait before it does,
+    // and the quiet minute after a five-minute fight still reaches ten.
+    {
+        bots::MeetHopClock clock;
+        bots::meetClockStart(clock, 1'000);
+        const bool early = !bots::meetNoHopDue(clock, 1'000 + 9 * 60, false);
+        bots::meetHopHold(clock, 1'000 + 9 * 60);
+        bots::meetHopHold(clock, 1'000 + 14 * 60);
+        const bool held  = !bots::meetNoHopDue(clock, 1'000 + 14 * 60, false);
+        const bool later = bots::meetNoHopDue(clock, 1'000 + 15 * 60, false);
+        bots::MeetHopClock idle;
+        bots::meetHopHold(idle, 1'000);
+        const bool stopped = idle.since == 0 && idle.queued == 0 && idle.held == 0;
+
+        bots::MeetHopClock queue;
+        bots::meetClockStart(queue, 1'000);
+        const bool started = !bots::meetQueueDue(queue, 1'000, true);
+        bots::meetHopHold(queue, 1'000 + 2 * 60);
+        bots::meetHopHold(queue, 1'000 + 4 * 60);
+        const bool queued = !bots::meetQueueDue(queue, 1'000 + 4 * 60, true);
+        check(early && held && later && stopped && started && queued, "11 fight holds the clock", "fight time is paused; the queue wait is too");
+    }
+
     if (gFailed != 0)
     {
         std::cout << gFailed << " failed, " << gPassed << " passed\n";

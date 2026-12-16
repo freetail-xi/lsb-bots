@@ -225,6 +225,76 @@ auto main() -> int
     check(!apartOnly({ true, false, false, false, false, true }, true), "R18: a full party is not apart-only (throttled as before)");
     check(!apartOnly({ false, false, false, false, false, true }, true), "R18: switch off is never apart-only");
 
+    // APART_HOLD_CAP: (a) leaderOdd, (b) no recruit row, (c) returnUntil. Held before the cap, released after it.
+    // Nothing changes with the switch off.
+    {
+        const std::int64_t cap = kLeaderWalksCapMs;
+        check(leaderOddAct(false, true, cap + kMin, true, false) == LeaderOddAct::Hold, "a off: leaderOdd holds with no time limit");
+        check(leaderOddAct(true, true, cap - 1, true, false) == LeaderOddAct::Hold, "a on: held before the cap");
+        check(leaderOddAct(true, true, cap, true, false) == LeaderOddAct::Hand, "a on: after the cap, hand the lead to the group");
+        check(leaderOddAct(true, true, cap, true, true) == LeaderOddAct::Hand, "a on: an eligible heir who is a real player, in the group's zone");
+        check(leaderOddAct(true, true, cap, false, true) == LeaderOddAct::Hold, "a on: a real player off the group is not handed the lead and the bot does not leave");
+        check(leaderOddAct(true, true, cap, false, false) == LeaderOddAct::Leave, "a on: after the cap, nobody to lead, the leader leaves");
+        check(leaderOddAct(true, false, cap, true, false) == LeaderOddAct::Hold, "a: the leader is not the odd one out");
+        check(leaderOddStep(true, true, cap, false, false) == OddStep::Leave, "inline leave: no eligible heir and no real player");
+        check(leaderOddStep(true, true, cap, true, false) == OddStep::Hand, "inline hand: an eligible heir");
+        check(leaderOddStep(true, true, cap, false, true) == OddStep::Hold, "inline: a real player in another zone is neither handed the lead nor left");
+        check(!heirEligible({ true, false, false, true }), "a dead member is not an heir");
+        check(!heirEligible({ true, true, true, true }), "a zoning member is not an heir");
+        check(!heirEligible({ true, true, false, false }), "a member in another zone is not an heir");
+        check(!heirEligible({ false, true, false, true }), "a member with no zone is not an heir");
+        check(heirEligible({ true, true, false, true }), "alive, not zoning, in the group's zone: an heir");
+
+        check(!noRowDropDue(false, false, false, cap), "b off: no recruit row does not run the drop check");
+        check(!noRowDropDue(true, false, false, cap - 1), "b on: held before the cap");
+        check(noRowDropDue(true, false, false, cap), "b on: no recruit row and no pull past the cap");
+        check(!noRowDropDue(true, true, false, cap), "b on: a recruit row is not this rule");
+        check(!noRowDropDue(true, false, true, cap), "b on: a pull is not this rule");
+
+        check(returnUntilHold(false, true, true, cap) == ReturnHold::Block, "c off: returnUntil returns at once");
+        check(returnUntilHold(true, true, true, cap - 1) == ReturnHold::Block, "c on: held before the cap");
+        check(returnUntilHold(true, true, true, cap) == ReturnHold::Clear, "c on: idle past the cap, clear it");
+        check(returnUntilHold(true, true, false, cap) == ReturnHold::Block, "c on: a party with a pull is not idle");
+        check(returnUntilHold(true, false, true, cap) == ReturnHold::Open, "c: returnUntil is not set");
+
+        const std::int64_t t0    = 1'700'000'000'000;
+        const std::int64_t until = t0 + 25 * kMin;
+        check(!returnWalkIdle(true, true, false, false), "c: a pull is not idle");
+        check(!returnWalkIdle(true, false, true, false), "c: route progress is not idle");
+        check(!returnWalkIdle(true, false, false, true), "c: a chained or extended walk is not idle");
+        check(returnWalkIdle(true, false, false, false), "c: no pull and no progress is idle");
+        check(!returnWalkIdle(false, false, false, false), "c: returnUntil unset is not an idle walk");
+
+        auto stamp = stepReturnStamp({ t0, until }, true, until, t0 + cap, true);
+        check(returnHeldMs(stamp, t0 + cap) == cap, "c: one walk's idle time reaches the cap");
+        check(returnUntilHold(true, true, true, returnHeldMs(stamp, t0 + cap)) == ReturnHold::Clear, "c: that idle walk clears");
+        stamp = stepReturnStamp(stamp, false, until, t0 + cap + kMin, true);
+        check(stamp.sinceMs == 0, "c: returnUntil unset erases the stamp");
+        const std::int64_t next = until + 40 * kMin;
+        stamp = stepReturnStamp({ t0, until }, true, next, t0 + 40 * kMin, true);
+        check(stamp.sinceMs == t0 + 40 * kMin && stamp.armedUntilMs == next, "c: a new deadline re-arms");
+        check(returnHeldMs(stamp, t0 + 40 * kMin) == 0, "c: the next head-out is not already past the cap");
+        stamp = stepReturnStamp(stamp, true, next, t0 + 40 * kMin + cap, false);
+        check(stamp.sinceMs == 0, "c: route progress clears the idle stamp");
+
+        Episode episode;
+        auto     now = t0;
+        for (int sec = 0; sec <= 5 * 60; ++sec)
+        {
+            episode = stepEpisode(episode, true, now);
+            now += 1000;
+        }
+        check(episodeAgeMs(episode, now - 1000) >= 5 * kMin - 1000, "episode: five minutes apart, ticks a second apart, counts");
+        episode = stepEpisode(episode, false, now);
+        check(episodeAgeMs(episode, now) == 0, "episode: back with the group, the clock is gone");
+        episode = stepEpisode(episode, true, now + 1000);
+        check(episodeAgeMs(episode, now + 1000) == 0, "episode: apart again starts from the second episode");
+        episode = stepEpisode(episode, true, now + 1000 + 10 * 1000);
+        check(episodeAgeMs(episode, now + 1000 + 10 * 1000) == 0, "episode: a gap of more than a few seconds starts over");
+        episode = stepEpisode(episode, true, now + 1000 + 11 * 1000);
+        check(episodeAgeMs(episode, now + 1000 + 11 * 1000) == 1000, "episode: ticks a second apart keep the new episode");
+    }
+
     // ---- R18 (1, 4): an unlisted (zoning) member holds the party by its party row ----
     check(unlistedHolds(false, 1, 1), "unlisted, party row is this party: holds");
     check(!unlistedHolds(false, 0, 1), "item 4: zoning with no party row does not hold (charZoning alone is not enough)");
