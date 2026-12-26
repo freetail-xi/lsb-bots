@@ -8,6 +8,7 @@
 #include "bots.h"
 
 #include "bot_crafter.h"
+#include "bot_npc_reach.h"
 #include "bot_route.h"
 
 #include "common/database.h"
@@ -168,6 +169,10 @@ std::unordered_map<uint32, OweLive>                       gOweLive;
 
 auto spotPos(const uint8 craft) -> position_t
 {
+    if (const auto moved = npcReachFixOn() ? npcreach::crafterSpot(craft) : std::nullopt)
+    {
+        return position_t{ moved->x, moved->y, moved->z, 0, moved->rot };
+    }
     const auto& row = kSpot[craft];
     return position_t{ row.x, row.y, row.z, 0, row.rot };
 }
@@ -2127,7 +2132,7 @@ auto takeShout(std::vector<Bot>& online, const std::string& from, const std::str
         for (auto& bot : online)
         {
             const auto have = gCraftOf.find(bot.charId);
-            if (crafterBot(bot) && have != gCraftOf.end() && have->second == static_cast<uint8>(craft) && bot.entity() != nullptr)
+            if (crafterBot(bot) && have != gCraftOf.end() && have->second == static_cast<uint8>(craft) && bot.entity() != nullptr && !kazhamRideBusy(bot.charId))
             {
                 return &bot;
             }

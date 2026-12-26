@@ -351,7 +351,7 @@ int main()
         check(!healerHuntUseful(r36f, 99), "R42b a real healer: no hunt");
     }
 
-    // S415 R44: a real player's party follows the composition cap (owner's Valkurm party, 2026-12-06: Pokes THF15 with
+    // S415 R44: a real player's party follows the composition cap (owner's Valkurm party, 2026-12-06: Alder THF15 with
     // Amore WAR15, Beryl WAR16, Violet THF16, Zahza WAR15, Kokotori BLM12; no healer; pulled lv15-19 Hill_Lizards).
     // The live pullLevels for 6 here (PULL_CLOCK_V2 fullOk): over from realPlayerExempt, conTop from the tier, conRaise
     // false when exempt. levelOf is the lowest member's level for a real player's party.
@@ -369,12 +369,12 @@ int main()
                                              !exempt);
         };
         constexpr std::uint8_t kTHF = 6;
-        const auto pokes = compOf({ { kTHF, 15 }, { kWAR, 15 }, { kWAR, 16 }, { kTHF, 16 }, { kWAR, 15 }, { kBLM, 12 } });
-        check(!pokes.healer && !realPlayerExempt(pokes, true, false), "R44 owner's party (no healer): not exempt");
-        const auto capped = live(pokes, false, 12, 15);
+        const auto noHealerParty = compOf({ { kTHF, 15 }, { kWAR, 15 }, { kWAR, 16 }, { kTHF, 16 }, { kWAR, 15 }, { kBLM, 12 } });
+        check(!noHealerParty.healer && !realPlayerExempt(noHealerParty, true, false), "R44 owner's party (no healer): not exempt");
+        const auto capped = live(noHealerParty, false, 12, 15);
         check(maxPullLevel(capped) == 15 && capped.healerCapped, "R44 owner's party: avg+0 window, pulls up to lv15 (lizards 16-19 refused)");
-        const auto waived = live(pokes, true, 12, 15);
-        check(realPlayerExempt(pokes, true, true) && maxPullLevel(waived) > 15, "R44 'pull anyway': the cap is off (pre-R44 exempt window)");
+        const auto waived = live(noHealerParty, true, 12, 15);
+        check(realPlayerExempt(noHealerParty, true, true) && maxPullLevel(waived) > 15, "R44 'pull anyway': the cap is off (pre-R44 exempt window)");
         check(maxPullLevel(waived) <= 15 + bots::pullcap::kBandOver, "R44 'pull anyway': still under the camp band (conRaise false)");
         // An asked-for mob is pulled at any level (unpullable's level test).
         const int lizard19 = 19 - capped.level;
@@ -412,27 +412,27 @@ int main()
         check(healAsk("heal up?") == HealAsk::None && healAsk("/heal please, anyone") == HealAsk::None && healAsk("need to rest?") == HealAsk::None,
               "R44b words: Rest phrases are not about a healer");
         check(healAsk("nice pull") == HealAsk::None && healAsk("secure the camp?") == HealAsk::None, "R44 words: none (whole words only)");
-        check(healAnswerDue(pokes, HealAsk::Heal) && healAnswerDue(pokes, HealAsk::Healer), "R44 no healer: any healing ask is answered");
+        check(healAnswerDue(noHealerParty, HealAsk::Heal) && healAnswerDue(noHealerParty, HealAsk::Healer), "R44 no healer: any healing ask is answered");
         check(!healAnswerDue(lowRdm, HealAsk::Heal) && healAnswerDue(lowRdm, HealAsk::Healer), "R44 low healer: only a healer question (not 'cure me')");
-        check(!healAnswerDue(whm, HealAsk::Healer) && !healAnswerDue(pokes, HealAsk::None), "R44 real healer / no words: no answer");
+        check(!healAnswerDue(whm, HealAsk::Healer) && !healAnswerDue(noHealerParty, HealAsk::None), "R44 real healer / no words: no answer");
         // R44b: the reply from who leads and what will run.
         check(healReplyFor(HealFacts{ true, true, 5, true, false }) == HealReply::Hunt, "R44b reply: bot leads, seat free: hunt");
         check(healReplyFor(HealFacts{ true, true, 6, true, false }) == HealReply::Swap, "R44b reply: bot leads, full: swap offer");
         check(healReplyFor(HealFacts{ true, true, 5, false, false }) == HealReply::NoneNear, "R44b reply: hunt useless: none in range");
         check(healReplyFor(HealFacts{ false, false, 3, true, false }) == HealReply::Invite && healReplyFor(HealFacts{ true, false, 5, true, false }) == HealReply::Invite,
               "R44b reply: a player leads / no recruit row: invite");
-        check(healReplyText(HealReply::Hunt, pokes, false) == "No healer yet - I'll look for one.", "R44 reply text: the owner's line");
-        check(healReplyText(HealReply::Swap, pokes, false).find("say 'swap for a healer'") != std::string::npos, "R44b swap text names the phrase");
+        check(healReplyText(HealReply::Hunt, noHealerParty, false) == "No healer yet - I'll look for one.", "R44 reply text: the owner's line");
+        check(healReplyText(HealReply::Swap, noHealerParty, false).find("say 'swap for a healer'") != std::string::npos, "R44b swap text names the phrase");
         check(healReplyText(HealReply::NoneNear, lowRdm, false).find("no better healer in range") != std::string::npos, "R44b none-near text");
-        check(healReplyText(HealReply::Invite, pokes, false).find("keeping pulls easy") != std::string::npos &&
-                  healReplyText(HealReply::Invite, pokes, true).find("keeping pulls easy") == std::string::npos,
+        check(healReplyText(HealReply::Invite, noHealerParty, false).find("keeping pulls easy") != std::string::npos &&
+                  healReplyText(HealReply::Invite, noHealerParty, true).find("keeping pulls easy") == std::string::npos,
               "R44b waived: no 'keeping pulls easy'");
         check(healerBandTop(15, 12, 16, 3) == 18 && healerBandTop(12, 10, 10, 2) == 14 && healerBandTop(10, 255, 0, 3) == 13, "R44b band top (formParties' rule)");
         // R44b: "swap for a healer".
         check(asksHealerSwap("ok swap for a healer") && !asksHealerSwap("swap places") && !asksHealerSwap("healer"), "R44b swap phrase");
         {
             constexpr std::uint8_t kTHFj = 6;
-            // Pokes (player), Amore WAR15 leads, Beryl WAR16, Violet THF16 pulls, Zahza WAR15, Kokotori BLM12.
+            // Alder (player), Amore WAR15 leads, Beryl WAR16, Violet THF16 pulls, Zahza WAR15, Kokotori BLM12.
             const std::vector<SwapCand> m{ { kTHFj, 15, false, false, false }, { kWAR, 15, true, true, false }, { kWAR, 16, true, false, false },
                                            { kTHFj, 16, true, false, true },  { kWAR, 15, true, false, false }, { kBLM, 12, true, false, false } };
             check(swapLeaver(m) == 5, "R44b swap: Kokotori BLM12 steps out (lowest; not the player, leader or puller)");
@@ -468,7 +468,7 @@ int main()
                   clockOfferText(false).find("pull anyway") == std::string::npos,
               "R44b Offer line: capped names 'pull anyway'");
         check(clockMoveText("valkurm dunes") == "Nothing we can pull safely here - heading to valkurm dunes.", "R44b move line");
-        check(capToldText(pokes) == "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.", "R44 cap line");
+        check(capToldText(noHealerParty) == "No healer here, so I'm keeping pulls easy. Say 'pull anyway' or invite a WHM/RDM.", "R44 cap line");
     }
 
     // ---- S415 R47c: the short cap's lowHealerOnly: 4 here with only a low healer and a melee tank pulls at avg + 0 ----

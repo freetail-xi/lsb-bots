@@ -59,6 +59,31 @@ inline auto stallDue(const bool armed, const bool resets, const std::uint32_t el
     return elapsed >= fallbackSeconds;
 }
 
+// Hop 0 is where a new plan starts and where the plan just dropped often stalled, so the hop index
+// alone keeps the old start. The leg changes on a new hop, a new plan, and a fallback.
+inline auto stallClockHolds(const bool on, const std::size_t clockHop, const std::uint32_t clockLeg, const std::size_t hop, const std::uint32_t leg) -> bool
+{
+    return on && clockHop == hop && clockLeg == leg;
+}
+
+// A chocobo or outpost whose walk gave up. The plan drop bumps the stall leg and the next
+// plan starts at hop 0, so offering that same kind again restarts the walk every tick.
+// Each kind has its own hold: a chocobo the bot could not reach does not hide the outpost.
+enum class MenuService : std::uint8_t
+{
+    Chocobo,
+    Outpost,
+};
+
+inline constexpr auto offerMenuService(const MenuService kind, const bool chocoboHeld, const bool outpostHeld) -> bool
+{
+    if (kind == MenuService::Chocobo)
+    {
+        return !chocoboHeld;
+    }
+    return !outpostHeld;
+}
+
 // One "stalled at <line>" line per stand. The next tick of the same stall stays quiet.
 inline auto stallLog(const bool due, const bool alreadyLogged) -> bool
 {
@@ -516,6 +541,59 @@ inline constexpr auto viaPassedAt(const float stop) -> bool
     return stop + kPathStopSlack < kViaDone;
 }
 
+// HOMEPOINT_FIX. The via is the nearest mesh point to a spot beside the walk's middle, and that can be a piece of mesh cut
+// off from the floor: a fenced corner, a stone, a ledge. A path to it from under 5 yalms gets it as a straight last step, so the
+// bot walks on through the fence and has no way back (41.5.96: Lower Jeuno, Upper Jeuno, Windurst Woods, each 51-55% along
+// its walk and 6-9 yalms beside it). From such a piece the search toward the goal gives no path, or a partial one ending
+// close by: 0 to 9.5 yalms on the logged ones.
+inline constexpr float kViaCutNear = 12.0f;
+
+inline constexpr auto viaCutOff(const bool found, const bool partial, const float viaToEnd) -> bool
+{
+    return !found || (partial && viaToEnd <= kViaCutNear);
+}
+
+// viaFor plans a new via for a new goal, or when the walk has none yet (0,0). A dropped via keeps its place, so a goal that
+// creeps along (a leader walking) does not search and log it again.
+inline constexpr auto viaReplans(const float goalShift, const float viaX, const float viaZ) -> bool
+{
+    return goalShift > 8.0f || (viaX == 0.0f && viaZ == 0.0f);
+}
+
+// HOMEPOINT_FIX, at a login in a city. reachesCrystal: a path from the saved spot gets to a home point of the zone. gap: from the
+// saved spot to the nearest end of the paths from the crystals to it (-1: none). Moved only when no crystal can be reached
+// and that end is beside it: under kLoginOnFloor the spot is on the floor, past kLoginMoveMax it is another part of the city.
+inline constexpr float kLoginOnFloor = 1.0f;
+inline constexpr float kLoginMoveMax = 30.0f;
+
+inline constexpr auto loginSpotMoves(const bool reachesCrystal, const float gap) -> bool
+{
+    return !reachesCrystal && gap > kLoginOnFloor && gap <= kLoginMoveMax;
+}
+
+// One crystal's path to a cut-off saved spot: how far from the spot it ends, and whether that end walks back to the
+// crystal. An end that does not is a one-way pit, so the next crystal's is taken instead.
+struct LoginSpot
+{
+    float gap{ -1.0f };
+    bool  back{};
+};
+
+// The nearest usable end, or -1: the bot stays where it is.
+inline auto loginSpotPick(const std::vector<LoginSpot>& spots) -> int
+{
+    int best = -1;
+    for (int i = 0; i < static_cast<int>(spots.size()); ++i)
+    {
+        const auto& spot = spots[static_cast<std::size_t>(i)];
+        if (spot.back && loginSpotMoves(false, spot.gap) && (best < 0 || spot.gap < spots[static_cast<std::size_t>(best)].gap))
+        {
+            best = i;
+        }
+    }
+    return best;
+}
+
 // WALKS2 fix round (C): the dead line's crossing (bot_route.cpp deadLineCross) is only for a bot that walked to the end
 // of what the mesh allows toward the line. A stall anywhere else in the zone (a fight at the landing, a far search still
 // waiting on the budget, a snag by the entrance) is handled as before the round. Evidence, any one of:
@@ -551,6 +629,86 @@ inline constexpr auto deadEndReached(const DeadEndFacts& f) -> bool
         return true;
     }
     return f.guardStuck && f.gained >= kDeadEndGain;
+}
+
+// FARM_WALK_FIX. Party labels arm as they do in stallArms. A farm label arms only while the switch is on.
+inline auto walkStallArms(const bool farmFix, const std::string_view label, const std::uint32_t fallbackSeconds) -> bool
+{
+    if (stallArms(label, fallbackSeconds))
+    {
+        return true;
+    }
+    if (!farmFix || fallbackSeconds == 0)
+    {
+        return false;
+    }
+    return label == "farm";
+}
+
+// Within 5 of a snapped line is not arrival. Party walks already. A farm walk joins them with the switch on.
+inline auto walkStallLine(const bool farmFix, const bool lineStand, const std::string_view label) -> bool
+{
+    if (!lineStand)
+    {
+        return false;
+    }
+    if (partyWalkLabel(label))
+    {
+        return true;
+    }
+    return farmFix && label == "farm";
+}
+
+// The joined plan started here and the bot has not left that spot. Konschtat's z302 join sits in the
+// z304 dead-end pocket: a shuffle there is not progress toward the line.
+inline auto farmJoinPocket(const bool farmFix, const bool farm, const bool joined, const float fromStartFlat) -> bool
+{
+    if (!farmFix || !farm || !joined)
+    {
+        return false;
+    }
+    return fromStartFlat >= 0.0f && fromStartFlat <= kDeadEndNear;
+}
+
+// In that pocket only closing on the line resets the clock. Otherwise the party rule, walkedOn included.
+inline auto walkStallResets(const bool pocket, const bool lineStand, const bool withinFive, const bool gained, const bool walked) -> bool
+{
+    if (pocket)
+    {
+        return gained;
+    }
+    return stallResets(lineStand, withinFive, gained, walked);
+}
+
+// "farmstall: <line> in <zone>". One line per failure, for the census.
+inline auto farmStallLine(const std::string_view line, const std::string_view zone) -> std::string
+{
+    std::string out = "farmstall: ";
+    out.append(line);
+    out.append(" in ");
+    out.append(zone);
+    return out;
+}
+
+// Another line once, then the walk fails. None: the switch is off, or this is not a farm walk.
+enum class FarmStallDone : std::uint8_t
+{
+    None = 0,
+    Retry,
+    Fail,
+};
+
+inline auto farmStallDone(const bool farmFix, const bool farm, const bool due, const bool retried, const bool otherLine) -> FarmStallDone
+{
+    if (!farmFix || !farm || !due)
+    {
+        return FarmStallDone::None;
+    }
+    if (!retried && otherLine)
+    {
+        return FarmStallDone::Retry;
+    }
+    return FarmStallDone::Fail;
 }
 
 // The crossing's travel() was refused (a zone-loop hold, a priced bazaar): the walk waits and tries again on the next
@@ -645,8 +803,13 @@ inline auto noStandSkipCross(const bool fixOn, const bool hasStand, const float 
 // FAR_PROBE. Logging only: why a far partial dies where it dies. No walk reads these.
 // One clock hour is nowMs / kFarProbeHourMs (a restart logs again; the set is per process).
 inline constexpr std::int64_t kFarProbeHourMs = 3'600'000;
-// Meriphataud Mountains. The probe table's zone. Jugner (z2w2) is a later row, not this one.
+// Meriphataud Mountains, Jugner Forest and Rolanberry Fields. Each row runs only on a map that has that zone.
 inline constexpr std::uint16_t kFarProbeMeriph = 119;
+inline constexpr std::uint16_t kFarProbeJugner = 104;
+// ROADPEN round 2: Rolanberry Fields, the central high-ground pocket far walks to z326 / z324 / z320 die on (41.5.94).
+inline constexpr std::uint16_t kFarProbeRolanberry = 110;
+inline constexpr std::uint8_t  kFarProbePointMax = 5;
+inline constexpr std::uint8_t  kFarProbeHopMax   = 4;
 
 inline constexpr auto farProbeRuns(const bool settingOn) -> bool
 {
@@ -670,6 +833,52 @@ inline constexpr auto farProbeHourDue(const std::int64_t lastHour, const bool ha
         return true;
     }
     return farProbeHour(nowMs) != lastHour;
+}
+
+// "no mesh" once per probe row per clock hour. The probe restarts when none of the local
+// rows had a mesh, because that hour is not consumed. One last-row stamp then differs from
+// the row being checked, so two empty zones alternate the line every tick. The mask keeps
+// each row quiet for the rest of the hour. A new hour, or a cleared block, drops the bits.
+struct FarProbeMeshNotes
+{
+    bool          on{};
+    std::int64_t  hour{};
+    std::uint32_t mask{};
+};
+
+inline constexpr auto farProbeMeshBit(const int set) -> std::uint32_t
+{
+    if (set < 0 || set >= 32)
+    {
+        return 0;
+    }
+    return std::uint32_t{ 1 } << static_cast<unsigned>(set);
+}
+
+// A set that does not fit the mask is treated as already noted, so it cannot log every tick.
+inline constexpr auto farProbeMeshNoted(const std::uint32_t mask, const int set) -> bool
+{
+    const auto bit = farProbeMeshBit(set);
+    if (bit == 0)
+    {
+        return true;
+    }
+    return (mask & bit) != 0;
+}
+
+inline constexpr auto farProbeMeshNote(const std::uint32_t mask, const int set) -> std::uint32_t
+{
+    return mask | farProbeMeshBit(set);
+}
+
+inline constexpr auto farProbeMeshCurrent(const FarProbeMeshNotes& notes, const std::int64_t nowMs) -> FarProbeMeshNotes
+{
+    const auto hour = farProbeHour(nowMs);
+    if (!notes.on || notes.hour != hour)
+    {
+        return FarProbeMeshNotes{ true, hour, 0 };
+    }
+    return notes;
 }
 
 // Nearest 10 yalms. Halves go away from zero (-15 -> -20, 15 -> 20). A non-finite value is 0.
@@ -719,14 +928,14 @@ struct FarProbeHop
     std::uint8_t to;
 };
 
-// points and hops are fixed at 4 so a later zone (Jugner z2w2) is another row, not a new type.
+// One row per zone. Points hold five and hops four: Meriphataud uses four of each, Jugner five points.
 struct FarProbeSet
 {
     std::uint16_t zone;
     const char*   zoneName;
     const char*   lineTag;
-    FarProbePoint points[4];
-    FarProbeHop   hops[4];
+    FarProbePoint points[kFarProbePointMax];
+    FarProbeHop   hops[kFarProbeHopMax];
     std::uint8_t  pointCount;
     std::uint8_t  hopCount;
 };
@@ -752,7 +961,156 @@ inline constexpr FarProbeSet kFarProbeSets[] = {
         .pointCount = 4,
         .hopCount   = 4,
     },
+    // Arrivals in Jugner, the high ground the ravine walk used to die on, and the z2w2 stand.
+    // Each hop asks whether that approach reaches the stand. The stand is the snapped mesh point, not the trigger centre.
+    {
+        .zone      = kFarProbeJugner,
+        .zoneName  = "Jugner Forest",
+        .lineTag   = "z2w2",
+        .points    = {
+            { "z020", 341.844f, -5.005f, 15.117f, false },
+            { "z2u2", -583.857f, -9.344f, -441.110f, false },
+            { "z022", -536.152f, 1.163f, 336.587f, false },
+            { "high", 477.4f, -38.5f, 319.7f, false },
+            { "stand", 591.9f, -7.6f, 560.1f, false },
+        },
+        .hops = {
+            { 0, 4 },
+            { 1, 4 },
+            { 2, 4 },
+            { 3, 4 },
+        },
+        .pointCount = 5,
+        .hopCount   = 4,
+    },
+    // ROADPEN round 2 (41.5.94). Chained partials to z326 (Lower Jeuno) and z324 end on the high ground at "pocket"
+    // (64.0,-53.3,-1.4; 70 above the z326 line); a z320 (Pashhow) walk from the Jeuno landing ends its link at "low" and
+    // the plain walk then stalls at "east" (162.8,-31.9,10.1). a: pocket -> entry (the last link's start): full means the
+    // pocket is a search dead end, not a mesh island. b: entry -> z326 aim. c: east -> low. d: pocket -> z326 aim (the
+    // baseline: partial, ends flat ~666). Logging only, read by the next via-row job.
+    {
+        .zone      = kFarProbeRolanberry,
+        .zoneName  = "Rolanberry Fields",
+        .lineTag   = "z326",
+        .points    = {
+            { "pocket", 64.0f, -53.3f, -1.4f, false },
+            { "entry", 28.6f, -29.7f, -18.3f, false },
+            { "east", 162.8f, -31.9f, 10.1f, false },
+            { "low", 193.6f, 0.2f, 25.9f, false },
+            { "aim", 0.0f, 0.0f, 0.0f, true },
+        },
+        .hops = {
+            { 0, 1 },
+            { 1, 4 },
+            { 2, 3 },
+            { 0, 4 },
+        },
+        .pointCount = 5,
+        .hopCount   = 4,
+    },
 };
+
+// LINESTAND, FAR_PROBE. "stuck going to <what> in <zone> at x,y,z" names the walk's target, not the bot. This line
+// is written beside it and names the bot: where it stands, where the walk began, and how it was moving.
+// HOMEPOINT, FAR_PROBE: one raw navmesh search made at the give-up. LSB calls a path that ends within 5 yalms of the
+// target whole, so "short" says how near it really gets.
+struct StuckPath
+{
+    bool          found{};
+    bool          partial{};
+    FarProbePoint end{};
+};
+
+// What the walk's own line cannot say: "query path" covers a partial path that ends at the bot's own feet.
+// CPathFind ends a leg once its last point is inside the stop distance (+0.2). A partial leg is then asked for again,
+// so the bot has a path, is "following" it and takes no step: Peggy on the Guide Stone in Lower Jeuno, 41.5.96.
+struct StuckProbe
+{
+    bool      ran{};
+    float     stop{};   // the stop distance the walk asked its path for
+    float     window{}; // yalms moved in the last stuck window, flat
+    int       speed{};
+    int       animation{};
+    bool      event{};
+    StuckPath ahead{}; // bot -> target
+    StuckPath back{};  // target -> bot
+};
+
+struct StuckAt
+{
+    FarProbePoint bot{};
+    FarProbePoint target{};
+    FarProbePoint start{};
+    std::string   path;       // the last path query's result: path (whole or partial), no path; none yet: none
+    bool          following{}; // a path was still in hand at the give-up
+    bool          engaged{};
+    StuckProbe    probe{};
+};
+
+inline auto stuckGap(const FarProbePoint& a, const FarProbePoint& b) -> float
+{
+    return std::hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+// The path ahead is partial and ends inside the stop distance: FollowPath finishes it without a step.
+inline auto stuckNoStep(const StuckAt& at) -> bool
+{
+    return at.probe.ran && at.probe.ahead.found && at.probe.ahead.partial && stuckGap(at.bot, at.probe.ahead.end) <= at.probe.stop + 0.2f;
+}
+
+// " ahead partial end x,y,z off <bot to end> short <end to target> back ... off <target to end> short <end to bot> ..."
+inline auto stuckProbePart(const StuckAt& at) -> std::string
+{
+    if (!at.probe.ran)
+    {
+        return {};
+    }
+    const auto leg = [](const char* label, const StuckPath& path, const FarProbePoint& from, const FarProbePoint& to) -> std::string
+    {
+        if (!path.found)
+        {
+            return std::string(" ") + label + " none";
+        }
+        char buf[160];
+        (void)std::snprintf(buf, sizeof(buf), " %s %s end %.1f,%.1f,%.1f off %.1f short %.1f", label, path.partial ? "partial" : "whole",
+                            static_cast<double>(path.end.x), static_cast<double>(path.end.y), static_cast<double>(path.end.z),
+                            static_cast<double>(stuckGap(from, path.end)), static_cast<double>(stuckGap(path.end, to)));
+        return buf;
+    };
+    char tail[128];
+    (void)std::snprintf(tail, sizeof(tail), " stop %.1f nostep %s window %.1f speed %d anim %d event %s", static_cast<double>(at.probe.stop),
+                        stuckNoStep(at) ? "yes" : "no", static_cast<double>(at.probe.window), at.probe.speed, at.probe.animation,
+                        at.probe.event ? "yes" : "no");
+    return leg("ahead", at.probe.ahead, at.bot, at.target) + leg("back", at.probe.back, at.target, at.bot) + tail;
+}
+
+// flat and dy are the bot's to the target. began is the walk's start to the target. moved is start to bot, flat.
+inline auto stuckAtLine(const std::string_view name, const std::string_view what, const std::string_view zone, const StuckAt& at) -> std::string
+{
+    const auto flat = [](const FarProbePoint& a, const FarProbePoint& b) -> double
+    {
+        return std::hypot(static_cast<double>(a.x) - b.x, static_cast<double>(a.z) - b.z);
+    };
+    char buf[320];
+    (void)std::snprintf(buf, sizeof(buf), " pos %.1f,%.1f,%.1f target %.1f,%.1f,%.1f flat %.1f dy %.1f start %.1f,%.1f,%.1f began %.1f moved %.1f",
+                        static_cast<double>(at.bot.x), static_cast<double>(at.bot.y), static_cast<double>(at.bot.z), static_cast<double>(at.target.x),
+                        static_cast<double>(at.target.y), static_cast<double>(at.target.z), flat(at.bot, at.target),
+                        static_cast<double>(at.bot.y) - at.target.y, static_cast<double>(at.start.x), static_cast<double>(at.start.y),
+                        static_cast<double>(at.start.z), flat(at.start, at.target), flat(at.start, at.bot));
+    std::string out = "bots: stuckat ";
+    out.append(name);
+    out.append(" (");
+    out.append(what);
+    out.append(") in ");
+    out.append(zone);
+    out.append(buf);
+    out.append(" query ");
+    out.append(at.path.empty() ? "none" : at.path);
+    out.append(at.following ? " following yes" : " following no");
+    out.append(at.engaged ? " engaged yes" : " engaged no");
+    out.append(stuckProbePart(at));
+    return out;
+}
 
 inline constexpr auto farProbeZoneCount() -> std::size_t
 {
@@ -761,7 +1119,7 @@ inline constexpr auto farProbeZoneCount() -> std::size_t
 
 inline constexpr auto farProbeHopsInRange(const FarProbeSet& set) -> bool
 {
-    if (set.pointCount == 0 || set.pointCount > 4 || set.hopCount > 4)
+    if (set.pointCount == 0 || set.pointCount > kFarProbePointMax || set.hopCount > kFarProbeHopMax)
     {
         return false;
     }
@@ -775,8 +1133,11 @@ inline constexpr auto farProbeHopsInRange(const FarProbeSet& set) -> bool
     return true;
 }
 
-static_assert(farProbeZoneCount() >= 1);
+static_assert(farProbeZoneCount() == 3);
+static_assert(farProbeZoneCount() <= 32);
 static_assert(farProbeHopsInRange(kFarProbeSets[0]));
+static_assert(farProbeHopsInRange(kFarProbeSets[1]));
+static_assert(farProbeHopsInRange(kFarProbeSets[2]));
 
 inline auto farProbeForZone(const std::uint16_t zone) -> const FarProbeSet*
 {
@@ -792,7 +1153,7 @@ inline auto farProbeForZone(const std::uint16_t zone) -> const FarProbeSet*
 
 inline auto farProbePointAt(const FarProbeSet& set, const std::uint8_t index) -> const FarProbePoint*
 {
-    if (index >= set.pointCount || index >= 4)
+    if (index >= set.pointCount || index >= kFarProbePointMax)
     {
         return nullptr;
     }
@@ -801,7 +1162,7 @@ inline auto farProbePointAt(const FarProbeSet& set, const std::uint8_t index) ->
 
 inline auto farProbeHopAt(const FarProbeSet& set, const std::uint8_t index) -> const FarProbeHop*
 {
-    if (index >= set.hopCount || index >= 4)
+    if (index >= set.hopCount || index >= kFarProbeHopMax)
     {
         return nullptr;
     }

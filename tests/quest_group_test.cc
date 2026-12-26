@@ -1,6 +1,7 @@
 // S415 R52: errand trip caps, quest gates and groups, the Area stand, the errand death guard. Not part of the xi_map build.
 // g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/quest_group_test.cc -o /tmp/quest_group_test && /tmp/quest_group_test
 
+#include "bot_npc_reach.h"
 #include "bot_quest_group.h"
 
 #include <cmath>
@@ -101,15 +102,15 @@ int main()
     }
 
     // ---- (3b) NMs by level, not con ----
-    check(qg::bossFightRefused(true, false, false, 1, false, 12, 16), "Warchief Vatgit lv 16, solo lv 12: refused");
-    check(!qg::bossFightRefused(true, false, false, 1, false, 18, 16), "solo lv 18 vs lv 16 NM: taken (whatever its con says)");
-    check(qg::bossFightRefused(true, false, false, 1, false, 17, 16), "solo lv 17 vs lv 16: refused (solo needs +2)");
-    check(!qg::bossFightRefused(true, false, false, 2, false, 13, 16), "party of 2, lowest lv 13 vs 16: taken");
-    check(qg::bossFightRefused(true, false, false, 2, false, 12, 16), "party of 2, lowest lv 12 vs 16: refused");
-    check(!qg::bossFightRefused(true, false, false, 3, true, 11, 16), "party of 3 with a healer, lowest lv 11 vs 16: taken");
-    check(qg::bossFightRefused(true, false, false, 3, false, 11, 16), "party of 3, no healer, lowest lv 11 vs 16: refused");
-    check(!qg::bossFightRefused(true, true, false, 1, false, 10, 30), "a runner's fight is the runner's call");
-    check(!qg::bossFightRefused(false, false, false, 1, false, 10, 30), "SAFE_SOLO_PICKS off: as before");
+    check(qg::bossFightRefused(false, false, 1, false, 12, 16), "Warchief Vatgit lv 16, solo lv 12: refused");
+    check(!qg::bossFightRefused(false, false, 1, false, 18, 16), "solo lv 18 vs lv 16 NM: taken (whatever its con says)");
+    check(qg::bossFightRefused(false, false, 1, false, 17, 16), "solo lv 17 vs lv 16: refused (solo needs +2)");
+    check(!qg::bossFightRefused(false, false, 2, false, 13, 16), "party of 2, lowest lv 13 vs 16: taken");
+    check(qg::bossFightRefused(false, false, 2, false, 12, 16), "party of 2, lowest lv 12 vs 16: refused");
+    check(!qg::bossFightRefused(false, false, 3, true, 11, 16), "party of 3 with a healer, lowest lv 11 vs 16: taken");
+    check(qg::bossFightRefused(false, false, 3, false, 11, 16), "party of 3, no healer, lowest lv 11 vs 16: refused");
+    check(!qg::bossFightRefused(true, false, 1, false, 10, 30), "a runner's fight is the runner's call");
+    // The old "SAFE_SOLO_PICKS off: as before" case was the retired switch. An unpartied NM under the level is refused.
     check(qg::needLevel(qg::GateKind::Fight, 12, 16 - qg::bossSlack(1, false)) == 18, "an NM gate needs the NM's level + 2 solo");
 
     // ---- (4) the geyser box ----
@@ -126,14 +127,43 @@ int main()
         }
         check(all, "kAreaStand: any stand within it is inside the 0.8 x 1.2 box");
         check(qg::kAreaStep < qg::kAreaStand, "the walk stops inside the stand");
+
+        // GEYSER_STEP_FIX. Positions from the public Dangruf Wadi navmesh and the server's npcs.yaml.
+        namespace nr = bots::npcreach;
+        const auto slotIn = [&](const float x, const float z, const float reach)
+        {
+            bool any = false;
+            for (int slot = 0; slot < 8; ++slot)
+            {
+                const float a = static_cast<float>(slot) * 3.14159265f / 4.0f;
+                const float r = nr::slotRadius(slot, reach);
+                any           = any || qg::insideBox(x + r * std::cos(a), z + r * std::sin(a), x0, z0, x1, z1);
+            }
+            return any;
+        };
+        check(nr::ringFits(4.0f), "a walk asked for 4 yalms takes a ring slot");
+        check(!slotIn(cx, cz, 4.0f), "no slot round the point is in the box (why the event never started)");
+        check(!slotIn(-133.394f, 133.122f, 0.0f), "nor round the unnamed NPC on the geyser (NPC_REACH_FIX off)");
+
+        const float meshX = -130.0f, meshY = 2.45f, meshZ = 142.0f; // the mesh point nearest the approach
+        const float rawOff = std::hypot(cx - meshX, 3.0f - meshY, cz + qg::kAreaBack - meshZ);
+        check(rawOff > 4.0f && rawOff <= qg::kAreaSnap, "the approach is further from the mesh than goTo may stop, and inside the snap");
+        const float in = std::hypot(cx - meshX, 3.0f - meshY, cz - meshZ);
+        check(in - 4.0f > 0.72f + 4.0f, "stopping 4 short of the snapped approach is still well outside the box: walking in is an entry");
+        check(qg::areaWalksIn(true, true, in + 4.0f), "from anywhere the approach may stop, the bot walks to the point itself");
+        check(!qg::areaWalksIn(true, true, 60.0f), "far off (after a death, a chase): the usual walk");
+        check(!qg::areaWalksIn(true, false, 5.0f), "another zone: the usual walk");
+        check(!qg::areaWalksIn(false, true, 5.0f), "switch off: the usual walk");
+        // moveToward asks for a path that stops at 0.75 of the step, and the server ends it up to 0.2 earlier (pathfind.cpp).
+        check(qg::kAreaStep * 0.75f + 0.2f <= qg::kAreaStand + 0.001f, "the path's own end is inside the stand");
     }
 
     // ---- (5) death loop ----
-    check(qg::runnerFarmRefused(true, false, 7), "THF18 vs a lv 26 Ghoul (IT), alone: refused");
-    check(qg::runnerFarmRefused(true, false, qg::kVeryTough), "Very Tough, alone: refused");
-    check(!qg::runnerFarmRefused(true, false, 5), "Tough, alone: kept (the runner's farm)");
-    check(!qg::runnerFarmRefused(true, true, 7), "partied: kept");
-    check(!qg::runnerFarmRefused(false, false, 7), "SAFE_SOLO_PICKS off: kept");
+    check(qg::runnerFarmRefused(false, 7), "THF18 vs a lv 26 Ghoul (IT), alone: refused");
+    check(qg::runnerFarmRefused(false, qg::kVeryTough), "Very Tough, alone: refused");
+    // The old "Tough kept" and "SAFE_SOLO_PICKS off keeps IT" cases were retired switches.
+    check(qg::runnerFarmRefused(false, 5), "Tough, alone: refused");
+    check(!qg::runnerFarmRefused(true, 7), "partied: kept");
     {
         qg::DeathBook book;
         const std::int64_t min = 60 * 1000;
@@ -208,13 +238,12 @@ int main()
     }
     check(qg::kGrantRetryMs == 10LL * 60 * 1000 && qg::kGateTickMs == 5000 && qg::kReinviteMs == 30LL * 60 * 1000, "R52c: retry, tick and re-invite clocks");
 
-    // RUNNER_FARM_EVEN_ONLY: Tough is refused only with the switch on. A party is never refused.
-    check(qg::runnerFarmRefused(true, false, qg::kTough, true), "even only: Tough, alone, refused");
-    check(qg::runnerFarmRefused(false, false, qg::kTough, true), "even only: Tough refused even when SAFE_SOLO_PICKS is off");
-    check(!qg::runnerFarmRefused(true, false, qg::kTough, false), "even only off: Tough, alone, kept");
-    check(!qg::runnerFarmRefused(true, false, qg::kEvenMatch, true), "even only: Even Match, alone, kept");
-    check(!qg::runnerFarmRefused(true, true, qg::kTough, true), "even only: a party keeps Tough");
-    check(qg::runnerFarmRefused(true, false, qg::kVeryTough, true), "even only: Very Tough still refused");
+    // Even-only is always on. A party is never refused. The old "even only off" case was the retired switch.
+    check(qg::runnerFarmRefused(false, qg::kTough), "even only: Tough, alone, refused");
+    // The old "Tough refused even when SAFE_SOLO_PICKS is off" case was the retired switch. Even-only already refuses Tough.
+    check(!qg::runnerFarmRefused(false, qg::kEvenMatch), "even only: Even Match, alone, kept");
+    check(!qg::runnerFarmRefused(true, qg::kTough), "even only: a party keeps Tough");
+    check(qg::runnerFarmRefused(false, qg::kVeryTough), "even only: Very Tough still refused");
 
     // farmSpotPrefer's rank: an Even Match spawn beats a Tough one in the same zone when both are up.
     {
@@ -229,7 +258,7 @@ int main()
         even.conKnown = true;
         even.con      = qg::kEvenMatch;
         const std::vector<qg::FarmCandidate> rows{ tough, even };
-        check(qg::farmSpotIndex(rows, false) == 0, "even only off: the first up spawn in the preferred zone");
+        check(qg::farmSpotIndex(rows, false) == 0, "unfiltered rank: the first up spawn in the preferred zone");
         check(qg::farmSpotIndex(rows, true) == 1, "even only: the Even Match spawn, not the Tough one");
         qg::FarmCandidate onlyTough = tough;
         check(qg::farmSpotIndex({ onlyTough }, true) == -1, "even only: no Even Match source, the step waits");
@@ -254,12 +283,84 @@ int main()
     check(qg::deathLevelHolds(50, 50, false, false, gateAt, gateAt + 60LL * 60 * 1000), "at the cap, no party: held");
     check(!qg::deathLevelHolds(50, 50, true, false, gateAt, gateAt + 60LL * 60 * 1000), "at the cap, a party lifts it");
     check(!qg::deathLevelHolds(50, 51, false, false, gateAt, gateAt + day), "at the cap: 24 h lifts it without a level");
-    check(qg::errandBackoffMs(true, false) == qg::kLevelGateMaxMs, "solo level gate: the backoff is the 24 h wall");
-    check(qg::errandBackoffMs(true, true) == qg::kDeathBackoffMs, "in a party: the old 2 h backoff");
-    check(qg::errandBackoffMs(false, false) == qg::kDeathBackoffMs, "gate off: the old 2 h backoff");
+    check(qg::errandBackoffMs(false) == qg::kLevelGateMaxMs, "solo level gate: the backoff is the 24 h wall");
+    check(qg::errandBackoffMs(true) == qg::kDeathBackoffMs, "in a party: the old 2 h backoff");
+    // The old "gate off: a solo bot backs off 2 h" case was the retired switch.
     check(qg::gateReplaces(1, true, 0), "a nation gate replaces a subjob gate");
     check(!qg::gateReplaces(0, true, 0), "the same kind does not replace itself");
     check(!qg::gateReplaces(1, false, 0), "nothing held: nothing to replace");
+
+    // QUEST_GROUPS_FIX. The 6-hour loop: a throttled tick after the 5/10/20 backoff does not hold, so the solo retry starts.
+    check(!qg::gateTickHolds(true, true, false), "off: a throttled tick does not hold a live gate");
+    check(qg::gateTickHolds(true, false, false), "off: the unthrottled tick holds");
+    check(!qg::gateTickHolds(false, false, true), "fix: a dead gate does not hold");
+    check(qg::gateTickHolds(true, true, true), "fix: a throttled tick still holds, so the backoff cannot start the solo retry");
+
+    // Save the Children: floor 15 is a solo floor. The battlefield has no entry level. lv 12-14 can enter and can group.
+    check(qg::battlefieldEntryLevel(32, 140) == 0, "save the children: no entry level");
+    check(!qg::belowEntry(12, qg::battlefieldEntryLevel(32, 140)), "lv 12 can enter save the children");
+    check(qg::belowEntry(12, 15), "a real entry of 15 leaves a lv 12 to level");
+    check(qg::groupCanTake(qg::GateKind::Battlefield, 2, 12, 15), "two lv 12 bots are inside the battlefield slack of 15");
+
+    // Warchief Vatgit: three Windurst lv 15. The old picker needs them free, same nation and fact, and three of them.
+    // Two still on the retry are not free, so the look sees one bot. The fix keys the npc, any nation, and counts them.
+    {
+        const auto vatgit = qg::fightKey(static_cast<std::uint8_t>(qg::GateKind::Fight), 140, 17350665u);
+        const auto bastok = qg::fightKey(static_cast<std::uint8_t>(qg::GateKind::Fight), 140, 17350665u);
+        const auto other  = qg::fightKey(static_cast<std::uint8_t>(qg::GateKind::Battlefield), 140, 32u);
+        check(vatgit == bastok && vatgit != other, "Vatgit is one fight across nations; save the children is not that fight");
+        qg::GateRow lead{ 10, 2, 139, 15, true, vatgit, 0 };
+        qg::GateRow mid{ 20, 2, 139, 15, true, vatgit, 0 };
+        qg::GateRow last{ 30, 2, 139, 15, true, vatgit, 0 };
+        qg::GateRow bastokBot{ 40, 1, 102, 15, true, bastok, 0 };
+        qg::GateRow low{ 5, 2, 139, 12, true, vatgit, 0 };
+        qg::GateRow gated{ 15, 0, 9, 12, true, other, 15 };
+        const int need = 16 - qg::bossSlack(1, false);
+        check(need == 18, "Vatgit solo need is 18");
+        qg::GateRow busyMid = mid;
+        busyMid.free        = false;
+        qg::GateRow busyLast = last;
+        busyLast.free        = false;
+        check(qg::pickGroup(lead, { lead, busyMid, busyLast }, qg::GateKind::Fight, need, qg::kGroupCap).empty(),
+              "old: two bots still on the retry are not free, so three lv 15s never group");
+        const auto ids = qg::pickStuck(lead, { lead, mid, last, bastokBot, low }, qg::GateKind::Fight, need, qg::kGroupCap);
+        check(ids.size() == 2 && ids[0] == 20 && ids[1] == 30, "fix: the three lv 15s group; the lv 12 is outside the slack");
+        const auto withBastok = qg::pickStuck(lead, { lead, mid, bastokBot }, qg::GateKind::Fight, need, qg::kGroupCap);
+        check(withBastok.size() == 2 && withBastok[0] == 20 && withBastok[1] == 40, "fix: a Bastok bot on the same npc fills the third seat");
+        check(qg::pickStuck(gated, { gated, qg::GateRow{ 16, 0, 9, 13, true, other, 15 } }, qg::GateKind::Battlefield, 15, qg::kGroupCap).empty(),
+              "fix: an entry level of 15 does not group lv 12-13");
+        qg::GateRow child{ 10, 0, 9, 12, true, other, 0 };
+        qg::GateRow child2{ 20, 0, 9, 14, true, other, 0 };
+        const auto kids = qg::pickStuck(child, { child, child2 }, qg::GateKind::Battlefield, 15, qg::kGroupCap);
+        check(kids.size() == 1 && kids[0] == 20, "fix: save the children lv 12 and 14 group (no entry level)");
+    }
+
+    // A trusts-only party is solo for the gate and the party wait. Switch off, a party is a party.
+    check(qg::partyCountsAsSolo(true, false, false), "no party: solo");
+    check(!qg::partyCountsAsSolo(true, true, false), "a party of bots is not solo");
+    check(!qg::partyCountsAsSolo(false, true, true), "switch off: a trust party still counts as a party");
+    check(qg::partyCountsAsSolo(true, true, true), "switch on: a party formed by trusts is solo");
+
+    // Levelling stops only when a peer is on the same fight. A lone bot, and an artifact gate, still level.
+    check(!qg::groupSkipsLevel(false, true, true, 2), "fix off: the ladder is unchanged");
+    check(!qg::groupSkipsLevel(true, true, true, 0), "lone bot: no peer, so it levels");
+    check(qg::groupSkipsLevel(true, true, true, 1), "a peer on the fight: skip the ladder");
+    check(!qg::groupSkipsLevel(true, false, true, 2), "not a fight: the ladder stays");
+    check(!qg::groupSkipsLevel(true, true, false, 2), "under the slack: level, even with a peer");
+    check(qg::withinGroupSlack(qg::GateKind::Fight, 15, 0, 18), "lv 15 is inside fight slack 3 of need 18");
+    check(!qg::withinGroupSlack(qg::GateKind::Fight, 14, 0, 18), "lv 14 is under that slack");
+
+    {
+        const auto key = qg::fightKey(static_cast<std::uint8_t>(qg::GateKind::Fight), 140, 17350665u);
+        qg::GateRow lead{ 30, 2, 139, 15, false, key, 0 };
+        qg::GateRow mate{ 20, 2, 139, 15, false, key, 0 };
+        qg::GateRow free{ 40, 1, 102, 15, true, key, 0 };
+        qg::GateRow low{ 50, 2, 139, 12, true, key, 0 };
+        const auto fill = qg::pickFill(lead, { lead, mate, free, low }, qg::GateKind::Fight, 18, 1);
+        check(fill.size() == 1 && fill[0] == 40, "a short fight party invites the free bot, not the one under the slack");
+        check(qg::pickFill(lead, { free }, qg::GateKind::Fight, 18, 0).empty(), "no open seat: nobody is invited");
+        check(qg::fightKey(static_cast<std::uint8_t>(qg::GateKind::Fight), 0, 17350665u) == 0, "a gate with no zone is not a fight key");
+    }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;

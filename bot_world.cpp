@@ -7,6 +7,9 @@
 //
 
 #include "bots.h"
+#include "bot_stall.h"
+#include "bot_band_camps.h"
+#include "bot_camp_anchor.h"
 #include "bot_camp_reach.h"
 
 #include "common/database.h"
@@ -59,6 +62,15 @@ namespace
 auto hasSpawnPoint(const CMobEntity* PMob) -> bool
 {
     return PMob->m_SpawnPoint.x != 0.0f || PMob->m_SpawnPoint.z != 0.0f;
+}
+
+// QUFIM (CAMP_TABLE_WIKI): a camp place from a live spawn point also leaves out the yaml placeholder (1,1,1); a mob placed
+// there stands inside the map's origin, not at a camp. Off: hasSpawnPoint, as before.
+auto realSpawn(const position_t& pos) -> bool;
+
+auto campSpawnPoint(const CMobEntity* PMob) -> bool
+{
+    return hasSpawnPoint(PMob) && (!campTableWikiOn() || realSpawn(PMob->m_SpawnPoint));
 }
 
 constexpr auto kFieldZones = static_cast<uint16>(xi::ZoneType::Outdoors) | static_cast<uint16>(xi::ZoneType::Dungeon);
@@ -130,7 +142,7 @@ auto spotsFor(const uint8 level, const std::vector<xi::ZoneId>& zones) -> std::v
         snapshotMobs(PZone,
             [&](CMobEntity* PMob)
             {
-                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel >= floor && PMob->m_minLevel <= level + 1 && hasSpawnPoint(PMob))
+                if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel >= floor && PMob->m_minLevel <= level + 1 && campSpawnPoint(PMob))
                 {
                     spots.push_back(Place{ zone, PMob->m_SpawnPoint });
                 }
@@ -357,7 +369,7 @@ struct CachedCamps
 
 static auto applyCampBans(std::vector<Place> camps) -> std::vector<Place>
 {
-    if (!campPointBanOn() || camps.empty())
+    if (camps.empty())
     {
         return camps;
     }
@@ -389,7 +401,7 @@ auto findCamps(const uint8 level) -> std::vector<Place>
         snapshotMobs(PZone,
                      [&](CMobEntity* PMob)
                      {
-                         if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel + 1 >= level && PMob->m_maxLevel <= level + 2 && hasSpawnPoint(PMob))
+                         if (PMob->m_Type == xi::MobType::Normal && PMob->m_minLevel + 1 >= level && PMob->m_maxLevel <= level + 2 && campSpawnPoint(PMob))
                          {
                              camps.push_back(Place{ zoneId, PMob->m_SpawnPoint });
                          }
@@ -847,6 +859,11 @@ void placeAt(const uint32 charId, const Place& place)
                        place.pos.y, place.pos.z);
         return;
     }
+    // KAZHAM_RIDE: a bot that feature gave the pass logs in where it was, not over the sea.
+    if (seaPlaceStopped(charId, place.zone))
+    {
+        return;
+    }
     {
         bots::BotDbTimer t;
         db::preparedStmt("UPDATE chars SET pos_zone = ?, pos_prevzone = ?, pos_x = ?, pos_y = ?, pos_z = ?, pos_rot = ?, moghouse = 0, boundary = 0 "
@@ -856,6 +873,67 @@ void placeAt(const uint32 charId, const Place& place)
 }
 
 // Every bot_pool home was seeded at (0,0,0). A random NPC in town, else a random mob spawn, then a navmesh point near it.
+// HOMEPOINT_FIX. The floor beside a saved spot that is cut off from every home point of its city. Empty: the spot is fine, or
+// there is nowhere near enough to put the bot. Raw searches: the path builder would add the far side of the gap itself.
+auto floorBesideCutOff(CZone* PZone, const position_t& saved, const float clearance, const std::string_view name) -> std::optional<position_t>
+{
+    if (PZone == nullptr || PZone->navMesh() == nullptr || (static_cast<uint16>(PZone->GetTypeMask()) & static_cast<uint16>(xi::ZoneType::City)) == 0)
+    {
+        return std::nullopt;
+    }
+    std::vector<position_t> crystals;
+    PZone->ForEachNpc(
+        [&](CNpcEntity* PNpc)
+        {
+            if (PNpc->status == xi::Status::Normal && PNpc->getName().starts_with("HomePoint#") && (PNpc->loc.p.x != 0.0f || PNpc->loc.p.z != 0.0f))
+            {
+                crystals.push_back(PNpc->loc.p);
+            }
+        });
+    std::ranges::sort(crystals, {}, [&](const position_t& at) { return distance(at, saved); });
+    auto&                     mesh = *PZone->navMesh();
+    pathbudget::Charge        charge;
+    std::vector<position_t>   ends;
+    std::vector<LoginSpot>    spots;
+    bool                      pit = false;
+    for (const auto& crystal : crystals)
+    {
+        if (const auto out = mesh.findPath(saved, crystal, clearance, AvoidLinks::No); out && !out->points.empty() && !out->isPartial)
+        {
+            return std::nullopt;
+        }
+        const auto in = mesh.findPath(crystal, saved, clearance, AvoidLinks::No);
+        if (!in || in->points.empty() || !charsPosOk(in->points.back().position))
+        {
+            continue;
+        }
+        const auto end = in->points.back().position;
+        LoginSpot  spot{ .gap = distance(end, saved) };
+        if (!loginSpotMoves(false, spot.gap))
+        {
+            continue;
+        }
+        const auto back = mesh.findPath(end, crystal, clearance, AvoidLinks::No);
+        spot.back       = back && !back->points.empty() && !back->isPartial;
+        pit             = pit || !spot.back;
+        ends.push_back(end);
+        spots.push_back(spot);
+    }
+    const int pick = loginSpotPick(spots);
+    if (pick < 0)
+    {
+        if (pit)
+        {
+            ShowInfoFmt("bots: {} stays on the cut-off spot {:.1f},{:.1f},{:.1f} in {}: no floor beside it leads back to a home point", name, saved.x,
+                        saved.y, saved.z, prettyName(PZone->getName()));
+        }
+        return std::nullopt;
+    }
+    auto floor     = ends[static_cast<std::size_t>(pick)];
+    floor.rotation = saved.rotation;
+    return floor;
+}
+
 auto homeSpot(const xi::ZoneId zone) -> std::optional<position_t>
 {
     auto* PZone = zoneutils::GetZone(zone);
@@ -919,6 +997,11 @@ void placeAtHome(const uint32 charId)
     {
         const auto name = rset->isNull("charname") ? std::to_string(charId) : rset->get<std::string>("charname");
         noteSavePosition(name, charId, pos, zone, "placeAtHome");
+        return;
+    }
+    // KAZHAM_RIDE: a bot that feature gave the pass logs in where it was, not over the sea.
+    if (seaPlaceStopped(charId, static_cast<xi::ZoneId>(zone)))
+    {
         return;
     }
     {
@@ -1388,10 +1471,23 @@ void buildCampSpots()
     store.byId.clear();
     store.snapped.clear();
 
+    // CAMP_TABLE_WIKI at startup: the wiki rows get built spots too (kAllCamps past kCamps). Off: kCamps only, as before.
+    // Turned on later, a wiki row has no built spots and its pick uses the live cluster.
+    const bool wikiOn    = campTableWikiOn();
+    const bool anchorsOn = wikiOn && campAnchorsOn();
     std::map<uint16, std::vector<uint16>> rowsByZone;
-    for (uint16 index = 0; index < camps::kCamps.size(); ++index)
+    for (uint16 index = 0; index < camps::kAllCamps.size(); ++index)
     {
-        rowsByZone[camps::kCamps[index].zone].push_back(index);
+        if (camps::wikiIndex(index) && !wikiOn)
+        {
+            continue;
+        }
+        // QUFIM_BAND_CAMPS / DELKFUTT_BAND_CAMPS / DELKFUTT_TOUGH_26: no spots for a hidden row. Turned on later, the row needs a restart.
+        if (!bandcamps::rowOn(camps::kAllCamps[index], qufimBandCampsOn(), delkfuttBandCampsOn(), delkfuttTough26On()))
+        {
+            continue;
+        }
+        rowsByZone[camps::kAllCamps[index].zone].push_back(index);
     }
 
     for (const auto& [zoneId, rows] : rowsByZone)
@@ -1452,7 +1548,7 @@ void buildCampSpots()
         int made = 0;
         for (const auto rowIndex : rows)
         {
-            const auto&          row = camps::kCamps[rowIndex];
+            const auto&          row = camps::kAllCamps[rowIndex];
             std::vector<SpawnSample> samples;
             if (mobs)
             {
@@ -1525,6 +1621,11 @@ void buildCampSpots()
                         samples.push_back(SpawnSample{ spawn.Position.x, spawn.Position.y, spawn.Position.z, 0.0f });
                     }
                 }
+            }
+
+            if (const auto band = bandcamps::groupOf(row); band != bandcamps::Group::None)
+            {
+                std::erase_if(samples, [&](const SpawnSample& one) { return !bandcamps::spawnOk(band, one.x, one.y, one.z); });
             }
 
             std::vector<char> used(samples.size(), 0);
@@ -1685,6 +1786,63 @@ void buildCampSpots()
                 ++made;
                 ++spotIndex;
             }
+
+            // CAMP_ANCHORS at startup: a wiki row with a Campsitarus anchor gets one spot per party the post supports
+            // (at most 2). Slot 8 stands on the anchor; slot 9 on the post's second cluster (CAMPSPOTS2: at least 40
+            // yalms away; a row with no second cluster gets one slot). Each boxes the row's spawns nearest it. The built
+            // spots above are unchanged. Off: none. Snapped to the mesh like every built spot (snapZone).
+            if (anchorsOn && camps::wikiIndex(rowIndex))
+            {
+                if (const auto anchor = camps::anchorFor(rowIndex - camps::kCamps.size()))
+                {
+                    auto* PAnchorZone = zoneutils::GetZone(zone);
+                    auto* mesh        = PAnchorZone != nullptr ? PAnchorZone->navMesh() : nullptr;
+                    std::vector<camps::SpawnAt> near;
+                    near.reserve(samples.size());
+                    for (const auto& sample : samples)
+                    {
+                        near.push_back(camps::SpawnAt{ sample.x, sample.y, sample.z, sample.spread });
+                    }
+                    for (uint8 slot = 0; slot < camps::anchorSlots(*anchor); ++slot)
+                    {
+                        const auto point = camps::anchorPoint(*anchor, slot);
+                        // Fix round 1a: a point off the mesh with no mesh point within kSnapReach is skipped (slot 8
+                        // skipped: the row has no anchor). A zone with no mesh here (not loaded on this process) keeps
+                        // it; snapZone and the walk-failure ban cover it there.
+                        position_t at{};
+                        at.x = point.x;
+                        at.y = point.y;
+                        at.z = point.z;
+                        if (mesh != nullptr && !mesh->validPosition(at))
+                        {
+                            const auto snap = mesh->findClosestValidPoint(at);
+                            if (!snap || distance(*snap, at) > kSnapReach || !charsPosOk(*snap))
+                            {
+                                ShowInfoFmt("bots: camp anchor row {} slot {} zone {} skipped (off mesh)", rowIndex - camps::kCamps.size(),
+                                            static_cast<int>(camps::kAnchorSpotBase + slot), campZoneLabel(zone));
+                                if (slot == 0)
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        const auto  reach = camps::anchorReach(point, near, kFloorGap, kSpotMin, kSpotMax);
+                        camps::Spot spot;
+                        spot.index    = static_cast<uint8>(camps::kAnchorSpotBase + slot);
+                        spot.id       = camps::spotId(zoneId, rowIndex, spot.index);
+                        spot.zone     = zoneId;
+                        spot.row      = rowIndex;
+                        spot.center   = at;
+                        spot.radius   = reach.radius;
+                        spot.targets  = static_cast<uint16>(std::min(reach.inside, 65535));
+                        store.byId.emplace(spot.id, store.spots.size());
+                        store.byRow[rowIndex].push_back(store.spots.size());
+                        store.spots.push_back(spot);
+                        ++made;
+                    }
+                }
+            }
         }
         ShowInfoFmt("bots: camp spots {}: {} spots", campZoneLabel(zone), made);
     }
@@ -1718,12 +1876,18 @@ auto campSpotsForRow(const uint16 row) -> std::vector<camps::Spot>
             {
                 continue;
             }
+            // CAMP_ANCHORS turned off at runtime: no new pick takes an anchor spot. A stay already on one keeps it
+            // (campSpotById still answers) until it moves or leaves.
+            if (campAnchorSpot(store.spots[index]) && !campAnchorsOn())
+            {
+                continue;
+            }
             out.push_back(store.spots[index]);
         }
     }
-    if (campSpotsOn() && row < camps::kCamps.size())
+    if (campSpotsOn() && row < camps::kAllCamps.size())
     {
-        const auto& band = camps::kCamps[row];
+        const auto& band = camps::kAllCamps[row];
         auto marks = campMarkSpots(band.zone, row, band.lo, band.hi);
         // Marks take the spot ahead of a built one at this band. The picker still prefers them
         // when a built spot is closer: distance alone would not.
@@ -1731,6 +1895,11 @@ auto campSpotsForRow(const uint16 row) -> std::vector<camps::Spot>
         return marks;
     }
     return out;
+}
+
+auto campAnchorSpot(const camps::Spot& spot) -> bool
+{
+    return !campSpotIsGm(spot.id) && camps::anchorSpotIndex(spot.index);
 }
 
 auto campSpotById(const uint32 id) -> std::optional<camps::Spot>

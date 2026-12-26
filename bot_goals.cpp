@@ -759,6 +759,17 @@ auto chooseGoal(Bot& bot, CCharEntity* PChar, const timer::time_point tick, cons
         {
             continue;
         }
+        // JOBQUEST_NOPATH_FIX: the route to this unlock needs a pass, permit or ticket the bot lacks. The next goal runs.
+        if (step.kind == GoalKind::Unlock && jobquestNopathFixOn())
+        {
+            std::string what;
+            if (const auto until = jobUnlockParked(bot, step.job, tick, &what); until != timer::time_point{})
+            {
+                step.stalledSince = {};
+                blockStep(bot, step, fmt::format("needs {}", what), until);
+                continue;
+            }
+        }
         if (step.kind == GoalKind::Unlock && unlockHasRunner(bot, step.job) && runnerParked(bot, tick))
         {
             step.stalledSince = {};
@@ -995,6 +1006,74 @@ auto levelCap() -> uint8
     return tickMemo<Tag, uint8>(readLevelCap);
 }
 
+namespace
+{
+
+// One other gated bot on this same fight is enough. The key counts are built once per tick.
+auto peersOnStuckFight(const Bot& bot, const timer::time_point tick) -> int
+{
+    const auto kind = static_cast<questgroup::GateKind>(bot.gateKind);
+    if (kind != questgroup::GateKind::Battlefield && kind != questgroup::GateKind::Fight)
+    {
+        return 0;
+    }
+    const auto key = questgroup::fightKey(bot.gateKind, bot.gateZone, bot.gateTarget);
+    if (key == 0)
+    {
+        return 0;
+    }
+    struct Snap
+    {
+        timer::time_point     at{};
+        std::map<uint32, int> count;
+    };
+    static Snap snap;
+    if (snap.at != tick)
+    {
+        snap.at = tick;
+        snap.count.clear();
+        auto* online = tickBots();
+        if (online != nullptr)
+        {
+            for (const auto& other : *online)
+            {
+                if (other.gateNeed == 0 || other.haremBot || other.withPlayer || !poolErrandBot(other))
+                {
+                    continue;
+                }
+                const auto otherKind = static_cast<questgroup::GateKind>(other.gateKind);
+                if (otherKind != questgroup::GateKind::Battlefield && otherKind != questgroup::GateKind::Fight)
+                {
+                    continue;
+                }
+                const auto otherKey = questgroup::fightKey(other.gateKind, other.gateZone, other.gateTarget);
+                if (otherKey == 0)
+                {
+                    continue;
+                }
+                snap.count[otherKey] += 1;
+            }
+        }
+    }
+    const auto found = snap.count.find(key);
+    if (found == snap.count.end())
+    {
+        return 0;
+    }
+    int n = found->second;
+    if (bot.gateNeed != 0 && !bot.haremBot && !bot.withPlayer && poolErrandBot(bot))
+    {
+        n -= 1;
+    }
+    if (n < 1)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+} // namespace
+
 void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     bot.goalSteer    = false;
@@ -1071,11 +1150,42 @@ void prepareGoals(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     // on the next mission check, and must not steer the ladder meanwhile.
     const bool gateLive = bot.gateNeed != 0 && poolErrandBot(bot) && bot.gateSince != timer::time_point{} &&
                           std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.gateSince).count() < questgroup::kGateMs;
+    // QUEST_GROUPS_FIX: skip the ladder only when the slack covers this bot and a peer is on the same fight.
+    // A lone bot levels. An artifact gate is not this flag.
+    bool groupInstead = false;
+    if (questGroupsFixOn() && gateLive)
+    {
+        const auto kind = static_cast<questgroup::GateKind>(bot.gateKind);
+        const int  levelNow = static_cast<int>(PChar->GetMLevel());
+        int        entry    = 0;
+        if (kind == questgroup::GateKind::Battlefield)
+        {
+            entry = questgroup::battlefieldEntryLevel(static_cast<uint16>(bot.gateTarget), bot.gateZone);
+        }
+        const bool fight = kind == questgroup::GateKind::Battlefield || kind == questgroup::GateKind::Fight;
+        const bool fits  = questgroup::withinGroupSlack(kind, levelNow, entry, static_cast<int>(bot.gateNeed));
+        int        peers = 0;
+        if (fight && fits)
+        {
+            peers = peersOnStuckFight(bot, tick);
+        }
+        groupInstead = questgroup::groupSkipsLevel(true, fight, fits, peers);
+    }
     // An artifact gate levels the same way, on its own clock. It does not occupy the nation gate.
     const bool afGateLive = bot.afGateNeed != 0 && poolErrandBot(bot) && bot.afGateSince != timer::time_point{} &&
                             std::chrono::duration_cast<std::chrono::milliseconds>(tick - bot.afGateSince).count() < questgroup::kGateMs;
-    const int gateLevel = gateLive ? static_cast<int>(bot.gateNeed) : static_cast<int>(bot.afGateNeed);
-    if (steer && questGroupsOn() && (gateLive || afGateLive) && !bot.goalLeveling && PChar->PParty == nullptr &&
+    const bool levelNation = gateLive && !groupInstead;
+    const bool levelAf     = afGateLive;
+    int        gateLevel   = 0;
+    if (levelNation)
+    {
+        gateLevel = static_cast<int>(bot.gateNeed);
+    }
+    else if (levelAf)
+    {
+        gateLevel = static_cast<int>(bot.afGateNeed);
+    }
+    if (steer && questGroupsOn() && (levelNation || levelAf) && !bot.goalLeveling && PChar->PParty == nullptr &&
         static_cast<int>(PChar->GetMLevel()) < gateLevel)
     {
         bot.goalLeveling     = true;

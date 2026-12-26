@@ -24,6 +24,7 @@ struct JoinSide
     bool inParty{}; // PParty set
     bool row{};
     bool gap{};
+    bool offMap{}; // PARTY_ZONE_INVITE_FIX: this process has its character, but it is mid zone change and the server cannot find it
 };
 
 enum class JoinGuard : std::uint8_t
@@ -50,6 +51,13 @@ struct JoinCheck
     bool      inviterSide{}; // whose row (or party) it is, for the log line
     JoinWhy   why{ JoinWhy::None };
 };
+
+// PARTY_ZONE_INVITE_FIX: JoinSide::offMap for the inviter. found: the server's own lookup (GetCharFromWorld, by id and the
+// invite's targid) has it, so the accept is handled at once, on this process. A real player's invite is never held here.
+inline auto inviterOffMap(const bool fixOn, const bool inviterBot, const bool zoning, const bool found) -> bool
+{
+    return fixOn && inviterBot && zoning && !found;
+}
 
 // How long a gap may hold one invite before it is declined.
 inline constexpr std::int64_t kJoinWaitMs = 10'000;
@@ -81,6 +89,13 @@ inline auto joinGuard(const JoinSide self, const bool inviterKnown, const JoinSi
     if (self.gap)
     {
         return held(false, JoinWhy::Zoning);
+    }
+    // PARTY_ZONE_INVITE_FIX: the old character keeps its party pointer until the zone-in destroys it, but it is off the
+    // zone lists. The accept cannot find it there, goes out through the world server and comes back after the zone-in,
+    // when the new character has no pointer yet: new CParty(inviter) inserts the inviter's row again.
+    if (inviterKnown && inviter.inParty && inviter.offMap)
+    {
+        return held(true, JoinWhy::Zoning);
     }
     // An inviter with a party pointer is a plain AddMember (or nothing, when it does not lead).
     if (inviterKnown && !inviter.inParty)

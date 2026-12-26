@@ -74,6 +74,26 @@ const Case kCorpus[] = {
     { "help me with the nm", true },
     { "help on the leech", true },
     { "2lfh", false },
+    // HUNTHELP5 fix: a bare assist in party stays the attack with the switch on too.
+    { "can someone help me?", false },
+    { "can someone help me", false },
+    { "anyone able to help me here", false },
+    { "anyone able to help me with Jaggedy Earred Jack?", true },
+};
+
+// HUNTHELP_FIX (huntWords true): "help me hunt" / "help hunt" are requests. Each line is "help me" attack with it off.
+const Case kHuntCorpus[] = {
+    { "invite my ass to party if you're going to help me hunt", true },
+    { "help me hunt JEJ", true },
+    { "can you help me hunt JeJ", true },
+    { "lfm to help hunt JeJ", true },
+    { "HELP ME HUNT", true },
+    { "help me hunters", false },
+    { "help me", false },
+    { "help me kill it", false },
+    { "someone help me", false },
+    { "can someone help me hunt JeJ", true },
+    { "anyone up for helping me hunt JeJ?", true },
 };
 
 int main()
@@ -87,12 +107,32 @@ int main()
             std::cerr << "FAIL " << row.line << " expected " << (row.request ? "request" : "not a request") << "\n";
             ++failed;
         }
+        // The hunt words add lines. They take none away, and they change none of the old ones.
+        if (bots::orderHelpRequest(row.line, true) != row.request)
+        {
+            std::cerr << "FAIL (hunt words) " << row.line << " expected " << (row.request ? "request" : "not a request") << "\n";
+            ++failed;
+        }
+    }
+    for (const auto& row : kHuntCorpus)
+    {
+        if (bots::orderHelpRequest(row.line, true) != row.request)
+        {
+            std::cerr << "FAIL (hunt words) " << row.line << " expected " << (row.request ? "request" : "not a request") << "\n";
+            ++failed;
+        }
+        // Switch off: none of these is a request, so the old path is unchanged.
+        if (bots::orderHelpRequest(row.line))
+        {
+            std::cerr << "FAIL (switch off) " << row.line << " expected not a request\n";
+            ++failed;
+        }
     }
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";
         return 1;
     }
-    std::cout << "ok " << std::size(kCorpus) << "\n";
+    std::cout << "ok " << std::size(kCorpus) + std::size(kHuntCorpus) << "\n";
     return 0;
 }

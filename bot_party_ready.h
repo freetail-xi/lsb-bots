@@ -151,7 +151,7 @@ inline auto kneels(const Hold h) -> bool
 // wiped. hard: the next pull checks Very Tough or harder against the party. Tough and easier keep kHealerFloorMPP.
 inline constexpr int kHardHealerFloorMPP = 70;
 
-// S415 R53 (WIPE_GUARD): a party held by the composition cap over a low healer (an RDM10-14 or WHM10-12 with a melee
+// S415 R53: a party held by the composition cap over a low healer (an RDM10-14 or WHM10-12 with a melee
 // tank, the Ghelsba orc wipes: 21 of 60 wipes on 41.5.32 were "healer out of MP") waits for kLowHealerFloorMPP. Its
 // pool is small (60% of an RDM10 is ~4 Cures), so the next fight starts with what one Tough fight plus an add needs;
 // the same small pool refills those extra points in a tick or two of rest. lowHealer false: the R36 floors.
@@ -308,12 +308,12 @@ inline auto memberHoldCapped(const MemberHold h, const bool realPlayerParty, con
     return h == MemberHold::Away && !realPlayerParty && !realPlayer;
 }
 
-// WALKS2 A (PULL_WITHOUT_FAR, default false): an away member the cap could run out on (memberHoldCapped: alive, a bot,
+// WALKS2 A: an away member the cap could run out on (memberHoldCapped: alive, a bot,
 // no real player in the party) does not hold the pull at all once kFarFreeAtCamp members stand at camp and one of those
 // can heal. 41.5.38: Yajhi's party, 5 at camp, stopped for 300 s (and its camp clock with it) the second Torgar joined
 // from Southern San d'Oria; each later far joiner is a new hold key and a new 5 minutes. The pull is already sized by
 // who stands at camp (pullLevels' present), and the member is waited on like any arrival once it is in the camp zone
-// (the ready check's NotAtCamp / Settling). Off, or fewer at camp, or no healer there: the R25/R26 hold as before.
+// (the ready check's NotAtCamp / Settling). When `on` is false, or fewer at camp, or no healer there: the R25/R26 hold as before.
 inline constexpr int kFarFreeAtCamp = 4;
 
 inline constexpr auto farMemberFree(const bool on, const MemberHold h, const bool holdCapped, const int atCamp, const bool healerAtCamp) -> bool
@@ -434,11 +434,11 @@ inline auto linkRule(const int present, const int linkers, const int mobLevel, c
     return mobLevel > maxPull - kPackTopUnder ? LinkRule::High : LinkRule::Ok;
 }
 
-// ---- S415 R53 (WIPE_GUARD): links along the pull ----
+// ---- S415 R53: links along the pull ----
 // The server links for the whole fight, not at the pick: CMobController::DoCombatTick calls TryLink every combat tick
 // (the party scan every other tick), from the pulled mob's position at that moment, and CMobEntity::CanLink's facing
 // test (sight-only linkers) is re-run each time a roaming mate turns. The pick's linkersBeside asks once, at the
-// target's spawn spot, with the linker's facing at that instant. pickTarget (WIPE_GUARD) counts instead a roaming mate
+// target's spawn spot, with the linker's facing at that instant. pickTarget counts instead a roaming mate
 // within its link radius of the pull's path (the target to the camp, flat x/z), whatever way it faces.
 // S415 R52c: where along the segment (ax, az)-(bx, bz) the nearest flat point to (px, pz) lies, 0..1 (0 for a zero-length
 // segment). pathDist2 and linkersOnPath's height test share it.

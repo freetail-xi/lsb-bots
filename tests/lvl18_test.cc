@@ -48,14 +48,14 @@ int main()
     check(lvl18RoadHunt(true, false, false, kLvl18Level, true, true, true), "an unpartied 18 in a field hunts");
 
     const auto pool = lvl18Bars(true);
-    check(pool.hp == kLvl18WeakHp && pool.mp == kLvl18BarMp && !pool.mpIgnored, "a job with MP uses 70 HP and 50 MP");
+    check(pool.hp == kLvl18RoadPickHp && pool.mp == kLvl18BarMp && !pool.mpIgnored, "a job with MP uses 90 HP and 50 MP");
     const auto noMp = lvl18Bars(false);
-    check(noMp.hp == kLvl18WeakHp && noMp.mpIgnored, "no MP pool ignores MP");
+    check(noMp.hp == kLvl18RoadPickHp && noMp.mpIgnored, "no MP pool ignores MP");
 
-    check(lvl18OnRoad(true, false, 69, 100, pool) == Lvl18Road::Rest, "69 HP kneels");
-    check(lvl18OnRoad(true, false, 70, 49, pool) == Lvl18Road::Rest, "49 MP kneels");
+    check(lvl18OnRoad(true, false, 89, 100, pool) == Lvl18Road::Rest, "89 HP kneels (round 4 bar 90)");
+    check(lvl18OnRoad(true, false, 90, 49, pool) == Lvl18Road::Rest, "49 MP kneels");
     check(lvl18OnRoad(true, false, 100, 0, pool) == Lvl18Road::Rest, "empty MP kneels when the job has a pool");
-    check(lvl18OnRoad(true, false, 70, 50, pool) == Lvl18Road::Hunt, "70 HP and 50 MP hunts");
+    check(lvl18OnRoad(true, false, 90, 50, pool) == Lvl18Road::Hunt, "90 HP and 50 MP hunts");
     check(lvl18OnRoad(true, false, 100, 0, noMp) == Lvl18Road::Hunt, "full HP and no MP pool hunts");
     check(lvl18OnRoad(true, false, 38, 0, noMp) == Lvl18Road::Rest, "38 HP kneels on live percent");
     check(lvl18OnRoad(true, true, 3, 0, pool) == Lvl18Road::Walk, "engaged at 3 HP does not kneel");
@@ -66,13 +66,16 @@ int main()
     check(!roadConAllowed(conAt(SoloCon::Tough)), "Tough is not a road con");
     check(!roadConAllowed(conAt(SoloCon::VeryTough)), "Very Tough is not a road con");
     check(!roadConAllowed(conAt(SoloCon::IncrediblyTough)), "Incredibly Tough is not a road con");
-    check(!roadPickRefused(conAt(SoloCon::EvenMatch), 18, 18), "own level Even Match is a road pick");
+    check(!roadPickRefused(conAt(SoloCon::EvenMatch), 18, 18), "own level Even Match passes the subjob-farm cap");
+    check(roadHuntRefused(conAt(SoloCon::EvenMatch), 18, 18), "round 4: Even Match is not a road hunt pick");
+    check(!roadHuntRefused(conAt(SoloCon::DecentChallenge), 17, 18), "round 4: Decent Challenge is a road hunt pick");
+    check(!roadHuntRefused(conAt(SoloCon::EasyPrey), 15, 18), "Easy Prey is a road hunt pick");
+    check(roadHuntRefused(conAt(SoloCon::DecentChallenge), 19, 18), "a mob above the bot is refused on the road");
     check(roadPickRefused(conAt(SoloCon::Tough), 18, 18), "same-level Tough is refused");
     check(roadPickRefused(conAt(SoloCon::EvenMatch), 19, 18), "a mob above the bot is refused");
     check(!soloConAllowed(conAt(SoloCon::Tough), false, false), "the old solo gate still stops at Even Match");
 
     ToughPickFacts road;
-    road.safe     = true;
     road.focus    = true;
     road.road     = true;
     road.botLevel = 18;
@@ -89,7 +92,9 @@ int main()
     check(toughPickKept(road) == EngageKept::Refused && refuseToughPick(road), "Even Match above the bot is refused on the road");
 
     road.mobLevel = 18;
-    check(toughPickKept(road) == EngageKept::Weak && !refuseToughPick(road), "Even Match at the bot's level stays the weak keep");
+    check(toughPickKept(road) == EngageKept::Refused && refuseToughPick(road), "round 4: Even Match at the bot's level is refused on the road");
+    road.con = conAt(SoloCon::DecentChallenge);
+    check(toughPickKept(road) == EngageKept::Weak && !refuseToughPick(road), "Decent Challenge at the bot's level stays the weak keep");
 
     road.onBot = true;
     road.con   = conAt(SoloCon::Tough);
@@ -154,11 +159,11 @@ int main()
     gone.forget(7);
     check(!gone.blocks(7, 2, 0, 1000) && gone.count(7) == 0, "logout drops that bot's zones");
 
-    check(lvl18RoadBarReady(70, 50, true) && lvl18OnRoad(true, false, 70, 50, pool) == Lvl18Road::Hunt, "70 HP hunts on the road bar");
-    check(lvl18RoadBarReady(79, 50, true) && lvl18OnRoad(true, false, 79, 50, pool) == Lvl18Road::Hunt, "79 HP hunts, it does not stall under 80");
-    check(!lvl18RoadBarReady(69, 100, true) && lvl18OnRoad(true, false, 69, 100, pool) == Lvl18Road::Rest, "69 HP rests and is not a pick");
-    check(!lvl18RoadBarReady(75, 49, true) && lvl18OnRoad(true, false, 75, 49, pool) == Lvl18Road::Rest, "75 HP with low MP still rests");
-    check(lvl18RoadBarReady(75, 0, false) && lvl18OnRoad(true, false, 75, 0, noMp) == Lvl18Road::Hunt, "75 HP with no MP pool hunts");
+    check(lvl18RoadBarReady(90, 50, true) && lvl18OnRoad(true, false, 90, 50, pool) == Lvl18Road::Hunt, "90 HP hunts on the road bar");
+    check(!lvl18RoadBarReady(79, 50, true) && lvl18OnRoad(true, false, 79, 50, pool) == Lvl18Road::Rest, "round 4: 79 HP rests (bar 90), it never stalls between rest and hunt");
+    check(!lvl18RoadBarReady(71, 100, true) && lvl18OnRoad(true, false, 71, 100, pool) == Lvl18Road::Rest, "71 HP (the Aelle case) rests and is not a pick");
+    check(!lvl18RoadBarReady(95, 49, true) && lvl18OnRoad(true, false, 95, 49, pool) == Lvl18Road::Rest, "95 HP with low MP still rests");
+    check(lvl18RoadBarReady(90, 0, false) && lvl18OnRoad(true, false, 90, 0, noMp) == Lvl18Road::Hunt, "90 HP with no MP pool hunts");
 
     check(lvl18HoldMeetTick(true, false, kLvl18Level, true, false), "a yielded meet tick does not pick an uncapped mob");
     check(!lvl18HoldMeetTick(true, false, kLvl18Level, true, true), "a trip with the meet still set still runs");
@@ -167,25 +172,25 @@ int main()
     check(!lvl18HoldMeetTick(true, false, 19, true, false), "level 19 does not hold the yielded tick");
     check(!lvl18HoldMeetTick(true, false, kLvl18Level, false, false), "no meet does not hold the tick");
 
-    check(lvl18RoadGate(true, conAt(SoloCon::Tough), 18, 18), "SAFE_SOLO_PICKS off still refuses road Tough");
-    check(!lvl18RoadGate(false, conAt(SoloCon::Tough), 18, 18), "SAFE_SOLO_PICKS off still allows a non-road Tough");
-    check(lvl18RoadGate(true, conAt(SoloCon::EvenMatch), 19, 18), "a higher level is refused with SAFE_SOLO_PICKS off");
-    check(!lvl18RoadGate(true, conAt(SoloCon::EvenMatch), 18, 18), "Even Match at 18 is still a road pick with the switch off");
+    check(lvl18RoadGate(true, conAt(SoloCon::Tough), 18, 18), "road Tough is refused");
+    check(!lvl18RoadGate(false, conAt(SoloCon::Tough), 18, 18), "a non-road con is not the road gate");
+    check(lvl18RoadGate(true, conAt(SoloCon::EvenMatch), 19, 18), "a higher level is refused on the road");
+    check(!lvl18RoadGate(true, conAt(SoloCon::DecentChallenge), 18, 18), "Decent Challenge at 18 is still a road pick");
 
     ToughPickFacts safeOff;
-    safeOff.safe     = false;
     safeOff.road     = true;
     safeOff.focus    = true;
     safeOff.botLevel = 18;
     safeOff.mobLevel = 18;
     safeOff.con      = conAt(SoloCon::Tough);
-    check(toughPickKept(safeOff) == EngageKept::Refused && refuseToughPick(safeOff), "dropToughPick refuses road Tough with SAFE_SOLO_PICKS off");
-    check(engageKeptNote(safeOff, "pick")[0] == '\0', "SAFE_SOLO_PICKS off does not print kept: lvl18");
+    check(toughPickKept(safeOff) == EngageKept::Refused && refuseToughPick(safeOff), "dropToughPick refuses road Tough");
+    check(engageKeptNote(safeOff, "pick")[0] == '\0', "a refused road Tough does not print kept: lvl18");
     safeOff.onBot = true;
-    check(toughPickKept(safeOff) == EngageKept::OnBot && !refuseToughPick(safeOff), "a mob already on the bot is kept with SAFE_SOLO_PICKS off");
+    check(toughPickKept(safeOff) == EngageKept::OnBot && !refuseToughPick(safeOff), "a mob already on the bot is kept");
     safeOff.onBot = false;
     safeOff.road  = false;
-    check(toughPickKept(safeOff) == EngageKept::Off && !refuseToughPick(safeOff), "SAFE_SOLO_PICKS off still keeps a non-road Tough");
+    // The old "switch off keeps a non-road Tough" case was SAFE_SOLO_PICKS.
+    check(toughPickKept(safeOff) == EngageKept::Refused && refuseToughPick(safeOff), "a plain Tough hunt is refused");
 
     check(lvl18SkipCrowd(0), "a road hunt skips the crowd pick");
     check(!lvl18SkipCrowd(-1), "a normal hunt still uses the crowd pick");

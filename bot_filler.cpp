@@ -13,6 +13,7 @@
 
 #include "common/database.h"
 #include "common/logging.h"
+#include "common/utils.h"
 
 #include "map/entities/char_entity.h"
 #include "map/enums/msg_std.h"
@@ -84,6 +85,8 @@ struct Post
     bool              resyncDue{}; // the server dropped a sync we set; the first retry is not held for the 30s backoff
     timer::time_point leaderLook{}; // last GetChar of a leader who is not in the online list
     const char*       syncDetail{}; // why the last sync try did not land. A literal. Empty until one fails
+    uint8             mpLevel{};    // FILLER_HEAL_FIX: synced level at the last look; 0 until the first sync lands
+    timer::time_point mpLook{};     // FILLER_HEAL_FIX: last MP-at-camp sample
 };
 
 std::unordered_map<uint32, Post> gPost;
@@ -96,6 +99,7 @@ int                                     gJoins    = 0;
 std::array<int, filler::kGiveUpReasons> gGiveUpN{};
 std::int64_t                            gArriveSec = 0;
 timer::time_point                       gHour{};
+filler::HealNums                        gHeal{}; // FILLER_HEAL_FIX hour counts
 
 auto zoneName(const xi::ZoneId zone) -> std::string
 {
@@ -748,6 +752,44 @@ void noteGiveUp(const filler::GiveUp why)
 }
 
 // A posted filler does not head out, pick a camp, or walk a recruit line. The meet walk (grants off) stays.
+// FILLER_HEAL_FIX, while Level Sync is on the filler. A rise in the synced level keeps the old MP number
+// (CParty::RefreshSync does not even refresh the max), so the pool is recomputed and filled like a level-up.
+// Once a minute at camp, the MP% goes into the hour line.
+void healSynced(Bot& bot, CCharEntity* PChar, Post& post, const timer::time_point now)
+{
+    if (PChar->isDead())
+    {
+        return;
+    }
+    const auto level = PChar->GetMLevel();
+    if (level != post.mpLevel)
+    {
+        PChar->UpdateHealth();
+        const auto before = PChar->health.mp;
+        if (filler::mpTopUp(post.mpLevel, level, before, PChar->GetMaxMP()))
+        {
+            PChar->health.mp = PChar->GetMaxMP();
+            PChar->updatemask |= UPDATE_HP;
+            ++gHeal.topUps;
+            ShowInfoFmt("bots: filler {} MP filled at sync level {} ({} -> {}, was level {})", bot.name, static_cast<unsigned>(level), before, PChar->health.mp,
+                        static_cast<unsigned>(post.mpLevel));
+        }
+        post.mpLevel = level;
+    }
+    if (now - post.mpLook < std::chrono::minutes(1))
+    {
+        return;
+    }
+    const auto camp = campSpot(PChar);
+    if (!camp || distance(PChar->loc.p, *camp) > 20.0f)
+    {
+        return;
+    }
+    post.mpLook = now;
+    gHeal.mpSum += PChar->GetMPP();
+    ++gHeal.mpSamples;
+}
+
 void quietFillerTravel(Bot& bot, CCharEntity* PChar)
 {
     bot.headingOut = false;
@@ -1294,7 +1336,7 @@ auto fillerConsider(Bot& leader, PacketSystem& packets, const timer::time_point 
         filler::Choice choice;
         choice.id   = id;
         choice.name = who->getName();
-        choice.free = gReady.contains(id) && who->PParty == nullptr && !gPost.contains(id) && alive && !charZoning(who) &&
+        choice.free = gReady.contains(id) && !kazhamRideBusy(id) && who->PParty == nullptr && !gPost.contains(id) && alive && !charZoning(who) &&
                       who->status == xi::Status::Normal && !who->isInEvent() && who->GetMJob() == xi::Job::WHM && who->GetMLevel() >= cap;
         const auto pending = who->InvitePending.entity.UniqueNo;
         choice.realInvite = pending != 0 && !isPoolChar(pending);
@@ -1776,6 +1818,10 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
             }
         }
         const bool synced = PChar->StatusEffectContainer != nullptr && PChar->StatusEffectContainer->HasStatusEffect(xi::StatusEffect::LevelSync);
+        if (synced && fillerHealFixOn())
+        {
+            healSynced(bot, PChar, post, now);
+        }
         if (!announced && synced)
         {
             post.announced = now;
@@ -1784,6 +1830,19 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, const timer
             ++gJoins;
             ShowInfoFmt("bots: {} fills {} for {}'s party (avg {})", bot.name, filler::roleName(filler::Need::LowHealer), post.leaderName, post.avg);
         }
+    }
+}
+
+void fillerNoteCureSkip(const uint32 charId, const bool reserveHeld)
+{
+    const auto who = isFillerChar(charId) ? 0 : 1;
+    if (reserveHeld)
+    {
+        ++gHeal.reserve[who];
+    }
+    else
+    {
+        ++gHeal.noMp[who];
     }
 }
 
@@ -1844,6 +1903,11 @@ void fillerHour(const timer::time_point now, const std::vector<Bot>& online)
     gArriveSec = 0;
     gWarps     = 0;
     gJoins     = 0;
+    if (fillerHealFixOn())
+    {
+        ShowInfoFmt("bots: {}", filler::healLine(gHeal));
+    }
+    gHeal = filler::HealNums{};
     gGiveUpN.fill(0);
     gRefused.clear();
     gHour = now;

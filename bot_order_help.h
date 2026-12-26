@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "bot_hunthelp_fix.h"
+
 #include <cctype>
 #include <string>
 #include <string_view>
@@ -102,18 +104,88 @@ inline auto orderHelpOnlyMob(const std::string& line, const std::string_view phr
     return matched;
 }
 
+// "can someone help me?" and "anyone able to help me here" are the fight in front of them.
+// A hunt or an NM after that phrase is a request. lf help / up for helping me hunt still is.
+inline auto orderHelpBareAssist(const std::string& line) -> bool
+{
+    const bool can  = orderHelpPhrase(line, "can someone help");
+    const bool able = orderHelpPhrase(line, "able to help");
+    if (!can && !able)
+    {
+        return false;
+    }
+    if (can && !orderHelpOnlyMob(line, "can someone help"))
+    {
+        return false;
+    }
+    if (able && !orderHelpOnlyMob(line, "able to help"))
+    {
+        return false;
+    }
+    if (orderHelpPhrase(line, "lf help") || orderHelpPhrase(line, "lfhelp") || orderHelpPhrase(line, "up for helping") ||
+        orderHelpPhrase(line, "up for to help") || orderHelpPhrase(line, "helping me hunt") || orderHelpPhrase(line, "helping me camp"))
+    {
+        return false;
+    }
+    if (orderHelpPhrase(line, "helping me kill") && !orderHelpOnlyMob(line, "helping me kill"))
+    {
+        return false;
+    }
+    if (orderHelpPhrase(line, "helping me with") && !orderHelpOnlyMob(line, "helping me with"))
+    {
+        return false;
+    }
+    return true;
+}
+
+// "help me kill it" and "helping me kill it": the fight already in front of them, not a hunt.
+inline auto orderHelpFightPlea(const std::string& line) -> bool
+{
+    if (orderHelpPhrase(line, "help me kill") && orderHelpOnlyMob(line, "help me kill"))
+    {
+        return true;
+    }
+    if (orderHelpPhrase(line, "help me with") && orderHelpOnlyMob(line, "help me with"))
+    {
+        return true;
+    }
+    if (orderHelpPhrase(line, "helping me kill") && orderHelpOnlyMob(line, "helping me kill"))
+    {
+        return true;
+    }
+    if (orderHelpPhrase(line, "helping me with") && orderHelpOnlyMob(line, "helping me with"))
+    {
+        return true;
+    }
+    return false;
+}
+
 // Hunt-help phrases (bot_hunthelp.cpp helpIntent) plus the quest and escort forms that list does not
 // spell out: "help me camp / farm / get to / find / do". "help me" alone is not one of these.
 // "someone help me" is still that attack. "someone help on the nm" is a request.
 // "help me kill it" and "help me with this mob" are the fight, not a hunt. "need help" beside
 // "help me" is the same plea. A named tail ("the bats", "the Ruby quest") is still a request.
-inline auto orderHelpRequest(const std::string& text) -> bool
+// huntWords is HUNTHELP_FIX: "help me hunt" / "help hunt" are requests too, as helpIntent has them with the
+// switch on. Without it "invite me if you're going to help me hunt" was the "help me" attack. false: the old list.
+inline auto orderHelpRequest(const std::string& text, const bool huntWords = false) -> bool
 {
     std::string line;
     line.resize(text.size());
     for (std::size_t i = 0; i < text.size(); ++i)
     {
         line[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i])));
+    }
+    if (huntWords && (orderHelpPhrase(line, "help me hunt") || orderHelpPhrase(line, "help hunt")))
+    {
+        return true;
+    }
+    // "anyone up for helping me hunt" and the other gerund asks. A current-mob plea
+    // ("can someone help me kill it", "helping me kill it") stays the attack. So does
+    // "can someone help me?" and "able to help me here": those need a hunt or an NM after them.
+    // Switch off: the old list.
+    if (huntWords && huntExtraAsk(line) && !orderHelpFightPlea(line) && !orderHelpBareAssist(line))
+    {
+        return true;
     }
     // A current-mob tail stays an attack. A hunt or quest name does not.
     if (orderHelpPhrase(line, "help me kill") && !orderHelpOnlyMob(line, "help me kill"))

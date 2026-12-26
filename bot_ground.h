@@ -1,8 +1,8 @@
 //
-// S415 R10: settle's floor search (bot_move.cpp groundBelow) with fewer collision rays and the same answer.
+// S415 R10: the old settle floor search, with fewer collision rays and the same answer.
 // No server types. tests/ground_test.cc compiles this header on its own.
 //
-// groundBelow casts a downward ray from top (1.5 yalms above the bot; y grows downward) to high (6 below), and when
+// That search cast a downward ray from top (1.5 yalms above the bot; y grows downward) to high (6 below), and when
 // it is blocked bisects 12 times between top and high: 13 rays for every bot that moved in x/z this tick. At 784
 // online with ~200 bots walking that was ~650 rays a tick, most of the navmesh query count.
 //
@@ -26,7 +26,7 @@
 namespace bots::ground
 {
 
-inline constexpr int   kBisectSteps = 12;     // groundBelow's bisection steps (unchanged)
+inline constexpr int   kBisectSteps = 12;     // the old bisection's steps (unchanged)
 inline constexpr float kGuessBand   = 0.0625f; // the two guess rays sit this far above and below the guess
 
 struct FloorStats
@@ -34,12 +34,12 @@ struct FloorStats
     std::int64_t searches{}; // floorBisect calls
     std::int64_t rays{};     // rays actually cast
     std::int64_t held{};     // the floor was inside the guess band (both guess rays agreed with it)
-    // S415 R11: groundNearest (PATH_GUARD on) through nearestFloor.
+    // S415 R11: groundNearest through nearestFloor.
     std::int64_t nearSearches{}; // nearestFloor calls
     std::int64_t nearQueries{};  // point queries actually made (4 a call before R11)
 };
 
-// This minute's settle searches (bot_move.cpp groundBelow / groundNearest add, the module's minute line takes).
+// This minute's settle searches (groundNearest adds nearSearches; the module's minute line takes them).
 inline FloorStats gMinute;
 
 // The old loop's answer, by construction: nullopt when the ray to high is clear (the caller keeps the bot's y),
@@ -106,7 +106,7 @@ auto floorBisect(const float top, float high, const std::optional<float> guess, 
     return out;
 }
 
-// S415 R11: settle's floor search with PATH_GUARD on (bot_move.cpp groundNearest), with fewer point queries and the
+// S415 R11: settle's floor search (bot_move.cpp groundNearest), with fewer point queries and the
 // same answer.
 //
 // groundNearest asks XiMesh::query at four heights, y-8, y-4, y and y+2 (y grows downward), and keeps the hit

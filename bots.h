@@ -8,15 +8,22 @@
 
 #pragma once
 
+#include "bot_sell_loot.h"
+#include "bot_healer_loot.h"
 #include "bot_ask_skip.h"
+#include "bot_band_camps.h"
 #include "bot_camp_claims.h"
+#include "bot_camp_danger.h"
 #include "bot_camps_data.h"
+#include "bot_camps_wiki.h"
 #include "bot_hunthelp_fix.h"
 #include "bot_join_words.h"
 #include "bot_party_local.h"
 #include "bot_party_comp.h"
 #include "bot_filler.h"
 #include "bot_subhelp.h"
+#include "bot_death_log.h"
+#include "bot_raise_known.h"
 #include "bot_party_ready.h"
 #include "bot_party_trip.h"
 
@@ -152,6 +159,16 @@ auto settingOr(const std::string_view key, const T def) -> T
     return settings::get<T>(key);
 }
 
+// Fix switches folded to always-on. A settings/bots.lua that still names one is logged once at
+// startup and ignored. Later fold parts append a key here.
+inline constexpr std::array<std::string_view, 13> kRetiredKeys{
+    "PATH_GUARD", "MEET_FIX", "PULL_CLOCK_V2", "WIPE_GUARD", "PULL_WITHOUT_FAR",
+    "APART_HOLD_CAP", "CAMP_STALL_GUARD", "ARRIVED_CAMP_CAP", "CAMP_POINT_SHARED_BAN",
+    "SUBJOB_ROUTE_FIX", "RUNNER_FARM_EVEN_ONLY", "ERRAND_DEATH_LEVEL_GATE", "SAFE_SOLO_PICKS",
+};
+
+void noteRetiredSettings();
+
 // One value per tag per thread. A hit compares the tick generation. The first read of the tick still calls compute.
 template <typename Tag, typename T, typename F>
 auto tickMemo(F&& compute) -> T
@@ -193,6 +210,14 @@ inline auto quietZonesOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.QUIET_ZONES", false); });
+}
+
+// FAST_WALK (default false; owner 2026-12-17). A bot on its own route walk in a zone with no real player runs at up to
+// 2x player speed (bot_move.cpp BotPathOwner, rule in bot_move_rules.h). Off: the old speeds exactly.
+inline auto fastWalkOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAST_WALK", false); });
 }
 
 // How close a real player has to stand before a bot leaves a mob or a spot. Read once a tick.
@@ -246,33 +271,6 @@ inline auto soloLogOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SOLO_LOG", false); });
-}
-
-// SAFE_SOLO_PICKS (default false). On: an unpartied pick stops at Even Match, and a mob name
-// that killed this bot in that zone is skipped for 30 minutes. Off: the windows and the
-// death path from before that gate. A missing key stays off, so an older bots.lua is unchanged.
-inline auto safeSoloPicksOn() -> bool
-{
-    struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SAFE_SOLO_PICKS", false); });
-}
-
-// RUNNER_FARM_EVEN_ONLY (default false). On: an unpartied subjob, job or limit-break runner does not take a farm
-// mob that cons Tough or worse, and the farm pick skips those spawns when an Even Match source of the same item is up.
-// Off: SAFE_SOLO_PICKS still refuses only Very Tough and worse, and the pick is any living drop.
-inline auto runnerFarmEvenOnly() -> bool
-{
-    struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.RUNNER_FARM_EVEN_ONLY", false); });
-}
-
-// ERRAND_DEATH_LEVEL_GATE (default false). On: after three deaths on one errand step inside an hour, a solo bot waits
-// until it gains a level or is in a party, and never longer than 24 h. A limit-break step, or a bot already at its
-// level cap, waits for a party only. In a party the guard keeps the 2 hour backoff. Off: that backoff for everyone.
-inline auto errandDeathLevelGateOn() -> bool
-{
-    struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ERRAND_DEATH_LEVEL_GATE", false); });
 }
 
 // SUBJOB_FARM_SAFE (default false). On: an unpartied subjob farm skips a same-family mob within link range now,
@@ -1284,6 +1282,22 @@ void snapshotLive(Zone* zone, Fn&& fn)
     }
 }
 
+// The first mob of that list the test accepts, or nullptr. It walks the zone itself when nothing did yet this tick:
+// zoneLiveList alone is empty until then.
+template <typename Zone, typename Test>
+auto findLive(Zone* zone, Test&& test) -> CMobEntity*
+{
+    snapshotLive(zone, [](CMobEntity*) {});
+    for (auto* PMob : zoneLiveList(zone))
+    {
+        if (test(PMob))
+        {
+            return PMob;
+        }
+    }
+    return nullptr;
+}
+
 // A real player dealing with a bot. false leaves trades, emotes, claims, and spots as they were.
 inline auto interactionsOn() -> bool
 {
@@ -1476,6 +1490,38 @@ inline auto rescueShardsPerHour() -> int
     });
 }
 
+// SHARD_SMALL_MODEL (default true). A rescue think offers at most three tools, chosen for the step.
+// Off: the full tool list, in the same order as before.
+inline auto shardSmallModel() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SHARD_SMALL_MODEL", true); });
+}
+
+// SHARD_TOOL_FIT (default false). A rescue think leaves off a tool whose check would fail right now,
+// and does not offer a refused or useless tool again in that session. Off: the list from before this switch.
+inline auto shardToolFit() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SHARD_TOOL_FIT", false); });
+}
+
+// SHARD_STEP_WINDOW (default false). The walkthrough is a window around the step the bot is on,
+// and the chronicle file is re-read when it changes. Off: the text from the first step, cached for the process.
+inline auto shardStepWindow() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SHARD_STEP_WINDOW", false); });
+}
+
+// SHARD_FREE_ON_DECISION (default false). A tool that hands the plan to the bot frees the slot on that call.
+// A trip, an ask, or a group keeps the slot only for that work. Off: the 60 minute lease.
+inline auto shardFreeOnDecision() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SHARD_FREE_ON_DECISION", false); });
+}
+
 // JP bots' chat model on the router. Empty uses LLM_MODEL, and the request is unchanged.
 inline auto jpLlmModel() -> std::string
 {
@@ -1556,6 +1602,14 @@ inline auto huntHelpFixOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.HUNTHELP_FIX", false); });
 }
 
+// Minutes a help row waits while GetChar cannot see the player (a zone change, or another map).
+// 0 ends on the next look. The row also ends if accounts_sessions is gone: logout deletes it, a zone keeps it.
+inline auto huntZoneGraceMin() -> uint32
+{
+    struct Tag;
+    return tickMemo<Tag, uint32>([] { return huntGraceMinutes(settingOr<uint32>("bots.HUNT_ZONE_GRACE_MIN", 10)); });
+}
+
 // SAGE_BOTS (job SG): a few mentor bots in the players' linkshell. false: no row is flagged,
 // none is logged in apart from the pool, and nobody answers in that shell.
 inline auto sageBotsOn() -> bool
@@ -1592,6 +1646,14 @@ inline auto fillerBotsOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FILLER_BOTS", false); });
+}
+
+// FILLER_HEAL_FIX: a synced filler is filled up on its first sync and when its synced level rises, a cure held by the
+// in-fight reserve logs "(MP reserve)", and an hourly heal census. false: old behaviour.
+inline auto fillerHealFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FILLER_HEAL_FIX", false); });
 }
 
 // How many fillers stay online. 1 to 8, default 4. They do not count toward MAX_ONLINE or MAP_CAP.
@@ -1942,6 +2004,46 @@ inline auto moveServicesOn() -> bool
     return freshStartOn() || settingOr<bool>("bots.MOVE_SERVICES", false);
 }
 
+// GUIDE_MISS_SHARED (default false). On: a Survival Guide a bot could not walk to is skipped by that bot for 10
+// minutes, and by everyone only after 3 different bots missed it inside 10 minutes; that closing ends after 10
+// minutes (bot_travel_plan.h GuideMisses). A hop that could register either prefers the guide when the bot already
+// holds a home point of the zone. Off: one miss switches the zone's guide off for every bot until restart.
+inline auto guideMissSharedOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.GUIDE_MISS_SHARED", false); });
+}
+
+// OUTPOST_AFTER_HOME (default false). Needs MOVE_WARPS and MOVE_SERVICES. On: a route may take the outpost
+// teleporter right after one Home Point warp into the bot's own nation's porter zone (both fees paid, level and
+// unlock gates unchanged). Those two are its paid hops: no chocobo or ferry after them. Off: a route holds one
+// paid shortcut, so that pair is never planned.
+inline auto outpostAfterHomeOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.OUTPOST_AFTER_HOME", false); });
+}
+
+// RIDE_KEEP (default false). Needs MOVE_SHIPS. On: a goal change while the bot is buying the ticket, walking to the
+// dock or waiting for a ferry or airship keeps that ride when the new goal lies across it, and plans again on
+// landing. Off: every goal change starts a new walk (ticket and dock state included).
+inline auto rideKeepOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.RIDE_KEEP", false); });
+}
+
+// FERRY_RIDE_FIX (default false). Needs MOVE_SHIPS. On: on a ferry or airship voyage zone the party meet keeps its
+// walk (the ride hop boards, the deck wait holds until the landing, the walk goes on from the far dock), and a walk
+// with a ride trip that ends on the voyage zone counts as boarded; a session end on the ship waits until the bot has
+// walked off the far dock, at most 30 min past the planned end (SMALLFIX, bot_module.cpp sessionShipHeld). Off: the meet ends the walk on the zone change into
+// the ship (no zone line there) and the ride funnel counts boarded 0.
+inline auto ferryRideFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FERRY_RIDE_FIX", false); });
+}
+
 // Hunting, roaming, fishing, crafting, a shop, a bazaar, the auction house, and the Dynamis
 // entry zone walk zone lines. false keeps travel(). It does not need MISSIONS.
 // FRESH_START forces this on. balance and placeAt stay instant. The Dynamis interior stays refused.
@@ -1968,19 +2070,81 @@ inline auto movePartyOn() -> bool
     return tickMemo<Tag, bool>([] { return freshStartOn() || settingOr<bool>("bots.MOVE_PARTY", false); });
 }
 
-// A party meet whose route search never gets a plan slot used to own the tick until logout,
-// with no walk line and no refusal. On: the meet logs why it is waiting, keeps 225ec8d's three
-// tries and closed hold, and travel()s after the third failure or ten minutes with no hop.
-// It never refuses a meet on its own clock. Off is 225ec8d's meet apart from log lines.
-inline auto meetFixOn() -> bool
+// MEET_KEEPS_TRIP (default false). A party-meet walk already going is not replaced by a bag, shop,
+// bazaar, farm, gather, fish, or craft errand. The bag errand also waits until its next step can
+// be finished, and while a level goal under 18 still has a meet town. Off: those plans replace the walk.
+inline auto meetKeepsTripOn() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.MEET_FIX", false); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.MEET_KEEPS_TRIP", false); });
+}
+
+// MEET_WALK_FIX (default false). A party-meet hop's clock scales with that hop's length, and the
+// trip budget is the sum of those clocks from the first start. A re-plan of the same hop does not
+// restart it. A ferry or airship does not spend it. The walk to the dock does. Inner Horutoto's
+// two Sarutabaruta doors are not a crossing. Off: one MOVE_HOP_MINUTES clock for the whole trip,
+// and the ruins stay joined.
+inline auto meetWalkFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.MEET_WALK_FIX", false); });
+}
+
+// MEET_TRIP_MAX_MINUTES (default 75). A party meet whose walking estimate is over this is not
+// started, and the route search stops at the same ceiling. 0 is treated as 75.
+inline auto meetTripMaxMinutes() -> uint32
+{
+    struct Tag;
+    return tickMemo<Tag, uint32>([] {
+        const auto minutes = settingOr<uint32>("bots.MEET_TRIP_MAX_MINUTES", 75);
+        if (minutes == 0)
+        {
+            return static_cast<uint32>(75);
+        }
+        return minutes;
+    });
+}
+
+// FARM_WALK_FIX (default false). A farm walk uses the party-meet per-hop clock (bot_meet_walk.h).
+// Each hop is its length at walking speed, times 1.5, and never under MOVE_HOP_MINUTES. A far
+// route can only raise the hop being walked. A re-plan of the same hop does not start it over.
+// A fight, a rest, a ride wait and a dungeon exit do not spend it. The one trip clock does not run.
+// A drop that is not this zone and not a neighbor loses to a nearer drop of the same item when the
+// on-foot hop count says so. A farm stopped for stuck bans that item, zone and route line for this
+// bot for 2 hours. A fight pauses the walk and the same hops resume, unless the bot died, changed
+// zone or the farm was stopped. A farm walk also takes the party no-progress clock: still within 40
+// of where a joined far route started, and not closing on the line, fails after MOVE_FALLBACK_SECONDS
+// (one other line, then "no progress", which also bans that line like a stuck). Off: one MOVE_HOP_MINUTES
+// clock for the whole trip, and the lowest zone id wins that tie. The no-progress clock stays the old one.
+inline auto farmWalkFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FARM_WALK_FIX", false); });
+}
+
+// PLAN_ARBITER_A (default false). A walk has one owner. endRoute from that owner ends it;
+// another owner's end does not. A different family starts a fresh walk. pfollow and follow
+// are one family and keep the hops. More than 3 fresh restarts in a minute keep the walk.
+// Off is today.
+inline auto planArbiterA() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PLAN_ARBITER_A", false); });
+}
+
+// PLAN_ARBITER_B (default false). Needs PLAN_ARBITER_A. While a fight owns the bot, the
+// walkers above combat are paused for this tick. A ride or a zone line is not paused.
+// A claim that is not hitting or being hit drops the pause after five minutes. Off, or
+// with A off, is today.
+inline auto planArbiterB() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return planArbiterA() && settingOr<bool>("bots.PLAN_ARBITER_B", false); });
 }
 
 // LVL18_FIX (default false). An unpartied level-18 bot hunts Even Match or easier, and only
 // a mob at or below its own level, on the meet walk while a hop list is in hand, HUNT is on,
-// and no party is in its zone. Tough is not kept, including when SAFE_SOLO_PICKS is off.
+// and no party is in its zone. Tough is not kept.
 // It kneels under 70% HP, and under 50% MP when the job has an MP pool, and the pick uses
 // that same bar. It does not kneel while engaged. A death while that hunt is in hand keeps
 // the zone off that bot's meet route for 60 minutes, up to four zones. If no walk remains,
@@ -1990,6 +2154,17 @@ inline auto lvl18FixOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.LVL18_FIX", false); });
+}
+
+// SOLO_PREY_SAFE (bot_solo_prey.h): an unpartied bot's solo pick, and the solo spot/camp liveness, skip the
+// per-zone avoid list (LINKSAFE: Buburimu's Bogy only). LINKSAFE: a lone pick (solo, farm, seeking, road hunt) of a
+// linking family needs no same-family mate in link range of the target or the walk to it (farm: a bounded 2-min wait);
+// with UNBLOCK grants, two farm deaths on one item in 2 h grant it. A party, an attack order and a named farm are not the
+// solo pick. Off: the old behaviour exactly.
+inline auto soloPreySafeOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SOLO_PREY_SAFE", false); });
 }
 
 // Fill seats from the camp zone, then one zone line, then two. A route over
@@ -2010,6 +2185,259 @@ inline auto partyLocalFirstOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_LOCAL_FIRST", false); });
+}
+
+// PULL_SAFE (default false; needs PARTY_LOCAL_FIRST). On: an Incredibly Tough party pull needs no linking mob on its path
+// and no aggressive mob within link range of the target (the Full window's link rule off does not skip it); the con
+// window is sized from min(level, main healer + 2), at most 2 under the level (highest WHM at camp, else highest
+// RDM/SCH; held 10 s after it leaves the count); exempt parties are judged as before; at a table camp a
+// non-row mob is pulled only at Very Tough or lower; one hourly "bots: pullsafe hour:" line. LINKSAFE: a linking family
+// is link-scanned at Tough and VT too; the Full window line carries the healer note. Off: the old pull path.
+inline auto pullSafeOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PULL_SAFE", false); });
+}
+
+// CAMP_DANGER (default false; bot_camp_danger.h). On, for parties with no real player: a party pull target whose family
+// links, or with an aggressive mob within link range of it, must stand within 45 yalms of camp; a camp spot with 2+
+// links/adds or 1 wipe in 30 min is hot for 60 min (the pick skips it, a party on it moves to the next spot of the row);
+// the Full window average counts a member 10+ levels above the next-highest as that level + 3; one hourly
+// "bots: campdanger hour:" line. The wipe count needs PARTY_LOCAL_FIRST on (wipes are only marked with it). Off: unchanged.
+inline auto campDangerOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_DANGER", false); });
+}
+
+// CAMP_HOT_BINDING (default false; bot_camp_danger.h section 5; needs CAMP_DANGER and PARTY_LOCAL_FIRST). On, for parties
+// with no real player: the table pick takes a free cool camp, then a free one hot only from links, then a full one, and a spot
+// that wiped a party last; two wipes on one spot within 8 h keep it hot 6 h (table bot_camp_wipes, read by every map process
+// each minute); a party on a spot that wiped a party, with no cool one in its row, leaves for a free cool camp; a camp given
+// as coordinates is remembered by zone and 40-yalm cell; and an aggressive mob 10+ levels over the party within 30 yalms
+// of a camp it arrives at is logged (nothing is refused for it). Off: unchanged, no table.
+inline auto campHotBindingOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_HOT_BINDING", false); });
+}
+
+// CAMP_HOT_WIDER (default false; bot_camp_danger.h section 6; needs CAMP_HOT_BINDING, CAMP_DANGER and PARTY_LOCAL_FIRST). On,
+// for parties with no real player: a slow wipe counts for the camp with its dead within 50 yalms (30 before); every camp
+// within 40 yalms of a wipe's dead, on that floor, is hot from it, and wipes that close together count as two on one spot
+// (table bot_camp_wipe_ground); a party walking to such a camp, arriving at it or camped on it asks once for a cool one; and
+// a cool camp up to 4 zone lines off is taken before one that wiped a party. Off: unchanged, no table.
+inline auto campHotWiderOn() -> bool
+{
+    struct Tag;
+    return campHotBindingOn() && campDangerOn() && tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_HOT_WIDER", false); });
+}
+
+// DEATH_LOG (default false; bot_death_log.h). On: one "bots: death:" line per bot death, a tail on the wipe lines (camp
+// spot or cell, hot or not, killer family and whether it was capped, who could sleep an extra monster and what came of it)
+// and one hourly "bots: death hour:" line. Logging only.
+inline auto deathLogOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.DEATH_LOG", false); });
+}
+
+// PARTY_SLEEP_FIX (default false; bot_sleep_fix.h). On: black mages at 20+ and red mages at 25+ buy Sleep where the server
+// sells it by conquest place, a party's black mage trains enfeebling magic on the camp's monster, and an extra monster is
+// slept by one member who knows the spell, with Elemental Seal first.
+inline auto partySleepFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_SLEEP_FIX", false); });
+}
+
+// RAISE_KNOWN_FIX (default false; bot_raise_known.h). On: a bot can raise only when it has learned Raise and has the MP for it
+// or a short rest away. Offers, party chat, the brain and dead bots waiting for one all ask that. Asked and nobody can: one
+// line says so.
+inline auto raiseKnownFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.RAISE_KNOWN_FIX", false); });
+}
+
+// HEALER_SPELL_GOALS (default false; bot_healer_goal.h). On: a white mage at 11+ and a red mage at 14+ save for Cure II before
+// gear, and may spend all their gil above SHOP_GIL_FLOOR on it. Sold in Selbina, and in the three cities by conquest place.
+inline auto healerSpellGoalsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.HEALER_SPELL_GOALS", false); });
+}
+
+// SPELL_FUND_KEEP (default false; bot_spell_fund.h; acts with PARTY_SLEEP_FIX or HEALER_SPELL_GOALS). On: a mage that saves
+// for Sleep or Cure II takes a free road instead of paying a hop from its savings, when its real time is inside spellfund::roadLimit.
+inline auto spellFundOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SPELL_FUND_KEEP", false) && (partySleepFixOn() || healerSpellGoalsOn()); });
+}
+
+// HOP_PURSE_CAP (default false; bot_spell_fund.h). On: every bot leaves out a paid hop dearer than half its purse when a road
+// without it is inside spellfund::roadLimit. Not for ferries, trips with a real player, and rescues.
+inline auto hopPurseCapOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.HOP_PURSE_CAP", false); });
+}
+
+// LINK_SCAN_ALL (default false; bot_pull_safe.h; needs PULL_SAFE). On: a bot-only party with nobody able to sleep a second
+// monster now pulls no linking monster with a mate near it or its path, whatever its con; lifted for a camp after 3 dry minutes.
+inline auto linkScanAllOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.LINK_SCAN_ALL", false); });
+}
+
+// SELL_LOOT (default false; bot_sell_loot.h; needs SHOPPING). On: a bot sells its surplus and spare gear before it buys, and
+// whenever it is alone or in an idle bot party in a town with a vendor; the purge spares what a vendor would buy until the
+// bag is full; one "bots: gil hour:" line an hour.
+inline auto sellLootOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SELL_LOOT", false); });
+}
+
+// HEALER_LOOT_FIRST (default false; bot_healer_loot.h; needs HEALER_SPELL_GOALS and SELL_LOOT, and what those need). On: in a party of bots only, the
+// healer lots what the bots would sell and the others pass, until it can pay for Cure II.
+inline auto healerLootOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] {
+        return settingOr<bool>("bots.HEALER_LOOT_FIRST", false) && healerSpellGoalsOn() && sellLootOn() && smallPurseOn() && naturalMagicOn() &&
+               settingOr<bool>("bots.SHOPPING", false);
+    });
+}
+
+// FAMILY_DANGER (default false; bot_family_danger.h). On: a mob family (m_Family) that wipes 2 full bot parties within
+// 8 h, server-wide (table bot_family_wipes, read by every map process each minute), may be pulled by a bot party at
+// most Very Tough for 6 h; an IT target of it is refused as an unsafe skip (the camp clock runs). Parties with a real
+// player, "pull anyway" and asked-for mobs keep today's rules. Wipes are only marked with PARTY_LOCAL_FIRST on.
+// One hourly "bots: familydanger hour:" line (first hour from the process start), and a cap already in the table is
+// logged once at the first read ("from the table"). Off: unchanged (no table read or write).
+inline auto familyDangerOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAMILY_DANGER", false); });
+}
+
+// NO_JUGNER_PARTY_CAMPS (default false; bot_no_jugner.h; owner card Dec 21: "Let's kill Jugner as a party leveling
+// spot."). On: a bot party's camp pick (table, wiki, legacy findCamps, remote, pilot) leaves Jugner Forest out, and the
+// zone presence plan seeds no party there. NOJUGNER2: no new bot-only camp opens there by any path (autoCamp too), and a
+// party left standing there re-forms and heads out or disbands. A camp that ran before the switch went on finishes. A
+// party with a real player, a farm and a trip may still camp there. Solo, farm, gathering, missions and travel are
+// untouched. Logs "bots: party camps skip Jugner Forest (owner rule)" once per process at the first skipped pick and
+// "bots: <leader>'s party does not camp in Jugner Forest (owner rule): looks for another camp". Off: unchanged.
+inline auto noJugnerPartyCampsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.NO_JUGNER_PARTY_CAMPS", false); });
+}
+
+// QUFIM_BAND_CAMPS / DELKFUTT_BAND_CAMPS (default false; bot_band_camps.h; need CAMP_TABLE_WIKI). On at startup: Qufim
+// Island gets a party row for 27-29 (Acrophies), Lower Delkfutt's Tower one for 26-27 (Bogy). At most two
+// bot parties per Qufim row and one in Delkfutt, and no fresh pick while a real player is in the zone. Two switches: the
+// Delkfutt camp is one small group beside linking Gigas, so it is judged by itself. Off: unchanged.
+inline auto qufimBandCampsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.QUFIM_BAND_CAMPS", false); });
+}
+
+inline auto delkfuttBandCampsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.DELKFUTT_BAND_CAMPS", false); });
+}
+
+// DELKFUTT_TOUGH_26 (default false; bot_band_camps.h; needs CAMP_TABLE_WIKI, not DELKFUTT_BAND_CAMPS). On at startup:
+// Lower Delkfutt's Tower gets a party row for level 26 only, on the Gigas and Goblins (27-30), which check Tough there.
+// A full bot party on it prefers 29 and up, not Very Tough and up. Bot-only parties, at most two. Off: unchanged.
+inline auto delkfuttTough26On() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.DELKFUTT_TOUGH_26", false); });
+}
+
+// QUFIM_NM_GUARD (default false; bot_band_camps.h; needs QUFIM_BAND_CAMPS). On, for the Qufim 27-29 row only: while
+// Trickster Kinetix or a Light Elemental is up within 45 yalms of a spot, the spot is not picked, a pull near one is
+// refused or broken off, and a bot-only party camped there leaves the spot once. Off: unchanged.
+inline auto qufimNmGuardOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.QUFIM_NM_GUARD", false); }) && qufimBandCampsOn();
+}
+
+// KAZHAM_RIDE (default false; bot_kazham_ride.h; needs MOVE_SHIPS). On: one bot at a time (level 53+) gets the Kazham
+// airship pass and makes a logged round trip Port Jeuno -> Kazham -> Yuhtunga G-6 -> home by the ship, and a holder of the
+// pass is not moved over the sea by an instant travel because of it. A bot this gave the pass to keeps that guard and its
+// way home with the switch off. Off, and no such bot: unchanged.
+inline auto kazhamRideOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.KAZHAM_RIDE", false); });
+}
+struct Bot;
+auto kazhamRideBusy(uint32 charId) -> bool; // on a trip or on its way home: nobody else may take or move it
+// True: an instant move between these zones is refused (the rule only, no log).
+auto seaRefused(const CCharEntity* PChar, xi::ZoneId from, xi::ZoneId to, std::string_view source) -> bool;
+// The same from where the character stands, logged once per bot per 10 minutes.
+auto seaJumpStopped(const CCharEntity* PChar, xi::ZoneId to, std::string_view source) -> bool;
+auto seaPlaceStopped(uint32 charId, xi::ZoneId to) -> bool; // a login placement of an offline marked bot
+void kazhamRideSchedule(std::vector<Bot>& online, timer::time_point now);
+auto kazhamRideOwns(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+auto kazhamGateHold(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // Port Jeuno's paid door: its event stays open while the bot walks through
+auto kazhamBerths(const CCharEntity* PChar) -> bool; // this rider waits on the pier and boards on the deck (bot_kazham_ride.h berthOf)
+auto kazhamRideRests(uint32 charId) -> bool; // on foot: it may kneel and heal. Not at a berth or aboard
+auto kazhamRideScroll(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool; // the last way home is being read
+auto kazhamRideFights(const Bot& bot, bool foe, timer::time_point tick) -> bool; // this tick is the fight's. Never for more than 3 min in a row
+void kazhamRideDrive(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
+
+// PARTY_CAMP_ROAD_FIX (default false; bot_road_pen.h). On: the party camp pick's road test ("only road crosses a
+// penalised zone line") counts only stalls of party-type walks (party, pfollow, follow, camp, recruit) at a line, not
+// farm, solo, mission or citizen stalls; round 2: the recruit/invite gate's same road test does too. The planner's line
+// order still reads every walk's stalls. Logs "bots: <leader>'s party camp road kept: <zone> (...)" and "bots:
+// <candidate> invite road kept: <zone> (...)" once per bot and zone per 30 min when the old rule would have closed that
+// road. Off: unchanged.
+inline auto partyCampRoadFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_CAMP_ROAD_FIX", false); });
+}
+
+// PARTY_ZONE_INVITE_FIX (default false; bot_join_guard.h inviterOffMap). On: a bot does not accept another bot's party
+// invite while that leader is mid zone change and off the zone lists; it accepts once the leader's party is loaded in the
+// new zone. Such an accept came back through the world server just after the zone-in and inserted the leader's
+// accounts_parties row twice. A real player's invite or accept is never held by it. Logs the join guard's "bots: <leader>
+// between zones, join held (inviter zoning; ...)". Off: unchanged.
+inline auto partyZoneInviteFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_ZONE_INVITE_FIX", false); });
+}
+
+// PARTY_CAMP_WALK_FIX (default false; bot_camp_walk.h). On: a party head-out counts 12 min a zone line (was 15), so a
+// 2-line camp fits its 25 min; when no camp fits or none is in reach, camps rank by prey tier, then foot hops, and the
+// random top two is only between equal hops; a camp whose spots are all taken is passed over while another has a free one.
+// With the limit on, the nearer camp wins at equal prey tier and crowding. The idle line of a party walking to a camp with members in other zones says
+// "on the way, party split over zones (<n> hops left)", the hourly idle census counts minutes per state and reason, and
+// "bots: camp pick:" / "bots: camp arrival:" lines are logged. Off: unchanged, the idle lines too.
+inline auto partyCampWalkFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_CAMP_WALK_FIX", false); });
+}
+
+// PARTY_COHESION (default false). On: a bot party whose leader is on another map than its camp hands
+// the lead to a member at camp (3+ there), and a camped member does not start a solo errand
+// (wage shop trip, farm, citizen trip, outpost supply or chocobo licence walk). Off: unchanged.
+inline auto partyCohesionOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.PARTY_COHESION", false); });
 }
 
 // PARTY_HOLDS_TRIPS (default false). On: a bot in a bot-only party whose recruit row has a camp
@@ -2038,40 +2466,12 @@ inline auto formCampMin() -> uint32
     return tickMemo<Tag, uint32>([] { return settingOr<uint32>("bots.FORM_CAMP_MIN", 10); });
 }
 
-// APART_HOLD_CAP (default false). On: the head-out holds that used to last forever (the leader away from the group,
-// a party with no recruit row and no pull, a returnUntil that skips the drop check) end after kLeaderWalksCapMs.
-// Off: those holds are unchanged.
-inline auto apartHoldCapOn() -> bool
-{
-    struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.APART_HOLD_CAP", false); });
-}
-
-// CAMP_POINT_SHARED_BAN (default false). On: a camp point three different leaders cannot reach is skipped by every
-// camp pick for 24 hours. Off: each leader forgets a stuck point on its own, after 30 minutes.
-inline auto campPointBanOn() -> bool
-{
-    struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_POINT_SHARED_BAN", false); });
-}
-
 // CAMPS_GUSGEN_OUTPOST (default false). Gusgen's low floors and a Valkurm camp near the outpost
 // join the camp list for that level band. Off: those rows are not camps. Not forced by FRESH_START.
 inline auto campsGusgenOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMPS_GUSGEN_OUTPOST", false); });
-}
-
-// CAMP_STALL_GUARD (default false). On: a camp whose puller is missing, dead, zoning or in another zone names a new
-// one, except a party with a real player or a camp a player ordered. A bot-only party with no pull look for 10 minutes
-// drops the camp; fighting, raising and resting refresh that look. A head-out that runs out inside the camp zone,
-// short of the spot, counts as a failed walk. Off: the puller is left as named, and a cap inside the zone still
-// counts as arrived.
-inline auto campStallGuardOn() -> bool
-{
-    struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_STALL_GUARD", false); });
 }
 
 // CAMP_WALK_FROM_TOWN_FIX (default false). On: two failures of the head-out walk itself, started in the same
@@ -2095,57 +2495,144 @@ inline auto farRouteFixOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_ROUTE_FIX", false); });
 }
 
+// LINE_CROSS_FIX (default false). On: no walk, except one behind a real player, takes a zone line whose landing is cut off on the navmesh
+// (bot_party_local.h kIslandLandings: Carpenters' Landing z022 -> Jugner Forest). Read when a zone's lines load, once
+// per map process, so a change needs a restart. Off: the line is a road.
+inline auto lineCrossFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.LINE_CROSS_FIX", false); });
+}
+
+// HOMEPOINT_FIX (default false). On: a long walk drops its own via point when that point is on a piece of navmesh cut off from
+// the goal, and a bot whose saved spot in a city is on such a piece logs in on the floor beside it. Off: both as before.
+inline auto homepointFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.HOMEPOINT_FIX", false); });
+}
+
+// FAR_DEEP_SEARCH (default false). On: a far plan's forward search that the server's query (2048 nodes) leaves short is asked
+// again on the same navmesh with the module's own query and more nodes (bot_far_deep.h), in the same far-slice turn and on
+// the same clock. A whole path is walked. A partial one replaces the server's only when it ends 20 yalms nearer. A walk that
+// starts over 200 yalms from its line goes to the far planner even when the line's stand is known; when that plan fails it goes
+// back to the stand. Off: one search, as before.
+//
+// BUILD OPT-OUT: bot_far_deep.cpp reads DetourNavMesh's private member navMesh_. If a server update renames it and that file no
+// longer compiles, define BOTS_NO_DEEP_SEARCH: take the comment marks off the next line, or build with
+// -DCMAKE_CXX_FLAGS=-DBOTS_NO_DEEP_SEARCH. The module then has the server's search only, and FAR_DEEP_SEARCH does nothing.
+// #define BOTS_NO_DEEP_SEARCH
+inline auto farDeepOn() -> bool
+{
+#ifdef BOTS_NO_DEEP_SEARCH
+    return false;
+#else
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_DEEP_SEARCH", false); });
+#endif
+}
+
+// The deep search from `from` to `to` (bot_far_deep.cpp). Empty: the zone has no Detour mesh. No points: nothing found.
+struct DeepFarPath
+{
+    std::vector<position_t> points;
+    bool                    partial{};
+    bool                    outOfNodes{};
+};
+auto deepFarPath(NavMesh* mesh, const position_t& from, const position_t& to) -> std::optional<DeepFarPath>;
+
+// NPC_REACH_FIX (default false). On: a walk to an NPC goes on until the bot is as close to the NPC as its caller asked, not to
+// the ring slot beside it, and a slot that cannot give that is a stuck walk, not an arrival. Bazaar rows, three Jeuno crafter
+// places and Arnau's stand move to real ground, and the two Jeuno stables are not chosen (bot_npc_reach.h). Off: as before.
+inline auto npcReachFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.NPC_REACH_FIX", false); });
+}
+
+// GEYSER_STEP_FIX (default false). On: a mission step that is a trigger area (walkArea) starts from a point on the navmesh, and
+// its last yalms are walked to the area's own point, never to a ring slot beside an NPC that stands there. Dangruf Wadi's
+// geyser (Bastok 1-2) needs both. Off: as before.
+inline auto geyserStepFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.GEYSER_STEP_FIX", false); });
+}
+
 // FAR_PROBE (default false). Logging only. On: a partial-final far plan logs once an hour per zone, line and
 // end (rounded to 10 yalms) where the forward search stopped, where the reverse search stopped, and the gap
-// between them. Once an hour on the Meriphataud Mountains map, four fixed navmesh searches (the same findPath
-// the far planner uses, one a tick through the far slice) log full, partial or none. Off: neither runs.
+// between them. Once an hour, on each map that has the zone, the fixed navmesh searches in bot_stall.h (the
+// same findPath the far planner uses, one a tick through the far slice) log full, partial or none. Meriphataud
+// Mountains is four searches around z3b2. Jugner Forest is the z020, z2u2 and z022 arrivals and the high ground,
+// each to the z2w2 stand. Each guardWalk give-up also logs "stuckat": the bot's own position ("stuck going to"
+// names the target), with one search each way between the two and its speed, animation and event. Off: none of these run.
 inline auto farProbeOn() -> bool
 {
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_PROBE", false); });
 }
 
-// ARRIVED_CAMP_CAP (default false). On: a party that has reached its camp after a head-out, with a healer and at
-// least min(3, size) members at the spot (40 yalms, HP at least 70), names a puller who is alive at that spot and
-// pulls with who is there, sized by those members. A bot in another zone is not named. The far-member skip is that
-// same healer bar, and only for the pull this arrival opened: an established camp, an ordered camp, a mission pull
-// and a real player's party keep today's wait. After that arrival, a replacement invite has to be in the camp zone,
-// or on a walk inside the hop cap when MOVE_PARTY is on. Still no Pull 20 minutes after arrival, and not while the
-// party is fighting, resting or raising, drops the camp. Off: partyReady (every member within 15 yalms) stays the
-// gate, and invites are unchanged. The idle line "arrived, waiting for members" is not this switch.
-inline auto arrivedCampCapOn() -> bool
+// FAR_ROAD_BRIDGES (default false). On: a far plan that ends partial within 40 yalms and 3 yalms
+// of height of a known road gap walks that gap once the collision mesh has accepted the ground,
+// then plans again from the other side. The gap is Meriphataud z3b2, from the logged dead end
+// (-276.9, -13.5, 171.0) to the lowland (-262.6, -14.1, 266.8). A refused row is not walked.
+// FAR_ROAD_BRIDGES_DRYRUN (default true) logs the samples and does not walk. 60 seconds, or the
+// switch turned off, walks back along the same samples. Off: a partial final stays final.
+inline auto farRoadBridgesOn() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.ARRIVED_CAMP_CAP", false); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_ROAD_BRIDGES", false); });
 }
 
-// S415 R37 (default false; read only with PARTY_LOCAL_FIRST on). On: one camp-stay clock (bot_pull_clock.h) replaces the
-// stall escapes (step-up, short lift, composition escape, link lift, dry clock and give-up, cap-stuck give-up). Each
-// Waiting look says why nothing went out; only prey reasons count; 6 min of them moves the party (spot, camp, drop);
-// nothing widens: a Full party with a real healer has VT..IT from the start (a family mark here: the Mid window).
-// Off: the R19-R36 escapes exactly as before.
-inline auto pullClockV2On() -> bool
+// FAR_ROAD_BRIDGES_DRYRUN (default true). With FAR_ROAD_BRIDGES on: one ground line per row per
+// hour, and no bot walks the gap. Meriphataud is left out of that scan while FAR_VIAS is on, and
+// logged while FAR_VIAS is off. false: a row the collision mesh accepted is walked.
+inline auto farRoadBridgesDryRun() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.PULL_CLOCK_V2", false); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_ROAD_BRIDGES_DRYRUN", true); });
 }
 
-// S415 R53 (default false; read only with PARTY_LOCAL_FIRST on). On: a second wipe of one party in one zone within 60 min
-// marks that zone for the party for 3 h (pullcap::noteRepeatWipe); a party held over a low healer waits for 90% MP before
-// a pull; the link rule counts linkers along the pull's path, whatever way they face. Off: as before.
-inline auto wipeGuardOn() -> bool
+// FAR_VIAS (default false). On: Meriphataud z3b2 and z3b0 join the road east of the canyon once
+// per hop. The join is the nearest via whose straight line does not cross the canyon barrier,
+// when that via is within 200 yalms. A bot already past the last via aims at the zone line.
+// The cursor only moves forward. Passed means within 15 yalms, or across the segment to the
+// next via and within 60 yalms of it. Farther than 200 yalms keeps today's zone line; one
+// partial-final plan to that line joins once with the same pick and no distance cap, and that
+// join starts a fresh chain. No path, or two partial-final plans, skips that via. Two skips
+// in a row, or more aim changes than the via count plus 2, is today's walk, including the
+// road bridge. While a row is steering, that bridge is not consulted. Off: the far walk is
+// unchanged, and the Meriphataud dry-run line is logged as before.
+inline auto farViasOn() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.WIPE_GUARD", false); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_VIAS", false); });
 }
 
-// WALKS2 A (default false; read only with PARTY_LOCAL_FIRST on). On: a bot member in another zone does not hold a
-// camped party's pull once 4 members stand at camp and one of them can heal (bot_party_ready.h farMemberFree). Off: the
-// 5-minute away hold per member, as before.
-inline auto pullWithoutFarOn() -> bool
+// FAR_VIAS_ROLANBERRY (default false, needs FAR_VIAS). On: Rolanberry Fields z326, z324 and z320 take the
+// same via walk, on the road west of the central high ground. A trip that starts on the zone line's own side
+// of that ground keeps today's walk, unless its plan ends in a partial final. Off: no Rolanberry row is read.
+inline auto farViasRolanberryOn() -> bool
 {
     struct Tag;
-    return tickMemo<Tag, bool>([] { return partyLocalFirstOn() && settingOr<bool>("bots.PULL_WITHOUT_FAR", false); });
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_VIAS_ROLANBERRY", false); });
+}
+
+// FAR_VIAS_JUGNER (default false, needs FAR_VIAS). On: Jugner Forest z2w2 (Batallia), z2w8 (Carpenters' Landing) and z2w0
+// (La Theine) take the same via walk, on the road west of the raised ground. A hop that starts at the King Ranperre's Tomb
+// landing, or on the zone line's own side of the ridge, keeps today's walk. Off: no Jugner row is read.
+inline auto farViasJugnerOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_VIAS_JUGNER", false); });
+}
+
+// FAR_VIAS_CARPENTERS (default false, needs FAR_VIAS). On: Carpenters' Landing z020 (the southern line to Jugner Forest) takes
+// the same via walk, from the Northern San d'Oria side down to the landing below the cliff. Off: no Carpenters row is read.
+inline auto farViasCarpentersOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.FAR_VIAS_CARPENTERS", false); });
 }
 
 // S415 R16 PARTY_LOCAL_FIRST: prune startHeadOut's apart tables and the drop holds / invite origins (once a minute).
@@ -2199,6 +2686,58 @@ inline auto questTripMinutes() -> uint32
 inline auto questGroupsOn() -> bool
 {
     return freshStartOn() || settingOr<bool>("bots.QUEST_GROUPS", false);
+}
+// QUEST_GROUPS_FIX (default false; FRESH_START does not force it). A fight or battlefield that is too hard solo
+// stays held through the gate's 5 s throttle, and groups bots stuck on that same fight (any nation, field or
+// battlefield). A level that cannot enter is not grouped.
+inline auto questGroupsFixOn() -> bool
+{
+    return settingOr<bool>("bots.QUEST_GROUPS_FIX", false);
+}
+// QUEST_TRUSTS (default false; FRESH_START does not force it). That same fight calls the trusts the bot knows
+// before it waits on a group, or walks the nation trust quest when it knows none.
+inline auto questTrustsOn() -> bool
+{
+    return settingOr<bool>("bots.QUEST_TRUSTS", false);
+}
+// QUEST_FIGHT_FIX (default false). A mission NM fight is judged with every trust the bot can call before it calls any
+// (skipped with a named reason if that still loses), a battlefield is entered freely with a real player in the party,
+// at floor - 3 in a bot-only party, else at the floor (trusts never lower it), a 1-PC party counts as solo, and the same fight giving up 3 times with no change parks it
+// until the bot levels or groups. Hourly census line. bot_quest_fight.h.
+inline auto questFightFixOn() -> bool
+{
+    return settingOr<bool>("bots.QUEST_FIGHT_FIX", false);
+}
+// SAND1_FARM_FIX (default false). The farm index keeps region droppers that have not spawned yet and adds them once
+// they have a point (King Ranperre's Tomb Ding Bats, San d'Oria 1-2 scales 1112), and a mission farm leg with no source
+// stops after 40 minutes ("mission farm source missing") instead of waiting forever. bot_farm_unplaced.h.
+inline auto sand1FarmFixOn() -> bool
+{
+    return settingOr<bool>("bots.SAND1_FARM_FIX", false);
+}
+// MISSION_TURNIN_FIRST (default false; bot_turnin_first.h). A bot whose current nation step is a turn-in it already
+// holds (San d'Oria 1-2 scales 1112 and the like) starts no chocobo licence or job-unlock walk or farm, so the nation
+// trip takes the turn-in, only while that trip is set or the mission wait is over or a short start delay, at most 20 min
+// of yielding per bot and step (longer while the trip keeps moving). A party, camp or real-player hold is no yield.
+// A licence or job trip already running is left alone. Off: unchanged.
+inline auto missionTurninFirstOn() -> bool
+{
+    return settingOr<bool>("bots.MISSION_TURNIN_FIRST", false);
+}
+// JOBQUEST_NOPATH_FIX (default false; bot_job_nopath.h). A job-quest step that stops "no path" backs off 30 s, 5 min,
+// 20 min, 1 h, then 6 h per (bot, step); a route fail that names a missing pass, permit or ticket parks that unlock 6 h
+// (ferry ticket 1 h) for the bot so the goal picker takes the next goal. FAMCAP: a "cutscene N unknown" job stop uses the same ladder, and
+// Morjean's default greeting 601 gets one more talk instead of a stop. Off: unchanged.
+inline auto jobquestNopathFixOn() -> bool
+{
+    return settingOr<bool>("bots.JOBQUEST_NOPATH_FIX", false);
+}
+// TRUST_UNLOCK (default false; owner 2026-12-17). Where QUEST_TRUSTS would arm the nation trust walk, the starter
+// spell is learned and the quest completed directly; 1 in 4 bots (charId % 4 == 0) walk the quest as cover and learn the
+// spell however that walk ends. Each calendar month the bot gets the login-campaign ciphers and trades them at a registrar.
+inline auto trustUnlockOn() -> bool
+{
+    return settingOr<bool>("bots.TRUST_UNLOCK", false);
 }
 struct Bot;
 // True when questGroupTick would send at least one invite now. loadFoot false does not load a cold foot cache.
@@ -2393,20 +2932,27 @@ inline auto subjobHelpersOn() -> bool
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SUBJOB_HELPERS", false); });
 }
 
+// SUBHELP_FIX (default false). A subjob-help job ends after 20 min with no item, or 30 min with under 1 item per 10
+// kills (needy bots granted the item when grants are on), and a subjob-help party never takes a party camp. Off: unchanged.
+inline auto subhelpFixOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SUBHELP_FIX", false); });
+}
+
+// NO_HEALER_NEAR (default false). A forming bot party with no healer and a free seat does not head out to a camp more
+// than 2 zone lines from any member; it keeps recruiting (the recruit clocks bound it). Off: unchanged.
+inline auto noHealerNearOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.NO_HEALER_NEAR", false); });
+}
+
 // How many subjob helpers stay online. 1 to 8, default 2. They do not count toward MAX_ONLINE or MAP_CAP.
 inline auto subjobHelpersOnline() -> uint32
 {
     struct Tag;
     return tickMemo<Tag, uint32>([] { return subhelp::onlineWant(settingOr<uint32>("bots.SUBJOB_HELPERS_ONLINE", 2)); });
-}
-
-// SUBJOB_ROUTE_FIX (default false). A subjob farm keeps the quest zone, where the bot stands, and
-// any other zone whose on-foot walk fits the hop cap. A zone past that cap is not the walk.
-// Off: the old rank, which can pick a living drop in that far zone. Not forced by FRESH_START.
-inline auto subjobRouteFixOn() -> bool
-{
-    struct Tag;
-    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.SUBJOB_ROUTE_FIX", false); });
 }
 
 // Level at which a yielded subjob step is tried again. Missing key is 30.
@@ -2823,6 +3369,8 @@ struct ShopTrip
     timer::time_point until{};
     timer::time_point begun{};     // S415 R32: when beginTrip made it (a trip from before the leader's recruit row is dropped)
     bool              partyTown{}; // a weapon buy that may finish while a party is idle in this town
+    bool              loot{};       // SELL_LOOT: sell the whole surplus, whatever room or price it started for
+    bool              presold{};    // SELL_LOOT: a buy that already sold what it could at this counter
     bool              smallPurse{}; // log "(small purse)": the purse was under the old 1000 reserve
     bool              earlyBuy{};   // SMALL_PURSE trip. One that spends nothing waits before another ask
     uint32            fundGil{};    // a sell that stops once the purse can pay this, even when the bag has room
@@ -2964,9 +3512,11 @@ struct MissionTrip
     timer::time_point rankFarm{};      // when this crystal hunt started; unset while walking to the guard
     timer::time_point rankPause{};     // a real player joined during the hunt; the clock waits
     timer::time_point farmScan{};      // last missionFarmSpot lookup; the spawn is reused until this ages out
+    timer::time_point farmWaitSince{}; // SAND1_FARM_FIX: when this leg's "no source" wait started; unset while a source is known
     bool              farmLeg{};       // runFact: the current fact is a Kind::Farm drop leg (not an NM, slay, or battlefield)
     uint8             hops{};
     uint8             talkTries{}; // talks sent that did not open the event; two retries, then the trip stops
+    uint8             defaultRetalks{}; // FAMCAP: talks sent again after an NPC's default greeting (jobnopath::defaultGreetingRetalk)
     bool              talkWaitLogged{}; // the zone or range wait for this talk has been logged
     const char*       hopLeg{};    // ferry, maw, or waypoint leg under this step's index; a new name clears the talk
     timer::time_point leftAt{};
@@ -3082,6 +3632,7 @@ struct Bot
     bool                        headingOut{};    // this trip ends near the camp spot, not merely in its zone
     timer::time_point           nextHeadOut{};   // don't look for a camp to leave town again before this
     std::optional<Place>        partyMeet{};     // walking to this town to form a party; empty when it is not
+    uint32                      meetTripGen{};   // MEET_KEEPS_TRIP: bumps on each new meet assignment. The keep log is once per errand per this.
     uint16                      roadZone{};      // LVL18_FIX: zone of the road hunt in hand; 0 when that hunt is not
     bool                        roadCooled{};    // LVL18_FIX: this bot has cooled zones; skips the book lookup otherwise
     bool                        withPlayer{};    // its party has had a real player in it
@@ -3129,6 +3680,42 @@ struct Bot
     uint16                      gateFact{ 0xFFFF }; // factIndex of the gated step
     timer::time_point           gateSince{};
     timer::time_point           gateLookAt{};    // last group search
+    uint16                      gateZone{};      // QUEST_GROUPS_FIX: zone of the fight
+    uint32                      gateTarget{};    // battlefield id, or the NM's npc id
+    uint8                       questAttempt{};  // 0 none, 1 a quest group is trying, 2 trusts were called, 3 both
+    uint8                       questAttemptNation{};
+    uint16                      questAttemptMission{};
+    uint16                      questAttemptFact{ 0xFFFF };
+    uint8                       trustQuest{}; // 0 off, 1 walking the nation trust quest
+    timer::time_point           trustQuestSince{}; // when that walk started. 30 minutes, then it backs off
+    timer::time_point           trustZoneAt{};     // that walk last entered a zone (trustwalk::questExpired)
+    uint16                      trustZone{};       // the zone it was in then
+    uint8                       trustRc{};            // last trustrc log state; a repeat of the same state is not logged
+    uint8                       trustStopNation{ 0xFF }; // mission last stopped so this bot could learn a trust
+    uint8                       trustStopMission{ 0xFF };
+    timer::time_point           trustStopAt{};
+    uint8                       trustTalks{};
+    uint8                       trustRouteFails{}; // route failures on this trust walk. 3 gives up and does not grant
+    timer::time_point           trustPriceAt{};    // last cold on-foot price. A new zone waits 10 min unless it is already cached
+    uint16                      trustFarZone{ 0xFFFF }; // zone the "too far" line named. Another zone logs again
+    timer::time_point           trustWait{};
+    uint16                      trustList[5]{};
+    uint8                       trustListN{};
+    uint8                       trustListAt{};
+    uint16                      trustFact{ 0xFFFF };
+    bool                        trustTried{};
+    bool                        trustRelease{};
+    bool                        trustSaid{};
+    // TRUST_UNLOCK monthly ciphers. The granted month itself is the char var "[bots]cipherMonth".
+    std::int32_t                cipherMonthSeen{};    // month this login already settled; 0 not yet
+    timer::time_point           cipherCheckAt{};      // next cheap look (month, held cipher). Not every tick
+    uint16                      cipherItem{};         // cipher being traded; 0 none
+    uint16                      cipherSpellId{};      // the spell it teaches
+    uint8                       cipherFails{};        // failed trades this attempt. 3 drop it for 24 h
+    timer::time_point           cipherSince{};        // attempt start (trustwalk::kCipherWalkMin)
+    timer::time_point           cipherWait{};         // next trade send / route retry
+    timer::time_point           cipherSent{};         // last trade sent; no cutscene by +10 s is a failure
+    std::map<uint16, timer::time_point> cipherDropUntil; // per cipher: no attempt before this
     GoalKind                    goalKind{ GoalKind::None };
     uint8                       goalJob{};       // level or unlock job the current goal names
     uint8                       goalAt{ 0xFF };  // index in goals. 0xFF when there is no current goal
@@ -3220,7 +3807,7 @@ struct Bot
     uint8                       subjobPackWaits{}; // linking-pack waits already logged. Two, then ask or level
     bool                        subhelpHand{};     // in a helper party. Cleared when that job ends. Not an agreed ask
     timer::time_point           subjobHelpGoneAt{}; // helper left the member list; kPlayerGoneGrace, then "left"
-    uint8                       errandGateLevel{}; // ERRAND_DEATH_LEVEL_GATE: main level when the death guard fired. 0: no hold
+    uint8                       errandGateLevel{}; // main level when the death guard fired. 0: no hold
     uint8                       errandGateKind{ 0xFF }; // which errand clock that hold owns (noteErrandDeath's kind)
     timer::time_point           errandGateUntil{}; // the clock value this hold wrote; cleared only when it still matches
     timer::time_point           errandGateArmed{}; // when this hold started. It lifts 24 h later, level and party aside
@@ -3271,6 +3858,7 @@ struct Bot
     bool                        bstFoodOn{};     // pet food was equipped for Reward; the jug goes back on after
     uint8                       bstCharmHold{};  // wearOwned skips this many passes so a charm piece stays on for the attempt
     timer::time_point           missionNext{};    // next eligibility check when no trip is active
+    timer::time_point           missionFailUntil{}; // MISSION_TURNIN_FIRST: the end of a stopped nation trip's backoff; a start delay does not set it
     bool                        poolSpread{};    // this login already applied the pool errand start delay
     bool                        cohortGrace{};   // this login already waited one party pass before a nation trip
     uint8                       poolMission{ 255 }; // last mission id this pool bot logged; 255 has not been logged
@@ -3414,6 +4002,20 @@ struct Bot
     timer::time_point           wageUntil{};     // that answer, cached so the shop table is not walked every tick. Cleared when the earmark is
     timer::time_point           wageReadyUntil{}; // a full bag already passed wageSellReady. The vendor walk waits out one stagger
     timer::time_point           wageAttemptAt{};  // when that ready answer asked the wage to start. One window, then one window of the ordinary sell, then it resets
+    sellloot::CraftPlans        craftPlans{};    // SELL_LOOT: the synths it is collecting for. Their ingredients are not sold
+    timer::time_point           bazaarClaimUntil{}; // SELL_LOOT: goods wait for a bazaar sit until this
+    timer::time_point           goalRestUntil{}; // HEALER_SPELL_GOALS: a walk to Cure II failed; nothing waits for it until this
+    timer::time_point           sleepRestUntil{}; // SPELL_FUND_KEEP: a walk to Sleep failed; not tried again before this
+    timer::time_point           goalCounterUntil{}; // whether a counter sells it, cached a minute for this zone and party
+    bool                        goalCounter{};
+    uint16                      goalZone{};
+    bool                        goalParty{};
+    uint32                      lootHeld{};      // HEALER_LOOT_FIRST: what its loot sells for, as of lootHeldAt
+    uint64                      lootHeldBag{};   // the bag then
+    timer::time_point           lootHeldAt{};
+    timer::time_point           lootRetryAt{};  // SELL_LOOT: a full-bag sale that failed is not tried again before this
+    timer::time_point           lootSellAt{};   // SELL_LOOT: no look at the bag before this
+    timer::time_point           brokeUntil{};   // SELL_LOOT: a purchase failed for lack of gil; until then a sell may leave the zone
     timer::time_point           wageSellHoldUntil{}; // a GIL_WAGE sell that earned nothing. Sells wait. A buy does not. A not-worth or worth scan does not clear it
     std::optional<BazaarTrip>   bazaar;          // a Jeuno sit, or a town-life sit; empty when not on one
     bool                        townBazaar{};    // this sit is a town-life mood, not the Jeuno trip
@@ -3449,6 +4051,10 @@ struct Bot
     uint16                      wantedItem{};    // a material to farm. While CRAFT_SUPPLY is off, a failed craft stores its cheapest gap here. A farm or AH plan sets it. 0 picks one
     Supply                      supply{};        // CRAFT_SUPPLY. Not read or written while that switch is off
     uint16                      farmItem{};      // the item this farm is collecting
+    uint16                      farmApproachItem{}; // FARM_WALK_FIX. Entry line of the farm walk. Not a ban. Cleared when a new walk starts.
+    uint16                      farmApproachZone{};
+    uint32                      farmApproachLine{};
+    uint32                      farmStallLine{}; // FARM_WALK_FIX: the line a farm walk stalled on ("no progress"), banned when the farm stops
     uint8                       farmGoal{};      // stop the farm once the bot holds this many (6-12)
     bool                        woundsFarm{};    // this session's Chocobo's Wounds grass hunt. A craft farm of 534 does not set it.
     bool                        egFarm{};        // claimed by an endgame farm party. EG_FARM off never sets this
@@ -3507,7 +4113,9 @@ constexpr uint16 kGausebitWildgrass = 534;
 // The wounds grass farm clears its trip so it can zone. The marker is that same errand. A craft farm of 534 is not.
 inline auto cohortErrand(const Bot& bot) -> bool
 {
-    return bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0 || bot.woundsFarm;
+    // QUEST_TRUSTS: the trust walk replaces a dropped mission and is the same errand. Without it cohortMeetFirst
+    // turned true the moment the mission dropped, and the walk and the cohort home walk took turns (41.5.59).
+    return bot.mission || bot.hourglass || bot.bag || bot.bagSeek != 0 || bot.woundsFarm || (questTrustsOn() && bot.trustQuest != 0);
 }
 
 // Keystone, Yamato, or Famiglia, and only while that group's switch is on.
@@ -3798,7 +4406,7 @@ auto shellLeader(uint32 charId) -> bool;
 auto shellLeaderName(uint8 group) -> std::string; // 1 Keystone, 2 Yamato, 3 Famiglia, 4 Harem; empty when none
 auto sageFull(const Bot& bot) -> bool;           // a Sage at 75: a helper, kept out of pool parties and the party meet
 auto sageLoginPlace(const std::vector<Bot>& online, uint8 level) -> std::optional<Place>; // a city no other Sage stands in; empty below 75
-void noteSageChat(std::vector<Bot>& online);     // the players' linkshell and tells to a Sage. Taken lines leave bot.heard
+void noteSageChat(std::vector<Bot>& online, const std::set<std::string>& botNames); // linkshell, tells, and a hunt shout. Taken lines leave bot.heard
 
 // One synth a crafter can run. Filled from synth_recipes (ResultName) when trade data loads.
 struct CraftMake
@@ -3845,11 +4453,14 @@ void fillerMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time
 void fillerHold(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick);
 void fillerForget(uint32 charId);
 void fillerHour(timer::time_point now, const std::vector<Bot>& online);
+void fillerNoteCureSkip(uint32 charId, bool reserveHeld); // FILLER_HEAL_FIX census: one logged "skips Cure" MP line
+void soloPreyHour(timer::time_point now); // SOLO_PREY_SAFE: `bots: soloprey hour: ...` once an hour while on
 
 // bot_subhelp.cpp (SUBJOB_HELPERS). Pool rows with bot_pool.subhelp = 1. High level, Lower Jeuno.
 void flagSubhelpers(std::vector<PoolEntry>& pool);
 auto subhelpBot(const Bot& bot) -> bool;
 auto subhelpOnJob(uint32 charId) -> bool; // a live helper job with a needy bot. A flagged helper with no job is not this.
+auto subhelpJobKey(uint32 charId) -> std::int64_t; // SMALLFIX: the live job's start stamp, 0 with no live job (idle line minutes)
 auto subhelpLoginPlace(const std::vector<Bot>& online) -> std::optional<Place>;
 void subhelpSupply(Bot& bot, sol::state& lua, timer::time_point tick);
 void subhelpMaintain(std::vector<Bot>& online, PacketSystem& packets, timer::time_point now);
@@ -3858,6 +4469,7 @@ void subhelpOpenWindow(uint32 charId, uint16 item, uint16 farmZone, uint16 shout
 void subhelpTryShout(Bot& bot, CCharEntity* PChar, uint16 item, const std::string& label, timer::time_point tick);
 auto subhelpWindowOpen(uint32 charId) -> bool;
 auto subhelpTaken(uint32 charId) -> bool;
+auto subhelpParty(const CCharEntity* PChar) -> bool; // a subjob helper on a live job is in the party
 auto subhelpFailed(uint32 charId) -> bool;
 void subhelpClearWindow(uint32 charId);
 void subhelpNoteHeard(Bot& bot, uint8 kind, const std::string& from, const std::string& text);
@@ -4336,6 +4948,16 @@ auto itemHasPlayerSource(CCharEntity* PChar, uint16 itemId) -> bool;
 // hold: this tick's leader-hold decision, computed once in think.
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool nationRuns,
                const partyready::LeaderHoldView& hold) -> bool;
+// QUEST_TRUSTS. The walk owns the tick after the mission is dropped. True when this tick is that walk.
+// A copied onMission gate returns false: this tick waits and falls through. hold is think's one leader-hold read.
+auto onTrustWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick, bool realPlayer,
+                 const partyready::LeaderHoldView& hold) -> bool;
+// TRUST_UNLOCK. The monthly login-point ciphers, then an idle bot in a registrar's city trades one. True: this tick is that walk.
+auto onCipherTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
+// Registrar accept cutscenes are option 2. think() closes every other open event with option 0 first.
+auto finishTrustCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
+// One line per bot per state. state is trustwalk::Rc. A repeat of the same state does not log.
+void noteTrustrc(Bot& bot, uint8 state, const char* what);
 // A leader of a forming or formed camp party holds a personal trip. realParty: a real player is in the party.
 // A cohort endgame event, a quest group, or a shared battlefield does not hold. A cohort camp does.
 // A pool party keeps the pool rules in a battlefield. This is the only writer of the hold memory, once per tick.
@@ -4360,7 +4982,7 @@ void forgetLeaderHold(uint32 charId);
 void dropMissionTrip(Bot& bot);   // a real player's party: end the nation or job trip and its walk
 void noteErrandDeath(Bot& bot, CCharEntity* PChar, timer::time_point tick); // S415 R52 (5): homepointing on an errand trip
 void holdErrandForZone(Bot& bot, CCharEntity* PChar, timer::time_point tick); // SUBJOB_FARM_SAFE: the death-guard hold, for this zone, without three deaths
-void tendErrandLevelGate(Bot& bot, CCharEntity* PChar, timer::time_point tick); // ERRAND_DEATH_LEVEL_GATE: lift or keep the death hold
+void tendErrandLevelGate(Bot& bot, CCharEntity* PChar, timer::time_point tick); // lift or keep the death hold
 auto errandDeathZone(uint32 charId, xi::ZoneId zone, timer::time_point tick) -> bool; // S415 R52: 2+ errand deaths there in the last hour: no warp into it
 void dropHourglassErrand(Bot& bot); // same, for the vial or the hourglass purchase
 void dropBagErrand(Bot& bot);     // same, for the Gobbiebag walk
@@ -4397,6 +5019,9 @@ auto noteSubjobShoutYes(uint32 playerId, uint32 botId, timer::time_point tick) -
 void noteSubjobTell(Bot& bot, uint8 kind, const std::string& from, const std::string& text);
 // Logout closes this bot's open ask so the player's slot is not pinned until the wait ends.
 void subjobOnLogout(Bot& bot);
+// JOBQUEST_NOPATH_FIX: the end of this bot's 6 h park of that unlock (a route needed a pass it lacks), or a
+// default time_point when it is not parked. *what gets the missing thing. Off: always the default.
+auto jobUnlockParked(const Bot& bot, uint8 job, timer::time_point tick, std::string* what) -> timer::time_point;
 auto onLimitBreak(Bot& bot, PacketSystem& packets, CCharEntity* PChar, bool withRealPlayer, timer::time_point tick, bool campLeaderHold) -> bool;
 // Once a minute per bot: log a quest or mission step, a finish, or a rank change. The hourly census is in here too.
 void noteQuestProgress(Bot& bot, CCharEntity* PChar, timer::time_point tick);
@@ -4417,7 +5042,7 @@ auto bstJugName(const CItem* PAmmo) -> std::string;
 auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, timer::time_point tick) -> bool;
 // True when this character must not talk their way into the party's battlefield. followIn stays put.
 auto missionHoldsEntry(CCharEntity* PChar) -> bool;
-// SAFE_SOLO_PICKS (S4142R): the farm leg's cap. capped (missionFarmCapped) keeps only droppers at
+// The farm leg's cap. capped (missionFarmCapped) keeps only droppers at
 // Even Match or easier for this bot; tooHard names the first dropper the cap left out. nullptr or
 // capped false: the pick from before the cap. S415 R2: also no dropper with a linking camp member, an NM
 // booked within 50 yalms, or a higher aggressive mob beside it; tooHard then ends in " (links)" and the like.
@@ -4426,8 +5051,10 @@ struct MissionFarmLook
     bool        capped{};
     std::string tooHard;
     int         hardLevel{}; // S415 R52: the lowest level among the refused droppers (0: none)
+    uint32      hardId{};    // the dropper the too-hard line names (0: none was loaded)
 };
 auto missionFarmSpot(CCharEntity* PChar, uint16 itemId, MissionFarmLook* look = nullptr) -> std::optional<MissionFarmSpot>;
+auto farmSourceKnown(uint16 itemId) -> bool; // SAND1_FARM_FIX: a dropper is known, up or not
 // The capped leg's check on the mob it is about to focus (the same checks as the pick). Not capped: true.
 auto missionFarmMobOk(CCharEntity* PChar, CBattleEntity* PMob, bool capped) -> bool;
 // Same index as missionFarmSpot. A living mob in preferZone wins, then any living drop, then a spawn in that zone.
@@ -4465,7 +5092,7 @@ auto bagNearlyFull(CCharEntity* PChar) -> bool;
 auto gausebitFlies(CCharEntity* PChar) -> int;
 // The farm runner, stood on those flies, stopping once the inventory holds goal. False when none fit or the bag is full.
 auto startGausebitFarm(Bot& bot, CCharEntity* PChar, uint8 goal, timer::time_point tick) -> bool;
-auto farmSupplyZone(CCharEntity* PChar, uint16 itemId) -> std::optional<xi::ZoneId>; // where that farm would stand
+auto farmSupplyZone(CCharEntity* PChar, uint16 itemId, timer::time_point tick) -> std::optional<xi::ZoneId>; // where that farm would stand
 auto gatherSupply(CCharEntity* PChar, uint16 itemId) -> std::optional<SupplySpot>;   // a loaded, safe HELM point that yields it
 void send(Bot& bot, PacketSystem& packets, CBasicPacket& packet);
 void leaveParty(Bot& bot, PacketSystem& packets);
@@ -4473,6 +5100,8 @@ void handPartyLead(Bot& leader, PacketSystem& packets, const std::string& name);
 // party invite by char id (hunt help, party swap). S415 R26: false when it was not sent (the inviter's zoning hold among
 // others); a caller that kicks or marks something for the invite checks invitesHeld first and retries later.
 auto inviteChar(Bot& bot, PacketSystem& packets, uint32 charId, uint16 targId) -> bool;
+// Accepts the invite already pending on this bot. The same packet acceptInvite sends.
+void acceptPendingInvite(Bot& bot, PacketSystem& packets);
 // S415 R25/R26: this leader is zoning or within 3 s of a zone-in: no party invite goes out (bot_join_guard.h inviterHolds).
 auto invitesHeld(const Bot& bot) -> bool;
 // Drops a free-time trip so a hunt-help walk can start. A real player's party is left in place.
@@ -4511,6 +5140,7 @@ void markLootAnswered(uint32 charId);                                  // this b
 auto answeredLoot(uint32 charId) -> bool;                                // this bot already sent a lot or a pass this think
 void noteInteraction(std::string_view which);                          // trade, invite, emote, claim, spot, pass. The census counts these
 void setSitting(Bot& bot, PacketSystem& packets, bool sitting);
+void kneel(Bot& bot, PacketSystem& packets, bool down); // /heal, on and off
 void followStep(CCharEntity* PChar, timer::time_point tick); // walk the path already on the bot. No navmesh query
 // route and packets are set for a guild, shop, bazaar, or auction walk. DOORS false ignores them.
 void walkTo(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what = {}, Bot* route = nullptr, PacketSystem* packets = nullptr);
@@ -4523,10 +5153,14 @@ struct MoveTry
 };
 auto moveToward(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick) -> MoveTry;
 auto routeActive(uint32 charId) -> bool; // a zone-line or warp walk is in progress (MOVE_MISSIONS / TOUCH / WARPS / FREE / PARTY)
+auto roadGapHolds(uint32 charId) -> bool; // on a bridge gap: no WarpTo, no navClosest snap, no StepTo through the ground
+auto leaderBridgeOpen(uint32 leaderId) -> bool; // the leader is crossing; a follower walks those same steps
+void followLeaderBridge(CCharEntity* PChar, uint32 leaderId, timer::time_point tick);
 auto routeWalking(uint32 charId) -> bool; // hops or a search, not the 60s stand after a failed party route
 auto routeStepping(uint32 charId) -> bool; // a hop list is in hand (or a ship-blocked stand), not only a search waiting on the path budget
 auto routeShipHeld(uint32 charId) -> bool; // standing on a continent trip the search found no crossing for (missing pass)
 auto routeDeckWait(uint32 charId) -> bool; // on a ferry, airship, or pirate deck, waiting out the voyage
+auto onVoyageZone(uint16 zone) -> bool;    // a ferry, airship, or pirate voyage zone (kRides voyage / voyageAlt)
 auto routeClosedHeld(uint32 charId, timer::time_point tick) -> bool; // the 60s stand after a failed closed trip is still running
 auto routeGoal(uint32 charId) -> std::optional<xi::ZoneId>; // that walk's destination, when one is in progress
 auto routeNamed(uint32 charId, std::string_view what) -> bool; // that walk's caller name, when one is in progress
@@ -4623,6 +5257,7 @@ auto ownsCraftMaterial(const Bot& bot, uint16 itemId) -> bool; // an ingredient 
 // GIL_WAGE off: the same as ownsCraftMaterial. On: one stack of each crystal a soon recipe uses,
 // and a non-crystal ingredient only when a recipe within 10 skill of this bot uses it.
 auto wageKeepsCraft(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool;
+auto keepsCrystalStack(CCharEntity* PChar, const CItem* PItem) -> bool; // the first slots of this id, up to one stack
 void settleSupply(Bot& bot, CCharEntity* PChar, timer::time_point tick); // count a finished CRAFT_SUPPLY plan. No-op while the switch is off
 void supplyCensus(timer::time_point tick);                               // the craft-supply line, and only while the switch is on
 
@@ -4655,6 +5290,7 @@ void noteFoodGrant();
 auto shopCheapWeapon(CCharEntity* PChar, uint8 job, uint8 level, const xi::SkillType* prefer, uint8 preferCount, uint32 cap = 0, bool hereOnly = false) -> WeaponOffer;
 // True while cheap armour must wait for a small-purse scroll, including one this purse cannot pay for yet.
 // Cached on the bot for a minute.
+auto coreFundHolds(const Bot& bot) -> bool; // gil set aside for one purchase blocks other gear (not for PARTY_SLEEP_FIX's Sleep)
 auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
 // A core scroll is in the bag and still owed, including a temporary read refusal. A weapon or armour buy waits.
 // Cached on the bot for a minute. An empty bag does not scan the spell table.
@@ -4725,6 +5361,40 @@ auto leadHoldsShop(const Bot& bot, const CCharEntity* PChar, xi::ZoneId vendorZo
 void dropLeadShop(Bot& bot, const CCharEntity* PChar);
 void stopShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const char* reason); // close the menu and drop the walk
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// SELL_LOOT: a trip to sell the surplus. Solo: a vendor in this zone, or the nearest one after a purchase failed for lack of
+// gil. In a bot party: only a vendor in this town. True when a trip started.
+auto shopLootIfNeeded(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool;
+// SELL_LOOT: the purge leaves this stack. value 0: a quest or wanted item, never deleted. useful: it goes after what is for sale.
+auto lootForSale(const Bot& bot, CCharEntity* PChar) -> int;                                // stacks and pieces a vendor may have
+auto lootDropSpare(const Bot& bot, CCharEntity* PChar, uint16 itemId) -> bool;               // HEALER_LOOT_FIRST: it would sell one more of this
+auto lootHeldValue(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> uint32;         // HEALER_LOOT_FIRST: what a vendor pays for its loot
+auto bazaarClaimed(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool;          // bazaarProtects; with SELL_LOOT only while the claim lasts
+auto planKeeps(const Bot& bot, CCharEntity* PChar, const CItem* PItem, timer::time_point tick) -> bool; // an ingredient of a synth it is collecting for
+auto keepsFirst(CCharEntity* PChar, const CItem* PItem, uint32 need, uint32 stack) -> bool;  // this slot is part of that reserve
+auto lootSpared(const Bot& bot, CCharEntity* PChar, const CItem* PItem, uint32& value, bool& useful) -> bool;
+void noteLootDeleted(uint32 value);
+void noteTravelGil(sellloot::Hop kind, uint32 gil, bool partyTrip);
+// SPELL_FUND_KEEP, HOP_PURSE_CAP: how long this bot's party goes on without it, by the drop, head-out, return and too-few
+// clocks. No value: a part of the party is on another map process, or this bot is lent to one. trip: the camp walk, for a log.
+struct PartyClock
+{
+    std::optional<std::int64_t> leftMs;
+    const char*                 trip{};
+    bool                        needed{}; // the leader, and nobody pulls at the camp until it is back
+};
+auto partyClock(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> PartyClock;
+auto tooFewSinceMs(const CCharEntity* PLeader) -> std::int64_t; // bot_pull.cpp: when the camp went under its minimum. 0: it has not
+void noteKeptGil(uint32 gil, bool forSpell); // a free road kept this much: SPELL_FUND_KEEP, else HOP_PURSE_CAP
+// SPELL_FUND_KEEP: the gil this bot saves for the spells it still wants. need 0: it saves for none.
+struct SpellSavings
+{
+    uint32           need{};
+    std::string_view goal;
+    uint32           buying{}; // the same for the scrolls on its shop trip's list. 0: it buys none of them
+};
+auto spellSavings(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> SpellSavings;
+void noteGilHour(const Bot& bot, CCharEntity* PChar, timer::time_point tick); // the hourly line, and this bot's purse for it
+auto healerGoalOwed(Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // HEALER_SPELL_GOALS: Cure II is castable and not yet owned
 // GIL_WAGE: sell surplus, or buy the next scroll or bronze piece, when the purse cannot pay.
 // A bot party may do this between pulls. One member of a party at a time. The leader does not
 // leave the camp zone (the party would follow). True when a trip started.
@@ -4735,6 +5405,11 @@ auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool; // the bag purge
 
 // Jeuno bazaar. BAZAAR false leaves every one of these dormant.
 auto bazaarOn() -> bool;
+auto bazaarStuckFixOn() -> bool;                                                   // BAZAAR_STUCK_FIX (bot_bazaar_stuck.h)
+void noteBazaarStuck(const Bot& bot, bool offMesh, timer::time_point tick);         // a bazaar walk gave up: ban the spot, maybe cool down
+void forgetBazaarStuck(uint32 charId);                                             // logout: drop the bot's BAZAAR_STUCK_FIX row
+void forgetQuestFight(uint32 charId);                                              // logout: drop the bot's QUEST_FIGHT_FIX row
+void bazaarStuckCensus(timer::time_point tick);                                    // hourly stucks/bans/cooldowns line, switch on only
 void noteBazaarStock(Bot& bot, Activity which, const char* reason); // a fish, craft, or gather trip just ended
 auto bazaarProtects(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // priced, or waiting to be priced
 auto bazaarPreferSell(const Bot& bot, CCharEntity* PChar, timer::time_point tick) -> bool; // full bag, and a bazaar pays more than an NPC
@@ -4814,7 +5489,7 @@ auto citizenTripPhase(uint32 charId) -> CitizenTrip;
 auto citizenTripActive(uint32 charId) -> bool; // Go, Stay, or Back: an empty zone must not freeze the walk
 void citizenAct(Bot& bot, PacketSystem& packets, timer::time_point tick);
 auto citizenVisitNote(const Bot& bot) -> std::string; // empty unless this citizen is on a trip
-void citizenSkip(Bot& bot); // PATH_GUARD: give up the current stop and pick another
+void citizenSkip(Bot& bot); // give up the current stop and pick another
 void citizenPause(Bot& bot); // a player left the zone: the next walk is staggered again
 void declineInvite(Bot& bot, PacketSystem& packets);
 auto citizenReplyAllowed(const Bot& bot) -> bool; // one model reply per citizen per 20 seconds
@@ -4859,6 +5534,12 @@ void clearCureWait(uint32 charId);                      // logout: the 20s clock
 void forgetPreyState(uint32 charId);                    // logout and handoff: the approach, the skips, and a road-hunt cooldown do not carry over
 auto askedForCure(uint32 charId, timer::time_point tick) -> bool;
 auto hateStatus(CCharEntity* PChar, CBattleEntity* PTarget) -> std::string;
+auto raiseReady(CBattleEntity* PCaster, xi::Spell id) -> bool;    // the job casts it at this level; with RAISE_KNOWN_FIX, and has learned it
+auto raiseReach(CBattleEntity* PCaster) -> raiseknown::Reach;    // Raise or Raise II: no, after a rest, now
+auto raiseCastable(CCharEntity* PChar, xi::Spell id) -> bool;    // spell::CanUseSpell, but a Raise it can really cast now
+auto raiseUnlearned(CCharEntity* PChar, xi::Spell id) -> bool;   // RAISE_KNOWN_FIX: a Raise its job has at this level and it never learned
+auto raiseAsked(const std::string& text, CCharEntity* PSpeaker) -> bool; // a party line for takePartyRaise
+auto restsToRaise(CCharEntity* PChar) -> bool;                   // a party member lies here, and this bot needs MP to raise it
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*;
 auto raiseShout(const std::string& lower) -> bool;                         // "raise", "rr", "raise me"...
 auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool; // one free raiser in the zone takes it
@@ -4876,6 +5557,9 @@ auto prettyName(const std::string& name) -> std::string;
 auto sleepLink(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const CBattleEntity* PBesides, timer::time_point tick) -> bool;
 auto speedUp(Bot& bot, PacketSystem& packets, timer::time_point tick) -> bool;
 auto asleep(const CBattleEntity* PEntity) -> bool;
+void forgetSleepTries(uint32 mobId); // the monster died: its next spawn has the same id
+auto knowsSleep(CCharEntity* PChar) -> bool; // has learned a sleep its level allows (MP and recast are not asked)
+auto sleepsNow(CCharEntity* PChar) -> bool;  // alive, knows one and would spend the MP for it now (recast is not asked)
 auto addNeedsSleep(CCharEntity* PChar, CBattleEntity* PTarget) -> bool;
 auto conceal(Bot& bot, PacketSystem& packets, const CCharEntity* PGuide, timer::time_point tick) -> bool;
 auto familyName(const std::string& name) -> std::string; // "Cure III" or "cure_iii" -> "cure"
@@ -4891,7 +5575,7 @@ void setMainTank(uint32 partyId, uint32 memberId);
 auto chosenTank(uint32 partyId) -> uint32;
 
 // bot_pull.cpp
-// ARRIVED_CAMP_CAP: members at the spot who count toward the arrival bar (alive, HP at least 70, within gather range).
+// Members at the spot who count toward the arrival bar (alive, HP at least 70, within gather range).
 struct ArrivedSpot
 {
     int  count{};
@@ -4927,7 +5611,38 @@ auto partiesCamping(xi::ZoneId zone, uint32 exceptLeader) -> int;               
 auto tableCampActive(const CCharEntity* PChar) -> bool;                               // this party is camped on a table row
 auto tableSpotCenter(const CCharEntity* PChar) -> std::optional<position_t>;          // the built spot this party is standing, if it has one
 auto tableSpotRadius(const CCharEntity* PChar) -> float;                              // that spot's radius, or 0 when the party is on the old wander
+// CAMP_DANGER: a link/add at camp (wipe false) or a wipe (true) at the party's camp spot in `zone` (none: nothing noted).
+// `camp` is the Pull's camp: a camp more than 30 yalms off the spot center is not that spot.
+// ground (CAMP_HOT_WIDER): where the dead of a wipe lay (campdanger::wipeGround).
+void noteCampDanger(const CCharEntity* PChar, xi::ZoneId zone, const position_t& camp, bool wipe, timer::time_point tick,
+                    const std::vector<campdanger::Ground>& ground = {});
+// The id a camp's danger is booked under: the leader's built spot when the camp stands on it, else with `cells` the
+// camp's zone and 40-yalm cell (campdanger::cellId), else 0.
+auto campDangerSpot(const CCharEntity* PChar, xi::ZoneId zone, const position_t& camp, bool cells) -> uint32;
+void campWipesLook(); // CAMP_HOT_BINDING: reads the shared wipe table into the danger book, once a minute at most
+// DEATH_LOG: what a dead bot's party (or the bot alone) looked like. Asked once per death.
+struct DeathScene
+{
+    bool                 campHere{};
+    std::optional<float> campYalms;
+    std::optional<bool>  pulled; // the killer was sent for by this camp's puller; empty with no camp here
+    int                  mobs{};
+    std::string          leader;
+    uint32               party{}; // the leader's id, 0 alone
+    int                  avg{};
+    int                  size{};
+    std::vector<deathlog::MobSeen> onIt; // the monsters counted in mobs
+    uint32               sentFor{};      // the mob the puller last went for
+    std::optional<deathlog::LinkFrom> link; // what a killer that was not pulled linked from
+};
+auto deathScene(CCharEntity* PChar, const CMobEntity* PKiller) -> DeathScene;
+// CAMP_DANGER: a bot-only party's spot picks skip hot spots (campdanger::pickCoolFirst). Off or a real player: false.
+auto hotPickOn(const CCharEntity* PLeader) -> bool;
 auto campPreferredMob(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;      // a table target in the stay's camp window (R35b: preywin::mobRanks)
+// The row's group when the party's active stay, in this zone, is one whose pulls keep clear of monsters: DELKFUTT_TOUGH_26's
+// row, or the Qufim row with QUFIM_NM_GUARD on. Else None.
+auto campGuardGroup(const CCharEntity* PChar) -> bandcamps::Group;
+auto campRowTarget(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;         // PULLSAFE: in the active stay row's target list (any level)
 auto campPlace(const CCharEntity* PChar) -> std::optional<Place>; // copy of the Pull camp; empty when the party has none
 auto beingPulled(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool;
 auto linkersBeside(CMobEntity* PMob) -> int; // S415 R23: roaming camp-mates that would link (linkBeside counted)
@@ -4957,7 +5672,7 @@ void clearCapDry(const CCharEntity* PLeader);
 // S415 R35 (PARTY_LOCAL_FIRST): the dry mark held 5 min with no move (pullcap::boundGiveUpStep). It no longer widens the
 // window; watchCampLevel drops the camp instead (the row stays avoided 30 min), so the party re-picks or holds in town.
 auto capDryGaveUp(const CCharEntity* PLeader) -> bool;
-// CAMP_STALL_GUARD: the leader's Pull, when it is in the leader's zone. lookAt is the last pull() stage stamp
+// The leader's Pull, when it is in the leader's zone. lookAt is the last pull() stage stamp
 // (0: none). since is that stamp, or campAtMs when no stage has been stamped. pullOut: the stage is not Waiting.
 // nullopt: no Pull in this zone (the caller does not drop).
 struct CampStallLook
@@ -4967,13 +5682,13 @@ struct CampStallLook
     bool         pullOut{};
 };
 auto campStallLook(const CCharEntity* PLeader) -> std::optional<CampStallLook>;
-// CAMP_STALL_GUARD: a head-out that ends in the camp zone starts the 10-minute look from now. The walk itself
+// A head-out that ends in the camp zone starts the 10-minute look from now. The walk itself
 // is longer than that, and pull() does not enter a stage while the leader is off the spot.
 void notePullLook(CCharEntity* PLeader, timer::time_point tick);
 // S415 R45: the composition cap binds this party's Pull now and the player has not waived it ("pull anyway"): decided as
 // the Waiting look does (compCapOver on the Pull's zone and camp). false: no Pull, exempt, or no cap applies.
 auto giveUpOfferCapped(const CCharEntity* PLeader) -> bool;
-// S415 R37 (PULL_CLOCK_V2): the leader's camp-stay clock (bot_pull_clock.h), for bot_ai.cpp's watchPullClock. nullopt: switch off,
+// S415 R37: the leader's camp-stay clock (bot_pull_clock.h), for bot_ai.cpp's watchPullClock. nullopt: party-local off,
 // no Pull for this leader in its zone. due: pullclock::Due as int (0 none, 1 move, 2 give up); kind: pullclock::MoveKind
 // as int (0 spot, 1 drop, 2 offer).
 struct PullClockState
@@ -4984,8 +5699,8 @@ struct PullClockState
     const char*  reason{}; // the last look's reason (pullclock::nameOf: a literal)
 };
 auto pullClockState(const CCharEntity* PLeader) -> std::optional<PullClockState>;
-// S415 R37b (PULL_CLOCK_V2): watchPullClock dropped this non-table camp spot: it is out for this party for 30 min
-// (pullclock::DroppedSpots, zone + 30 yalms). clockDropHeld: the spot is out (false with the switch off). sayHold: the
+// S415 R37b: watchPullClock dropped this non-table camp spot: it is out for this party for 30 min
+// (pullclock::DroppedSpots, zone + 30 yalms). clockDropHeld: the spot is out (false when party-local is off). sayHold: the
 // caller has no other spot, so "<leader>'s party: no other camp, holding" is logged (once per dropped spot).
 void noteClockDrop(const CCharEntity* PLeader, xi::ZoneId zone, const position_t& pos, timer::time_point tick);
 auto clockDropHeld(const CCharEntity* PLeader, xi::ZoneId zone, const position_t& pos, timer::time_point tick, bool sayHold) -> bool;
@@ -4993,6 +5708,10 @@ auto clockDropHeld(const CCharEntity* PLeader, xi::ZoneId zone, const position_t
 // from the whole party (size and healers, as when it picks a camp). PARTY_LOCAL_FIRST off: the old band, avg +1..+5.
 // (bot_prey_window.h is included by bot_ai.cpp and bot_pull.cpp only: it brings bot_solo_pick.h along.)
 auto partyPreyFit(const CCharEntity* PLeader, int level) -> preywin::Fit;
+// QUFIM (CAMP_TABLE_WIKI, PARTY_LOCAL_FIRST): the fit of the members who will be at camp (bot_camp_arrive.h: the leader's
+// zone or one zone line from it), sized as pullLevels sizes the present. nullopt: the switch off, an exempt party (a real
+// player's, a farm), or the whole party arrives.
+auto arrivingPreyFit(const CCharEntity* PLeader, int level) -> std::optional<preywin::Fit>;
 // S415 R33: CAMP_TABLE on and this party (any member) has an active TableStay (bot_ai.cpp): where the bound applies.
 auto tableStayActive(const CCharEntity* PChar) -> bool;
 // S415 R35b: the prey tier (int of preywin::Tier) the party's active table stay was picked for, and (R35c) the stay's
@@ -5011,6 +5730,7 @@ auto campUnsafeFor(const CCharEntity* PLeader, xi::ZoneId zone, int level, timer
 // order, a farm, a mission-trip stop, or a real player's party; 0 otherwise), for the camp drop.
 auto wipeMarkLeft(const CCharEntity* PChar, xi::ZoneId zone, timer::time_point tick) -> std::int64_t;
 auto wipeMarkCampLeft(const CCharEntity* PLeader, timer::time_point tick) -> std::int64_t;
+auto wipeCampKept(const CCharEntity* PLeader) -> bool; // CAMP_HOT_WIDER: an ordered camp, a trip's stop, a farm: never left for a wipe nearby
 // S415 R36 (PARTY_LOCAL_FIRST): a partied bot died (killer: the mob that killed it, or null). bot_party_deaths.h.
 void notePartyDeath(const CCharEntity* PChar, const CBattleEntity* PKiller, timer::time_point tick);
 // S415 R36: the mob families this party may not pull or hunt in its zone now (2 deaths to it here in 15 min).
@@ -5035,6 +5755,9 @@ void clearPullTripMark(uint32 leaderId);                      // S415 R30: that 
 // A cohort party between steps keeps the marks. onTrip does not change the camp hold.
 void clearTripMarks(uint32 leaderId);
 auto autoCamp(CCharEntity* PLeader, bool withPlayer) -> bool;
+auto jugnerCampRefused(const CCharEntity* PLeader) -> bool; // NO_JUGNER_PARTY_CAMPS: a bot-only party may not camp in Jugner, where it stands
+auto jugnerCampEnds(const CCharEntity* PLeader) -> bool;    // its Pull there, opened under the switch, has lost its excuse
+void leaveJugnerCamp(CCharEntity* PLeader);                 // back to forming, so the head-out or the disband moves it on
 // Split: a party just logged in from a handoff into a camp zone. Logs as members land.
 void noteRemoteParty(CCharEntity* PChar);
 auto canAct(CCharEntity* PChar) -> bool;
@@ -5056,8 +5779,19 @@ enum class TravelResult : uint8
     RefusedFollow,     // zoneFollowHeld: own trips wait, and the party is not dropped
     RefusedMission,    // a mission, subjob, hourglass, or bag trip owns the move
     Failed,
+    RefusedSea,        // KAZHAM_RIDE: over the sea to or from Elshimo, only the airship crosses
 };
 
+// fix66: true only inside deadLineCross's travel() call (DeadLineCrossScope). travel() then treats the move as the
+// running walk's own, so a held mission does not refuse it.
+auto deadLineCrossing() -> bool;
+struct DeadLineCrossScope
+{
+    DeadLineCrossScope();
+    ~DeadLineCrossScope();
+    DeadLineCrossScope(const DeadLineCrossScope&)            = delete;
+    DeadLineCrossScope& operator=(const DeadLineCrossScope&) = delete;
+};
 auto travel(CCharEntity* PChar, xi::ZoneId zone, const position_t& pos, const char* source = "travel") -> TravelResult;
 // refuseEvent and the harem hunt gate, the checks travel() runs before a handoff.
 auto travelRefused(CCharEntity* PChar, xi::ZoneId dest, const char* source) -> bool;
@@ -5170,13 +5904,15 @@ auto partySeekerZone(const CCharEntity* PLeader, xi::ZoneId zone) -> bool;
 // This party is standing in the camp it already picked. A findCamps spot has no kCamps row, so
 // partyStrangerZone is false, but the party is not walked back to town from there.
 auto partyAtOwnCamp(const CCharEntity* PChar) -> bool;
+// The party's stay is a QUFIM_BAND_CAMPS / DELKFUTT_BAND_CAMPS row here and this character is not at its built spot.
+auto bandCampOffSpot(const CCharEntity* PChar) -> bool;
 // True when a real player is in this party.
 auto partyHoldsPlayer(const CCharEntity* PChar) -> bool;
 // A bot party at band 10+ standing anywhere else is pointed at its gathering town. A real player's party is left there.
 void holdPartyToBand(Bot& bot, CCharEntity* PChar);
 void setPartyMeet(Bot& bot, const Place& spot); // one log line; a walk aimed at another zone is dropped
 void retargetPartyMeet(Bot& bot);              // after a job or level change: the town for the level they are now
-void clearPartyMeet(Bot& bot);
+void clearPartyMeet(Bot& bot, bool endWalk = true);
 
 // Recruiting a party up to six. The map lives for the process; logout drops that leader's row.
 void beginRecruit(CCharEntity* PLeader, timer::time_point now);
@@ -5215,13 +5951,12 @@ void askHeadOut(CCharEntity* PMember); // a real player's "head out": leave for 
 void noteDepartAsked(uint32 leaderId); // a new leave request: the town-refusal count starts over
 
 // bot_move.cpp
-auto pathGuard() -> bool; // bots.PATH_GUARD, default false. Off: none of the calls below change a walk
 auto makePathFind(CCharEntity* PChar) -> std::unique_ptr<CPathFind>;
 void settle(Bot& bot);
 auto combatSpot(CCharEntity* PChar, CBattleEntity* PTarget, float range) -> std::optional<position_t>;
-// A stand on a ring around `around` (an NPC). Callers use it only while pathGuard() is on.
+// A stand on a ring around `around` (an NPC).
 // Empty when the mesh query was deferred. With PATH_BUDGET_MS at 0 this is never empty.
-auto ringAround(CCharEntity* PChar, const position_t& around) -> std::optional<position_t>;
+auto ringAround(CCharEntity* PChar, const position_t& around, float reach = 0.0f) -> std::optional<position_t>; // reach: bot_npc_reach.h slotRadius
 // Goal: walk to point. Later: the mesh query waits; point is the stand to keep walking toward, not a give-up.
 // Stop: the point was dropped or the walk was given up.
 enum class WalkTake : uint8_t
@@ -5235,10 +5970,12 @@ struct WalkPick
 {
     WalkTake   take{ WalkTake::Stop };
     position_t point{};
+    float      stop{}; // what to give moveToward as its `within` for this point. NPC_REACH_FIX off: the caller's own
 };
 auto guardWalk(CCharEntity* PChar, const position_t& pos, float within, timer::time_point tick, std::string_view what) -> WalkPick;
 auto takeStuck(uint32 charId) -> bool; // true once, the tick after a give-up
 auto walkBlocked(uint32 charId, const position_t& pos) -> bool; // guardWalk already gave up on this stand
+auto walkGaveUpOffMesh(uint32 charId) -> bool;   // the give-up was "off mesh" (read before clearStuck)
 void clearStuck(uint32 charId);        // the errand was dropped; a later walk to a new place may try
 void forgetPathTrack(uint32 charId);   // logout and handoff: the path row does not outlive the bot
 // True while the pool zone-loop drop is in effect for this leader or this camp zone.
@@ -5255,6 +5992,41 @@ inline auto campSpotsOn() -> bool
     struct Tag;
     return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_SPOTS", false); });
 }
+
+// CAMP_TABLE_WIKI (default false). With CAMP_TABLE on, the party table pick uses kWikiCamps (bot_camps_wiki.h,
+// Campsitarus camps, bands from this server's mob levels) for levels 10-75, then kCamps when no such row gives a camp.
+// False: kCamps.
+// The spec named this CAMP_TABLE, but that key already exists (the level-table pick itself), so it has its own key.
+inline auto campTableWikiOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_TABLE_WIKI", false); });
+}
+
+// CAMP_ANCHORS (default false). With CAMP_TABLE_WIKI on, a kWikiCamps row with a Campsitarus anchor
+// (bot_camp_anchor.h) gets anchor spots at startup, and a party pick takes a free anchor spot with prey before today's
+// pick. Pulls still come from the row's targets, nearest the anchor first. False: no anchor spots, today's pick.
+// The spec named this CAMP_SPOTS, but that key already exists (GM camp marks), so it has its own key.
+inline auto campAnchorsOn() -> bool
+{
+    struct Tag;
+    return tickMemo<Tag, bool>([] { return settingOr<bool>("bots.CAMP_ANCHORS", false); });
+}
+
+// CAMP_ANCHORS: a built spot standing on a row's anchor (index kAnchorSpotBase and up), never a GM mark.
+auto campAnchorSpot(const camps::Spot& spot) -> bool;
+// CAMP_ANCHORS: once an hour, "bots: camp anchors hour: <zone> anchor <n> pick <m>, ..." (wiki-row party stays seen
+// that hour, on an anchor spot vs today's pick). Called once a minute; silent while the switch is off.
+void campAnchorHour(timer::time_point tick);
+// PARTY_COHESION. A camped member of a bot party may not start this solo errand. Counts the block for the hour line.
+// kind is cohesion::Drift. False with the switch off.
+auto cohesionBlocksDrift(const Bot& bot, CCharEntity* PChar, uint8 kind) -> bool;
+// PARTY_COHESION: the hour line (hand-offs, blocked drifts). Nothing with the switch off.
+void cohesionHour(timer::time_point tick);
+
+// CAMP_TABLE_WIKI: at startup, after warmFootReach: which kWikiCamps zones a party walks to from Jeuno and the nation
+// cities (logs each unreachable zone once). The pick also builds it on first use.
+void warmWikiCampReach();
 
 // A GM mark's claim id. Built ids are (zone << 16) | (row << 4) | index, and zone ids sit under 1024,
 // so the top bit is free. The text a GM types is "gm-<n>", the row id in bot_camp_spots.
@@ -5374,6 +6146,7 @@ auto realPlayerAt(xi::ZoneId zone, const position_t& pos, float leeway) -> CChar
 auto leaveForPlayers(const CCharEntity* PChar, const CMobEntity* PMob) -> bool;    // a real player's fight or claim, or within PLAYER_LEEWAY of one outside the party
 void placeAt(uint32 charId, const Place& place);
 void placeAtHome(uint32 charId);
+auto floorBesideCutOff(CZone* PZone, const position_t& saved, float clearance, std::string_view name) -> std::optional<position_t>; // HOMEPOINT_FIX, city login
 auto homeSpot(xi::ZoneId zone) -> std::optional<position_t>; // near a random NPC or mob spawn in the zone, for a character standing at (0,0,0)
 auto playerZones(const std::set<uint32>& botIds) -> std::map<xi::ZoneId, PlayerZone>;
 auto occupiedZones() -> std::set<xi::ZoneId>; // non-pool characters present; rebuilds the per-tick real-player list
@@ -5531,8 +6304,26 @@ void shellSay(const Bot& bot, uint8 kind, const std::string& text); // a fixed l
 auto askHuntParse(const Bot& bot, const std::string& line) -> uint32;
 auto takeHuntParses() -> std::vector<std::pair<uint32, std::string>>;
 // HUNT_HELP. Reads say, shout, yell, and tells. A matched line is taken off bot.heard.
-void noteHuntChat(std::vector<Bot>& online);
+void noteHuntChat(std::vector<Bot>& online, const std::set<std::string>& botNames);
 auto huntHelpActive(uint32 charId) -> bool;
+auto huntHelpFollows(uint32 charId) -> bool; // an active row that walks with its player, not to an NM camp
+// The steer did not run. Logged once per reason, and told to the player once.
+void huntHelpHeld(Bot& bot, CCharEntity* PChar, const char* reason);
+// "invite me if you're going to help". Empty line: no helper yet, so the ask falls through. lead is who answers.
+struct HuntInviteReply
+{
+    std::string line;
+    uint32      lead{};
+};
+auto huntInviteAnswer(std::vector<Bot>& online, CCharEntity* player, const std::string& line) -> HuntInviteReply;
+// A "which NM?" question stays open briefly. A bare alias or full name in that window is the answer.
+void huntNoteWhichNm(uint32 playerId);
+auto huntWhichNmOpen(uint32 playerId) -> bool;
+void huntClearWhichNm(uint32 playerId);
+auto huntBareFollow(const std::string& line, const CCharEntity* player) -> std::string;
+auto huntLineNamesNm(const std::string& line, const CCharEntity* player) -> bool;
+auto huntDescribedPlace(const std::string& line) -> bool; // a zone word, the same list as the model gate
+auto huntPartyWith(const CCharEntity* helper, uint32 playerId) -> bool;
 // Refuses a follow helper's camp / pull order that would not pull.
 // nullopt when this line is not that case, or the camp was placed and the normal confirm is true.
 auto huntFollowGate(const std::vector<OrderPlan>& plans, const Heard& heard) -> std::optional<std::string>;
@@ -5559,12 +6350,41 @@ struct SageOffer
     bool        tooLow{};   // a Sage was free but below the level the request needs
     bool        already{};  // this player already has helpers
     bool        invite{};   // the lead will invite the player
+    bool        retarget{}; // HUNTHELP_FIX: the open row switched to a different NM
+    bool        status{};   // HUNTHELP_FIX: same NM, say the state (empty say means the 2 min hold)
     std::string what;       // the NM name, or the plain word for a quest, a mission or an escort
     std::string ask;        // HUNTHELP_FIX: more than one NM matched. One question, no help row
+    std::string say;        // HUNTHELP_FIX: "ok, <NM> then" or the status line
 };
 // follow: walk with the player and fight what they fight (quests, missions, escorts). Otherwise an NM camp.
+// channel is the message type the player used, stored on the row for the later answer.
 auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string& folded, const std::vector<uint32>& sages, bool follow,
-               const std::string& what) -> SageOffer;
+               const std::string& what, uint8 channel) -> SageOffer;
+
+// The live help row, or the one recent line kept for 30 min after it ended. Empty when HUNTHELP_FIX is off.
+struct HuntHelpFacts
+{
+    std::string player;
+    std::string nm;
+    std::string asked;
+    std::string where;
+    std::string zoneName;
+    std::string why;
+    uint16      zone{};
+    bool        follow{};
+    bool        waiting{};
+    bool        recent{};
+};
+auto huntHelpFacts(uint32 charId) -> std::optional<HuntHelpFacts>;
+
+// Who an invite came from, for a bot that is already helping someone.
+struct HuntInviteKind
+{
+    bool helped{};
+    bool coHelper{};
+    bool otherBot{};
+};
+auto huntInviteKind(uint32 botId, uint32 fromId) -> HuntInviteKind;
 auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, uint8 kind) -> bool; // thanks from a helped player: the helpers say goodbye and leave
 void forgetOfflineHelpers(const std::vector<Bot>& online);
 auto sageHelping(uint32 charId) -> bool; // a Sage help row for this bot
@@ -5642,6 +6462,7 @@ auto jobRollPending(Bot& bot) -> bool; // standing in a town this stay has not r
 // 0 tank, 1 healer, 2 support. A leveled job that fills it and the band, or 0 when the bot should not change.
 auto partyJob(Bot& bot, uint8 role, int center, int lo, int hi) -> uint8;
 auto takeJob(Bot& bot, uint8 job, const char* reason) -> bool;
+auto jobChangeAllowed(Bot& bot) -> bool; // canChangeJob: JOB_CHANGE, in town, idle, not in a party or a fight
 auto otherLevelledJobs(const CCharEntity* PChar) -> std::string; // "also WHM 34, NIN 18", or empty
 
 // bot_schedule.cpp. EVENT_SCHEDULE false: every gate that calls these leaves the start path as it was.
@@ -5762,14 +6583,19 @@ struct ShardReply
 
 void enqueueShardJob(uint32 charId, uint32 epoch, std::string body, std::string walk);
 // The worker reads the chronicle file named in walk and splices it into the ask. The tick does not.
+// SHARD_STEP_WINDOW re-checks that file on the worker, still not on the tick.
 void shardSpliceWalk(std::string& body, const std::string& walk);
 auto takeShardReply(uint32 charId, uint32 epoch) -> std::optional<ShardReply>;
 void dropShardJobs(uint32 charId);
 
 // The step key the stuck hooks share, from the trip still on the bot. "step" when there is no trip.
 auto rescueStepKey(const Bot& bot) -> std::string;
-// SHARDS and RESCUE_SHARDS off: returns without recording. excluded: the step's switch leaves it unbuilt.
-void noteRescueStuck(Bot& bot, std::string step, std::string line, bool excluded);
+// SHARDS and RESCUE_SHARDS off, a cohort other than JP, or fact 65535: returns false and writes no row.
+// blocker is the mob id when the caller has one. 0 leaves a stored id alone.
+// fightKind matches shard::FightKind (0 none, 1 farm, 2 mission fight, 3 NM/boss, 4 mission farm).
+auto noteRescueStuck(Bot& bot, std::string step, std::string line, bool excluded, uint32 blocker = 0, uint8 fightKind = 0) -> bool;
+// RESCUE_SHARDS off: empty, and no stuck row is written. On: ", row" or ", no row".
+auto rescueRowSuffix(Bot& bot, std::string step, std::string line, uint32 blocker = 0, uint8 fightKind = 0) -> std::string;
 // SUBJOB_LEVEL_FIRST dropped the errand. A rescue shard on that step must not keep the bot.
 void releaseSubjobHold(Bot& bot);
 void shardThink(Bot& bot, PacketSystem& packets, timer::time_point tick);

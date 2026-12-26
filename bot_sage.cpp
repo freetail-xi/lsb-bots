@@ -550,7 +550,7 @@ auto sageLoginPlace(const std::vector<Bot>& online, const uint8 level) -> std::o
     return best;
 }
 
-void noteSageChat(std::vector<Bot>& online)
+void noteSageChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
     if (!sageBotsOn())
     {
@@ -606,6 +606,15 @@ void noteSageChat(std::vector<Bot>& online)
                 }
                 kind = 's';
             }
+            else if (huntHelpFixOn() && (isShout(heard.kind) || heard.kind == MESSAGE_YELL))
+            {
+                // A shout or yell reaches hunt help only when it is a hunt ask (lfm, slay, help me hunt).
+                if (!asksHelp(huntFold(heard.text)))
+                {
+                    continue;
+                }
+                kind = 'h';
+            }
             else
             {
                 continue;
@@ -633,6 +642,14 @@ void noteSageChat(std::vector<Bot>& online)
     const auto            sages = sagesOnline(online);
     for (const auto& [key, row] : lines)
     {
+        if (botNames.contains(row.from))
+        {
+            if (row.kind == 'l')
+            {
+                taken.insert(key);
+            }
+            continue;
+        }
         auto* player = zoneutils::GetCharByName(row.from);
         if (player == nullptr || isPoolChar(player->id))
         {
@@ -666,25 +683,94 @@ void noteSageChat(std::vector<Bot>& online)
             continue;
         }
 
-        if (asksHelp(folded))
+        if (const auto invite = huntInviteAnswer(online, player, folded); !invite.line.empty())
+        {
+            const auto speaker = std::ranges::find(online, invite.lead, &Bot::charId);
+            if (speaker != online.end())
+            {
+                reply(*speaker, player, shell, invite.line);
+            }
+            taken.insert(key);
+            continue;
+        }
+
+        const bool bare       = huntHelpFixOn() && !huntBareAlias(folded).empty();
+        const bool whichReply = huntHelpFixOn() && huntWhichNmOpen(player->id) && !huntBareFollow(folded, player).empty();
+        const bool needsNm    = huntHelpFixOn() && huntNeedsNm(folded);
+        // An escort, mission or quest ask needs no NM name: the needsNm gate is only for hunt-style lines.
+        // HUNTHELP_FIX: "this nm here" / "this one here" count as named, so parseTarget still resolves them.
+        // Switch off: needsNm is false, and the later terms are not read.
+        const bool looseNamed = !needsNm || huntLineNamesNm(folded, player) || huntWantsHere(folded) || namesEscort(folded) ||
+                                 namesMission(folded) || namesQuest(folded);
+        // "anyone up for helping me with crafting" is an extra ask and names nothing. A classic
+        // "someone help" line is not this gate. Switch off: extraAsk is false.
+        // Quest, mission, and escort are whole words here. namesQuest matches inside "request".
+        const bool namedCue = huntLineNamesNm(folded, player) || huntWantsHere(folded) ||
+                              (huntHelpFixOn() && (huntDescribedPlace(folded) || huntFollowCue(folded)));
+        const bool extraOk = huntExtraRowOk(huntHelpFixOn() && huntExtraAsk(folded), huntClassicAsk(folded), namedCue);
+        if ((asksHelp(folded) || bare || whichReply) && (looseNamed || whichReply) && extraOk)
         {
             const bool escort  = namesEscort(folded);
             const bool mission = !escort && namesMission(folded);
             const bool quest   = !escort && !mission && namesQuest(folded);
             const bool follow  = escort || mission || quest;
-            const auto what    = escort ? std::string("the escort") : mission ? std::string("the mission") : quest ? std::string("the quest") : std::string("that");
+            std::string what   = "that";
+            if (escort)
+            {
+                what = "the escort";
+            }
+            else if (mission)
+            {
+                what = "the mission";
+            }
+            else if (quest)
+            {
+                what = "the quest";
+            }
             // A tell may be answered by any free Sage. The one told speaks if nobody is free.
-            auto offer = sageOffer(online, player, folded, sages, follow, what);
+            auto offer = sageOffer(online, player, folded, sages, follow, what, row.raw);
+            if (bare && !asksHelp(folded) && !offer.retarget && !offer.status && !offer.taken && !offer.already && offer.ask.empty() && !offer.tooLow)
+            {
+                continue;
+            }
             if (!offer.ask.empty())
             {
+                huntNoteWhichNm(player->id);
                 reply(*first, player, shell, offer.ask);
                 ShowInfoFmt("bots: sage {} asks {} which nm ({})", first->name, player->getName(), offer.ask);
                 taken.insert(key);
                 continue;
             }
-            if (offer.taken && offer.lead != nullptr)
+            if ((offer.retarget || offer.status) && offer.lead != nullptr && !offer.say.empty())
             {
-                const auto line = offer.invite ? fmt::format("I can help with {}, inviting you", offer.what) : fmt::format("I can help with {}, on my way", offer.what);
+                reply(*offer.lead, player, shell, offer.say);
+                ShowInfoFmt("bots: sage {} answers {} ({})", offer.lead->name, player->getName(), offer.say);
+            }
+            else if (offer.taken && offer.lead != nullptr)
+            {
+                std::string line;
+                if (huntHelpFixOn())
+                {
+                    bool held = false;
+                    if (offer.lead->entity() != nullptr)
+                    {
+                        held = invitesHeld(*offer.lead);
+                    }
+                    const bool withHelper = huntPartyWith(offer.lead->entity(), player->id);
+                    const bool willInvite = offer.invite && !held;
+                    const bool inParty    = huntAskerInOtherParty(player->PParty != nullptr, withHelper);
+                    const bool refused    = invitesRefused(player->id);
+                    line = huntOfferLine(offer.what, willInvite, inParty, refused, withHelper);
+                    huntClearWhichNm(player->id);
+                }
+                else if (offer.invite)
+                {
+                    line = fmt::format("I can help with {}, inviting you", offer.what);
+                }
+                else
+                {
+                    line = fmt::format("I can help with {}, on my way", offer.what);
+                }
                 reply(*offer.lead, player, shell, line);
                 ShowInfoFmt("bots: sage {} answers {}'s help request ({})", offer.lead->name, player->getName(), offer.what);
             }
@@ -698,7 +784,7 @@ void noteSageChat(std::vector<Bot>& online)
                 {
                     const auto* PSage = offer.lead->entity();
                     const auto  level = PSage != nullptr ? static_cast<int>(PSage->GetMLevel()) : 0;
-                    reply(*offer.lead, player, shell, fmt::format("I'm only level {}, too low to help with that yet. ask me anything though", level));
+                    reply(*offer.lead, player, shell, huntTooLowLine(level));
                     ShowInfoFmt("bots: sage {} is too low to help {}", offer.lead->name, player->getName());
                 }
             }
@@ -780,6 +866,10 @@ void noteSageChat(std::vector<Bot>& online)
             if (heard.kind == MESSAGE_SAY || heard.kind == MESSAGE_NS_SAY || heard.kind == MESSAGE_PARTY || heard.kind == MESSAGE_NS_PARTY)
             {
                 return taken.contains(fmt::format("s|{}|{}", heard.from, heard.text));
+            }
+            if (isShout(heard.kind) || heard.kind == MESSAGE_YELL)
+            {
+                return taken.contains(huntShoutKey(heard.from, heard.text));
             }
             return false;
         });

@@ -1,8 +1,30 @@
-# Deploying sync41.5.53 on Freetail the way the test server runs it
+# Deploying sync41.5.98 on Freetail the way the test server runs it
 
-## Updating from the last PR (sync41.5.53, Dec 15)
+## Updating from the last PR (sync41.5.98, Dec 26)
 
-If Freetail already runs sync41.5.43, only these steps are needed:
+If Freetail already runs sync41.5.53, only these steps are needed:
+
+1. Back up `bot_pool` and your `settings/bots.lua`.
+2. Merge, rebuild `xi_map`, stop the map. If `bot_far_deep.cpp` does not compile against your server version, build with
+   `-DCMAKE_CXX_FLAGS=-DBOTS_NO_DEEP_SEARCH`.
+3. Add the new switches from `bots.lua.freetail` (the block marked sync41.5.98) to your `settings/bots.lua`. They are on,
+   as the test server ran them, except two that are off on purpose: `DEATH_LOG` (logging) and `SUBHELP_FIX` (needs
+   `SUBJOB_HELPERS`, which is off).
+4. You can delete these 13 old switches. The code no longer reads them; what they did is now always on:
+   `APART_HOLD_CAP`, `ARRIVED_CAMP_CAP`, `CAMP_POINT_SHARED_BAN`, `CAMP_STALL_GUARD`, `ERRAND_DEATH_LEVEL_GATE`, `MEET_FIX`,
+   `PATH_GUARD`, `PULL_CLOCK_V2`, `PULL_WITHOUT_FAR`, `RUNNER_FARM_EVEN_ONLY`, `SAFE_SOLO_PICKS`, `SUBJOB_ROUTE_FIX`, `WIPE_GUARD`.
+5. No database step by hand. The module makes three small tables itself when their switches are on: `bot_family_wipes`,
+   `bot_camp_wipes` and `bot_camp_wipe_ground`. The map server's database user needs the CREATE right, which it already
+   used for the module's other tables.
+6. Start the map and check the log for `bots:` lines.
+
+To turn the new features off: set the new switches to false and restart the map. What the 13 old switches in step 4 did
+and a few fixes stay on, and trusts already learned or loot already sold stay as they are. To go back fully, rebuild the
+previous commit and restore your old `bots.lua`. The three tables can stay; only this module reads them.
+
+## Earlier update (sync41.5.53, Dec 15)
+
+Only needed if Freetail skipped that PR's steps:
 
 1. Merge, rebuild `xi_map`, stop the map.
 2. Add the new switches from `bots.lua.freetail` (the block marked sync41.5.53) to your `settings/bots.lua`. They are
@@ -21,7 +43,7 @@ Only needed if Freetail skipped that PR's steps:
 2. Add the new switches from `bots.lua.freetail` (the block marked sync41.5.43) to your `settings/bots.lua`. They are
    on, as the test server runs them. `SHARDS` and `RESCUE_SHARDS` need a chat model that takes tool calls; set them to
    false if you don't run one.
-3. Bot personalities are removed (Ryne, Dec 11). Back up `bot_pool`, then
+3. Bot personalities are removed (Dec 11). Back up `bot_pool`, then
    `UPDATE bot_pool SET personality = NULL WHERE personality IS NOT NULL;`
    A bot with no text gets one plain trait line the first time it chats.
 4. Start the map and check the log for `bots:` lines.
@@ -77,6 +99,7 @@ To undo: stop the map, restore the backup from step 3, and put the old `bots.lua
   last one leaves (Freetail's "real players first" rule). Test had both true.
 - `ORB_PILOT = false`: test used a local model for piloted bots.
 - `TICK_PROFILE = false` and no `FISH_DEBUG`: log noise only.
+- `RESCUE_SHARDS_PER_HOUR = 6` and `SHARD_MAX_ATTACHED = 2` (test had 30 and 10): fewer calls to the chat model.
 - `MAX_ONLINE = 700`, as tested. The test server also skipped a per-bot save on the in-game day change, in a core edit
   that is NOT part of this PR. Without it, watch the tick line around the Vana'diel day change. If `xi_map` gets
   close to the 2-second watchdog, lower `MAX_ONLINE` (400 is a safe start).

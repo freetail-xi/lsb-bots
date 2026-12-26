@@ -11,7 +11,7 @@
 // - Tier (who is at camp): Full = 6+ present with a real healer: Very Tough .. Incredibly Tough (the owner: "a full pt
 //   should pull VT to IT"). Mid = 5 present with a real healer, or 6+ with only a low healer: Tough. Low = no healer,
 //   or 4 or fewer present: Even Match .. Tough. Every escape ends at the tier's top (conWindow().hi); none goes past it.
-//   S415 R42 (PULL_CLOCK_V2; R38's "6+ with a low healer is Full, uncapped" is gone since R41): "low" is per job
+//   S415 R42 (R38's "6+ with a low healer is Full, uncapped" is gone since R41): "low" is per job
 //   (bot_party_comp.h healerLowAt); 6+ with only a low healer gets healerCapOver avg + kLowHealerFullOver (1), so it
 //   is Mid, with the link rule kept on and no linking packs as camp prey (bot_pull.cpp pullLevels / partyPreyFit).
 // - Camp window: the tier's window cut at the party's own caps before any stall releases them (bot_pull_cap.h
@@ -202,6 +202,18 @@ inline auto fitFor(const int level, const int present, const std::optional<int> 
     // pack above its top - 2 (bot_party_ready.h linkRule High), which is all of a low-healer party's window.
     out.packsOk = out.tier == Tier::Full;
     return out;
+}
+
+// DELKFUTT_TOUGH_26 (bot_band_camps.h toughAllowed decides the row and the level): a Full party's camp window starts at
+// level + over instead of Very Tough. Only the preference and the row's rank move: the pull window (live) and every top
+// (win.hi, con.hi, the caps) stay.
+inline auto allowTough(Fit fit, const int level, const int over) -> Fit
+{
+    if (fit.tier == Tier::Full)
+    {
+        fit.win.lo = std::min(fit.win.lo, level + over);
+    }
+    return fit;
 }
 
 // PARTY_LOCAL_FIRST off: the band camp choice always used (the average +1..+5), packs counted.
@@ -471,7 +483,7 @@ inline auto familyDryRuns(const bool boundHere, const bool force, const bool pul
     return boundHere && !force && !pullable && (familySkipped || familyMarks);
 }
 
-// ---- S415 R49c: aggressive-neighbour refusal with PULL_CLOCK_V2 off ----
+// ---- S415 R49c: aggressive-neighbour refusal for the old dry clock ----
 // S415 R49e: one grace window for both. An aggro refusal counts for kAggroLatchMs after the last one (the guarded mob
 // roaming out or dying for a tick must not wipe BoundDry through boundDryStep), and no longer (a passing aggressor must
 // not mark a healthy spot dry while its kills respawn: R35b). Far shorter than dryAfterMs (6 min).

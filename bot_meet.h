@@ -16,15 +16,15 @@
 namespace bots
 {
 
-// Three failed walks, then the meet gives up. 225ec8d parks it for the hop window;
-// MEET_FIX travel()s instead, so the bot does not stay in town.
+// Three failed walks, then the meet gives up. A ship block parks for the hop window.
+// Otherwise the meet travel()s, so the bot does not stay in town.
 inline constexpr int kPartyMeetFails = 3;
 
-// MEET_FIX: this long with no hop list in hand, and the meet travel()s.
+// This long with no hop list in hand, and the meet travel()s.
 // The module never refuses a meet on its own clock; this is the only clock, and it moves the bot.
 inline constexpr std::int64_t kMeetNoHopSec = 10 * 60;
 
-// MEET_FIX: this long with the reason still "search queue" (the search never got a plan slot),
+// This long with the reason still "search queue" (the search never got a plan slot),
 // and the meet travel()s. The owner wants the bot out of town; the instant move is acceptable.
 inline constexpr std::int64_t kMeetQueueSec = 3 * 60;
 
@@ -33,13 +33,13 @@ enum class MeetFail : std::uint8_t
 {
     Retry = 0, // stand out the 60s closed hold and walk again
     HoldDeny,  // a hop deny is recorded: hold the meet until it ends
-    Park,      // MEET_FIX off: third failure, hold the meet for MOVE_HOP_MINUTES
-    Travel,    // MEET_FIX on: third failure, travel() instead of parking
+    Park,      // third failure with no travel (a ship block): hold the meet for MOVE_HOP_MINUTES
+    Travel,    // third failure: travel() instead of parking
 };
 
 // `fails` counts this failure. Same counting and deny hold as 225ec8d.
-// Only the third failure differs: MEET_FIX travels where 225ec8d parked.
-inline auto decideMeetFail(const bool meetFix, const bool hopDeny, const int fails) -> MeetFail
+// The third failure travels when `travel` is set, and parks when it is not (a ship block).
+inline auto decideMeetFail(const bool travel, const bool hopDeny, const int fails) -> MeetFail
 {
     if (hopDeny)
     {
@@ -49,7 +49,7 @@ inline auto decideMeetFail(const bool meetFix, const bool hopDeny, const int fai
     {
         return MeetFail::Retry;
     }
-    return meetFix ? MeetFail::Travel : MeetFail::Park;
+    return travel ? MeetFail::Travel : MeetFail::Park;
 }
 
 // No-hop clock for one meet assignment. `progress` is a hop list in hand or a voyage under way.
@@ -162,7 +162,6 @@ inline auto vendorBackedOff(const std::int64_t notedAtSec, const std::int64_t no
     return nowSec < notedAtSec + kNoVendorBackoffSec;
 }
 
-// The 6 hour skip is part of MEET_FIX. Off keeps asking every shop slot.
 // A craft-rank or nation-rank change clears the note: the shelf that was closed may be open.
 inline auto vendorRankChanged(const std::int64_t seenCraft, const std::int64_t seenNation, const std::int64_t craft, const std::int64_t nation) -> bool
 {
@@ -177,9 +176,9 @@ inline auto nationRankWord(const int sandoria, const int bastok, const int windu
            ((static_cast<std::int64_t>(windurst) & 0xff) << 16);
 }
 
-inline auto vendorSkipOn(const bool meetFix, const bool rankChanged, const bool backedOff) -> bool
+inline auto vendorSkipOn(const bool rankChanged, const bool backedOff) -> bool
 {
-    return meetFix && !rankChanged && backedOff;
+    return !rankChanged && backedOff;
 }
 
 // No-vendor notes over the cap. Rows past their 6 hours go first, then the oldest notes,

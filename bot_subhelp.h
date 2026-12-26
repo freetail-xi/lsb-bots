@@ -22,6 +22,7 @@ inline constexpr int           kOnlineMax     = 8;
 inline constexpr int           kBatchCap      = 5;
 inline constexpr int           kAskSec        = 180;
 inline constexpr int           kNoKillMin     = 30;
+inline constexpr int           kRetakeMin     = 30;
 inline constexpr int           kJoinMin       = 10;
 inline constexpr int           kJobMin        = 120;
 inline constexpr int           kStuckSec      = 120;
@@ -284,18 +285,30 @@ enum class Clock : std::uint8_t
 };
 
 // 2 hours always ends the job. 30 minutes with nothing to kill does too, except while the
-// party is waiting on a night (or other) spawn window. A Vana day is longer than 30 minutes.
-inline auto clockOf(const std::int64_t jobMin, const std::int64_t idleMin, const bool waitingWindow) -> Clock
+// party is waiting on a night (or other) spawn window, or on a respawn. A Vana day is longer
+// than 30 minutes. A pending respawn does not count toward the 30 minutes.
+inline auto clockOf(const std::int64_t jobMin, const std::int64_t idleMin, const bool waitingWindow, const bool respawnPending = false) -> Clock
 {
     if (jobMin >= kJobMin)
     {
         return Clock::TwoHours;
     }
-    if (!waitingWindow && idleMin >= kNoKillMin)
+    if (!waitingWindow && !respawnPending && idleMin >= kNoKillMin)
     {
         return Clock::NoKill;
     }
     return Clock::Run;
+}
+
+// After a give-up, the same helper does not take the same item and zone until 30 minutes
+// have passed. A different job is not this. A real player asking is not this.
+inline auto retakeBlocked(const std::int64_t elapsedMin, const bool sameJob, const bool playerAsked) -> bool
+{
+    if (!sameJob || playerAsked)
+    {
+        return false;
+    }
+    return elapsedMin < kRetakeMin;
 }
 
 enum class GiveUp : std::uint8_t
@@ -308,7 +321,53 @@ enum class GiveUp : std::uint8_t
     Left,
     SwitchOff,
     NoJoin,
+    NoItems,  // SUBHELP_FIX: 20 min with no item
+    LowYield, // SUBHELP_FIX: 30 min with under 1 item per 10 kills
 };
+
+// SUBHELP_FIX (41.5.77: Grak's Bloody Robe job ran 48 min for 4 kills and 0 items; Yvette's ran the whole hour).
+inline constexpr int kDryItemMin   = 20;
+inline constexpr int kYieldMin     = 30;
+inline constexpr int kKillsPerItem = 10;
+
+// Farm minutes: time in the farm zone with the spawn up. Counted from the first arrival in the farm zone, paused while
+// the spawn window is closed or a respawn is pending (clockOf's pauses). One step never adds more than kFarmStepCapMs.
+inline constexpr std::int64_t kFarmStepCapMs = 60'000;
+
+inline auto farmStep(const std::int64_t farmMs, const std::int64_t deltaMs, const bool inFarmZone, const bool waiting, const bool respawnPending) -> std::int64_t
+{
+    if (!inFarmZone || waiting || respawnPending || deltaMs <= 0)
+    {
+        return farmMs;
+    }
+    return farmMs + std::min(deltaMs, kFarmStepCapMs);
+}
+
+// A job that drops nothing ends: 20 farm minutes with 0 items, or 30 farm minutes with under 1 item per 10 kills.
+// farmMin is farmStep's clock (spawns up, in the farm zone), not the job's wall clock. Off: never.
+inline auto yieldEnd(const bool on, const std::int64_t farmMin, const int kills, const int items) -> GiveUp
+{
+    if (!on)
+    {
+        return GiveUp::None;
+    }
+    if (items <= 0 && farmMin >= kDryItemMin)
+    {
+        return GiveUp::NoItems;
+    }
+    if (farmMin >= kYieldMin && items * kKillsPerItem < kills)
+    {
+        return GiveUp::LowYield;
+    }
+    return GiveUp::None;
+}
+
+// SUBHELP_FIX: a party with a subjob helper on a live job in it never takes a party camp: no Pull, no table or wiki row.
+// A needy bot in some other bot party does not make it one. A real player's party is never refused.
+inline auto campRefused(const bool on, const bool helperOnJob, const bool realPlayer) -> bool
+{
+    return on && helperOnJob && !realPlayer;
+}
 
 inline auto giveUpText(const GiveUp why) -> const char*
 {
@@ -328,6 +387,10 @@ inline auto giveUpText(const GiveUp why) -> const char*
             return "switch off";
         case GiveUp::NoJoin:
             return "nobody joined in 10 min";
+        case GiveUp::NoItems:
+            return "no item in 20 min";
+        case GiveUp::LowYield:
+            return "under 1 item per 10 kills in 30 min";
         case GiveUp::None:
             return "";
     }
@@ -516,6 +579,52 @@ inline auto resetIdle(const bool wasAlive, const bool alive, const bool waiting)
     return wasAlive && !alive;
 }
 
+// The id we are watching. Sample it before anything replaces that id.
+// `killed` is one alive-to-dead transition, and it is what restarts the idle clock.
+struct MobTrack
+{
+    std::uint32_t id{};
+    bool          up{};
+    int           kills{};
+    bool          killed{};
+};
+
+// One kill when this id was alive and is now dead. A second sample while it stays dead does not count.
+// A spawn is not a kill. Clearing `up` before this sample drops the transition.
+inline auto sampleMob(MobTrack track, const bool alive) -> MobTrack
+{
+    track.killed = track.up && !alive;
+    if (track.killed)
+    {
+        ++track.kills;
+    }
+    track.up = alive;
+    return track;
+}
+
+// Watch a different id as it is now. The switch is not a kill, and a kill just sampled stays set.
+// `up` follows the new mob, so a death before the next sample still counts.
+inline auto replaceMob(MobTrack track, const std::uint32_t id, const bool alive) -> MobTrack
+{
+    if (id == track.id)
+    {
+        return track;
+    }
+    track.id = id;
+    track.up = alive;
+    return track;
+}
+
+// The sampled kill restarts the idle clock. A spawn window or a pending respawn does too.
+inline auto idleFrom(const bool killed, const bool waiting, const bool respawnPending) -> bool
+{
+    if (killed || waiting || respawnPending)
+    {
+        return true;
+    }
+    return false;
+}
+
 // No needy bot has joined the party within 10 minutes of the job starting.
 inline auto joinDue(const std::int64_t jobMin, const bool hadCompany) -> bool
 {
@@ -541,10 +650,13 @@ enum class Approach : std::uint8_t
     Stay = 0,
     Walk,
     Warp,
+    Retarget, // walk has not arrived, a live mob of this drop is free: walk to that mob
+    Wait,     // walk has not arrived, nothing live: wait for the respawn, do not warp
 };
 
-// In the farm zone the helper walks. Warp is the cross-zone arrival, or a stuck walk with no fight and no drop in the pool.
-inline auto approachOf(const bool inZone, const bool close, const bool engaged, const bool itemInPool, const bool stuck) -> Approach
+// Already in the farm zone the helper never warps. Warp is only the cross-zone arrival.
+// Stuck with a live drop walks to that mob. Stuck with nothing up waits.
+inline auto approachOf(const bool inZone, const bool close, const bool engaged, const bool itemInPool, const bool stuck, const bool liveNear = false) -> Approach
 {
     if (inZone && close)
     {
@@ -558,16 +670,46 @@ inline auto approachOf(const bool inZone, const bool close, const bool engaged, 
     {
         return Approach::Stay;
     }
+    if (stuck && liveNear)
+    {
+        return Approach::Retarget;
+    }
     if (stuck)
     {
-        return Approach::Warp;
+        return Approach::Wait;
     }
     return Approach::Walk;
+}
+
+// The only warp reason. An in-zone helper does not warp.
+inline auto warpWhy(const bool inZone) -> const char*
+{
+    if (inZone)
+    {
+        return "";
+    }
+    return "not in zone";
 }
 
 inline auto walkStuck(const std::int64_t walkSec) -> bool
 {
     return walkSec >= kStuckSec;
+}
+
+enum class CachedMob : std::uint8_t
+{
+    Commit = 0, // still alive and not held: write the id, the spot, and the walk clock
+    Drop,       // claimed or dead: keep the old spot and the old walk clock, and look again
+};
+
+// The mob from the last look is written onto the job only while it is still alive and nobody else holds it.
+inline auto cachedMob(const bool alive, const bool held) -> CachedMob
+{
+    if (alive && !held)
+    {
+        return CachedMob::Commit;
+    }
+    return CachedMob::Drop;
 }
 
 enum class YesKind : std::uint8_t

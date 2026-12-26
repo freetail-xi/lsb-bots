@@ -226,36 +226,33 @@ auto main() -> int
     check(!apartOnly({ false, false, false, false, false, true }, true), "R18: switch off is never apart-only");
 
     // APART_HOLD_CAP: (a) leaderOdd, (b) no recruit row, (c) returnUntil. Held before the cap, released after it.
-    // Nothing changes with the switch off.
+    // The switch-off assertions were removed with the fold.
     {
         const std::int64_t cap = kLeaderWalksCapMs;
-        check(leaderOddAct(false, true, cap + kMin, true, false) == LeaderOddAct::Hold, "a off: leaderOdd holds with no time limit");
-        check(leaderOddAct(true, true, cap - 1, true, false) == LeaderOddAct::Hold, "a on: held before the cap");
-        check(leaderOddAct(true, true, cap, true, false) == LeaderOddAct::Hand, "a on: after the cap, hand the lead to the group");
-        check(leaderOddAct(true, true, cap, true, true) == LeaderOddAct::Hand, "a on: an eligible heir who is a real player, in the group's zone");
-        check(leaderOddAct(true, true, cap, false, true) == LeaderOddAct::Hold, "a on: a real player off the group is not handed the lead and the bot does not leave");
-        check(leaderOddAct(true, true, cap, false, false) == LeaderOddAct::Leave, "a on: after the cap, nobody to lead, the leader leaves");
-        check(leaderOddAct(true, false, cap, true, false) == LeaderOddAct::Hold, "a: the leader is not the odd one out");
-        check(leaderOddStep(true, true, cap, false, false) == OddStep::Leave, "inline leave: no eligible heir and no real player");
-        check(leaderOddStep(true, true, cap, true, false) == OddStep::Hand, "inline hand: an eligible heir");
-        check(leaderOddStep(true, true, cap, false, true) == OddStep::Hold, "inline: a real player in another zone is neither handed the lead nor left");
+        check(leaderOddAct(true, cap - 1, true, false) == LeaderOddAct::Hold, "a: held before the cap");
+        check(leaderOddAct(true, cap, true, false) == LeaderOddAct::Hand, "a: after the cap, hand the lead to the group");
+        check(leaderOddAct(true, cap, true, true) == LeaderOddAct::Hand, "a: an eligible heir who is a real player, in the group's zone");
+        check(leaderOddAct(true, cap, false, true) == LeaderOddAct::Hold, "a: a real player off the group is not handed the lead and the bot does not leave");
+        check(leaderOddAct(true, cap, false, false) == LeaderOddAct::Leave, "a: after the cap, nobody to lead, the leader leaves");
+        check(leaderOddAct(false, cap, true, false) == LeaderOddAct::Hold, "a: the leader is not the odd one out");
+        check(leaderOddStep(true, cap, false, false) == OddStep::Leave, "inline leave: no eligible heir and no real player");
+        check(leaderOddStep(true, cap, true, false) == OddStep::Hand, "inline hand: an eligible heir");
+        check(leaderOddStep(true, cap, false, true) == OddStep::Hold, "inline: a real player in another zone is neither handed the lead nor left");
         check(!heirEligible({ true, false, false, true }), "a dead member is not an heir");
         check(!heirEligible({ true, true, true, true }), "a zoning member is not an heir");
         check(!heirEligible({ true, true, false, false }), "a member in another zone is not an heir");
         check(!heirEligible({ false, true, false, true }), "a member with no zone is not an heir");
         check(heirEligible({ true, true, false, true }), "alive, not zoning, in the group's zone: an heir");
 
-        check(!noRowDropDue(false, false, false, cap), "b off: no recruit row does not run the drop check");
-        check(!noRowDropDue(true, false, false, cap - 1), "b on: held before the cap");
-        check(noRowDropDue(true, false, false, cap), "b on: no recruit row and no pull past the cap");
-        check(!noRowDropDue(true, true, false, cap), "b on: a recruit row is not this rule");
-        check(!noRowDropDue(true, false, true, cap), "b on: a pull is not this rule");
+        check(!noRowDropDue(false, false, cap - 1), "b: held before the cap");
+        check(noRowDropDue(false, false, cap), "b: no recruit row and no pull past the cap");
+        check(!noRowDropDue(true, false, cap), "b: a recruit row is not this rule");
+        check(!noRowDropDue(false, true, cap), "b: a pull is not this rule");
 
-        check(returnUntilHold(false, true, true, cap) == ReturnHold::Block, "c off: returnUntil returns at once");
-        check(returnUntilHold(true, true, true, cap - 1) == ReturnHold::Block, "c on: held before the cap");
-        check(returnUntilHold(true, true, true, cap) == ReturnHold::Clear, "c on: idle past the cap, clear it");
-        check(returnUntilHold(true, true, false, cap) == ReturnHold::Block, "c on: a party with a pull is not idle");
-        check(returnUntilHold(true, false, true, cap) == ReturnHold::Open, "c: returnUntil is not set");
+        check(returnUntilHold(true, true, cap - 1) == ReturnHold::Block, "c: held before the cap");
+        check(returnUntilHold(true, true, cap) == ReturnHold::Clear, "c: idle past the cap, clear it");
+        check(returnUntilHold(true, false, cap) == ReturnHold::Block, "c: a party with a pull is not idle");
+        check(returnUntilHold(false, true, cap) == ReturnHold::Open, "c: returnUntil is not set");
 
         const std::int64_t t0    = 1'700'000'000'000;
         const std::int64_t until = t0 + 25 * kMin;
@@ -267,7 +264,7 @@ auto main() -> int
 
         auto stamp = stepReturnStamp({ t0, until }, true, until, t0 + cap, true);
         check(returnHeldMs(stamp, t0 + cap) == cap, "c: one walk's idle time reaches the cap");
-        check(returnUntilHold(true, true, true, returnHeldMs(stamp, t0 + cap)) == ReturnHold::Clear, "c: that idle walk clears");
+        check(returnUntilHold(true, true, returnHeldMs(stamp, t0 + cap)) == ReturnHold::Clear, "c: that idle walk clears");
         stamp = stepReturnStamp(stamp, false, until, t0 + cap + kMin, true);
         check(stamp.sinceMs == 0, "c: returnUntil unset erases the stamp");
         const std::int64_t next = until + 40 * kMin;
@@ -516,6 +513,11 @@ auto main() -> int
     check(dead && !marksSkipped(dead, true), "a dead edge leaves skipped false");
     check(offNg && !marksSkipped(offNg, true), "an off-level North Gustaberg line leaves skipped false");
     check(marksSkipped(false, true), "a counted dungeon on pass 1 still sets skipped");
+
+    check(atDeadPocket(kKonschtatHighlands, "z304", 0, -6.0f, -206.0f), "fix64: the z304 pocket is the dead end");
+    check(atDeadPocket(kKonschtatHighlands, "", 875574138u, -7.0f, -204.2f), "fix64: the pocket by line id");
+    check(!atDeadPocket(kKonschtatHighlands, "z304", 0, 101.5f, -607.5f), "fix64: the z2y6 landing is not the pocket");
+    check(!atDeadPocket(kValkurmDunes, "z2v0", 0, -6.0f, -206.0f), "fix64: another line has no pocket");
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;

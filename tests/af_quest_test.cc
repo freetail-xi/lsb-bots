@@ -337,7 +337,7 @@ int main()
                     for (const bool healer : { false, true })
                     {
                         const bool may = bots::afq::partyMayFight(size, healer, level, nm);
-                        const bool refused = bots::questgroup::bossFightRefused(true, false, false, size, healer, level, nm);
+                        const bool refused = bots::questgroup::bossFightRefused(false, false, size, healer, level, nm);
                         check(may == !refused, "partyMayFight matches the quest-group fight rule");
                     }
                 }

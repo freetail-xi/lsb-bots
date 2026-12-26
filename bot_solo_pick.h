@@ -1,7 +1,6 @@
 //
 // Who an unpartied bot may choose to attack, and the mobs it will not pick again
-// right after one of them killed it. SAFE_SOLO_PICKS off: each function that takes
-// `safe` returns the answer from before that gate. No server types: tests/solo_pick_test.cc
+// right after one of them killed it. No server types: tests/solo_pick_test.cc
 // compiles this on its own. The hunt applies it; a party pull does not.
 //
 
@@ -54,6 +53,26 @@ inline auto roadConAllowed(const std::uint8_t con) -> bool
     return con <= static_cast<std::uint8_t>(SoloCon::EvenMatch);
 }
 
+// Round 4: the level-18 road hunt itself stops at Decent Challenge (an Even Match solo fight killed lone level-18
+// bots in Carpenters Landing). The subjob-farm callers keep roadPickRefused (Even Match).
+inline auto roadHuntConAllowed(const std::uint8_t con) -> bool
+{
+    return con <= static_cast<std::uint8_t>(SoloCon::DecentChallenge);
+}
+
+inline auto roadHuntRefused(const std::uint8_t con, const int mobLevel, const int botLevel) -> bool
+{
+    if (!roadHuntConAllowed(con))
+    {
+        return true;
+    }
+    if (botLevel <= 0)
+    {
+        return false;
+    }
+    return mobLevel > botLevel;
+}
+
 inline auto roadPickRefused(const std::uint8_t con, const int mobLevel, const int botLevel) -> bool
 {
     if (!roadConAllowed(con))
@@ -67,36 +86,27 @@ inline auto roadPickRefused(const std::uint8_t con, const int mobLevel, const in
     return mobLevel > botLevel;
 }
 
-// SAFE_SOLO_PICKS off does not waive a road hunt. Not a road pick: the caller keeps that switch's old answer.
+// A road hunt is not waived. Not a road pick: the caller keeps its own answer.
 inline auto lvl18RoadGate(const bool road, const std::uint8_t con, const int mobLevel, const int botLevel) -> bool
 {
-    return road && roadPickRefused(con, mobLevel, botLevel);
+    return road && roadHuntRefused(con, mobLevel, botLevel);
 }
 
-// SAFE_SOLO_PICKS off is the old answer for every function below. The switch lives in settings;
-// these functions only see the bool, so the header test can lock the off path.
-
-// crowdPick's high side. Off: +1, or 0 when the caller already treats the mob as weak.
-// On: 0. This pick is only the unpartied starter hunt.
-inline auto crowdPickHi(const bool weakOrLowMage, const bool safe) -> int
+// crowdPick's high side. This pick is only the unpartied starter hunt, and it stops at Even Match.
+inline auto crowdPickHi() -> int
 {
-    if (!safe)
-    {
-        return weakOrLowMage ? 0 : 1;
-    }
     return 0;
 }
 
 // huntTarget's high side before the spell-less and low-mage force to 0.
-// Off: +3 for a party of three or more, otherwise +1, including an unpartied bot.
-// On: +3 for that large party, +1 for a smaller party, 0 unpartied.
-inline auto huntToughest(const bool party, const bool bigParty, const bool safe) -> int
+// +3 for a party of three or more, +1 for a smaller party, 0 unpartied.
+inline auto huntToughest(const bool party, const bool bigParty) -> int
 {
     if (party && bigParty)
     {
         return 3;
     }
-    if (!party && safe)
+    if (!party)
     {
         return 0;
     }
@@ -104,11 +114,11 @@ inline auto huntToughest(const bool party, const bool bigParty, const bool safe)
 }
 
 // The Even Match cap for a caller that is about to pick a mob. soloGaps does not use this.
-// Off, or a party: the high side it was given. On and unpartied: stop at 0.
+// A party keeps the high side it was given. Unpartied: stop at 0.
 // A high side that is already negative (a low mage above level 1) stays tighter.
-inline auto pickingHi(const int hi, const bool unpartied, const bool safe) -> int
+inline auto pickingHi(const int hi, const bool unpartied) -> int
 {
-    if (safe && unpartied)
+    if (unpartied)
     {
         return std::min(hi, 0);
     }
@@ -149,10 +159,10 @@ inline constexpr auto usesPickCap(const GapCaller caller) -> bool
     }
 }
 
-// A charmed pet's high side. Off: +2. On: 0 when the bot is unpartied, +2 in a party.
-inline auto charmedHi(const bool unpartied, const bool safe) -> int
+// A charmed pet's high side. 0 when the bot is unpartied, +2 in a party.
+inline auto charmedHi(const bool unpartied) -> int
 {
-    if (safe && unpartied)
+    if (unpartied)
     {
         return 0;
     }
@@ -166,12 +176,11 @@ inline auto orderedThisMob(const std::uint32_t orderedFocus, const std::uint32_t
     return mobId != 0 && orderedFocus == mobId;
 }
 
-// The pick gate. Off: every mob is allowed, which is the path before this gate existed.
-// On: a party, or an order for this mob, is allowed. An NM name skips the con check
+// The pick gate. A party, or an order for this mob, is allowed. An NM name skips the con check
 // and still loses to the death book. Anything else stops at Even Match, and a death-book name is refused.
-inline auto preyPickOk(const bool safe, const bool party, const bool orderedThis, const std::uint8_t con, const bool avoided, const bool nmNamed) -> bool
+inline auto preyPickOk(const bool party, const bool orderedThis, const std::uint8_t con, const bool avoided, const bool nmNamed) -> bool
 {
-    if (!safe || party || orderedThis)
+    if (party || orderedThis)
     {
         return true;
     }
@@ -187,11 +196,10 @@ inline auto preyPickOk(const bool safe, const bool party, const bool orderedThis
 }
 
 // S415 R1. A mob typed notorious, battlefield or event (Fodderchief Vokdek is all three) is never an unpartied
-// pick while the switch is on. An order for this mob, a party, and a farm that named the NM (nmNamed) are not
-// this gate. Off: never refused (the gate before this round).
-inline auto notoriousRefused(const bool safe, const bool party, const bool orderedThis, const bool nmNamed, const bool notorious) -> bool
+// pick. An order for this mob, a party, and a farm that named the NM (nmNamed) are not this gate.
+inline auto notoriousRefused(const bool party, const bool orderedThis, const bool nmNamed, const bool notorious) -> bool
 {
-    return safe && !party && !orderedThis && !nmNamed && notorious;
+    return !party && !orderedThis && !nmNamed && notorious;
 }
 
 // S415 R1. Where a notorious mob hit an unpartied bot (aggro, or a death to it), solo picks keep away for a while:
@@ -272,7 +280,7 @@ inline auto nmDangerBook() -> NmDanger&
 // reached the fight without one: a focus chosen while the bot was still in a party (+1, or +3
 // for a party of three) that the party breaking left in place, or any picker a later change adds.
 // Same con as the engage line: CheckMob(bot level, mob).
-// Not refused: the switch off (a2a7dc7), a party, an attack order for this mob, a mob that is
+// Not refused: a party, an attack order for this mob, a mob that is
 // not the focus (combatTarget's self-defence pick), a mob already on the bot or its pet
 // (refusing that fight does not stop it; fleeOvermatch is the answer), a call for help or a hunt
 // help (a real player's mob), a mission, hourglass, or battlefield fight, a real player's company,
@@ -280,7 +288,6 @@ inline auto nmDangerBook() -> NmDanger&
 // the bot to a Tough spawn and then stops the trip as "no mob").
 struct ToughPickFacts
 {
-    bool         safe{};
     bool         party{};
     bool         ordered{};
     bool         focus{};    // the target is bot.focusTarget
@@ -308,14 +315,14 @@ struct ToughPickFacts
     bool         allowTough{};
 };
 
-// S415 R10 (SAFE_SOLO_PICKS). Warchief Vatgit lv16 killed three unpartied bots: a nation mission's NM leg (walkNm)
+// S415 R10. Warchief Vatgit lv16 killed three unpartied bots: a nation mission's NM leg (walkNm)
 // set the focus and the engage check kept the fight as "(kept: mission)". An unpartied nation-mission bot that was
 // not ordered at that mob no longer takes an Incredibly Tough fight: walkHunt stops the step like a battlefield
 // below its solo floor (stopTrip, then the backoff), and the engage check refuses it. Tough and Very Tough mission
-// fights are kept as before. Off, a party, an attack order for the mob, or a job / subjob / limit-break runner: kept.
-inline auto missionFightRefused(const bool safe, const bool party, const bool runner, const bool ordered, const std::uint8_t con) -> bool
+// fights are kept as before. A party, an attack order for the mob, or a job / subjob / limit-break runner: kept.
+inline auto missionFightRefused(const bool party, const bool runner, const bool ordered, const std::uint8_t con) -> bool
 {
-    return safe && !party && !runner && !ordered && con >= static_cast<std::uint8_t>(SoloCon::IncrediblyTough);
+    return !party && !runner && !ordered && con >= static_cast<std::uint8_t>(SoloCon::IncrediblyTough);
 }
 
 // Why the engage-point check kept a fight. Refused is the only answer that drops it. The order is
@@ -323,7 +330,6 @@ inline auto missionFightRefused(const bool safe, const bool party, const bool ru
 enum class EngageKept : std::uint8_t
 {
     Refused = 0,
-    Off,       // SAFE_SOLO_PICKS false
     Party,     // in a party
     Ordered,   // an attack order for this mob
     NotChosen, // not the focus: combatTarget's self-defence pick
@@ -338,12 +344,7 @@ enum class EngageKept : std::uint8_t
 
 inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
 {
-    // SAFE_SOLO_PICKS off keeps the old fight, except a road hunt and SUBJOB_FARM_SAFE: those still
-    // refuse Tough and a mob above this bot. A party, an order, and a mob already on the bot are read first.
-    if (!f.safe && !f.road && !f.subjobFarmSafe)
-    {
-        return EngageKept::Off;
-    }
+    // A party, an order, and a mob already on the bot are read first.
     if (f.party)
     {
         return EngageKept::Party;
@@ -366,7 +367,7 @@ inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
     }
     // S415 R10: a nation-mission trip's own fight is not kept at Incredibly Tough (party and order already returned).
     // SUBJOB_FARM_SAFE: only a subjob errand loses this keep. Every other scripted fight stays.
-    if (f.scripted && !(f.tripOwned && missionFightRefused(f.safe, f.party, false, f.ordered, f.con)))
+    if (f.scripted && !(f.tripOwned && missionFightRefused(f.party, false, f.ordered, f.con)))
     {
         if (f.subjobFarmSafe && f.subjobErrand && !f.allowTough && roadPickRefused(f.con, f.mobLevel, f.botLevel))
         {
@@ -388,13 +389,9 @@ inline auto toughPickKept(const ToughPickFacts& f) -> EngageKept
     }
     // After the exemptions that are not a road pick (a mob already on the bot, help, a party).
     // kept: lvl18 cannot hold a Tough fight or a mob above this bot.
-    if (f.road && roadPickRefused(f.con, f.mobLevel, f.botLevel))
+    if (f.road && roadHuntRefused(f.con, f.mobLevel, f.botLevel))
     {
         return EngageKept::Refused;
-    }
-    if (!f.safe)
-    {
-        return EngageKept::Off;
     }
     if (f.con < static_cast<std::uint8_t>(SoloCon::Tough))
     {
@@ -412,7 +409,6 @@ inline constexpr auto engageKeptLabel(const EngageKept kept) -> const char*
 {
     switch (kept)
     {
-        case EngageKept::Off: return "switch off";
         case EngageKept::Party: return "party";
         case EngageKept::Ordered: return "ordered";
         case EngageKept::NotChosen: return "not chosen";
@@ -437,11 +433,11 @@ inline auto engageLabel(const bool picked, const bool hitsBot) -> const char*
 }
 
 // What the engage line adds after a kept Tough-or-worse pick, so the log names the exemption that
-// held it: "(kept: mission)". Empty when the switch is off (the line is 54082621's), in a party,
+// held it: "(kept: mission)". Empty in a party,
 // under Tough, on an aggro line, or when the check refused the fight (no line is printed then).
 inline auto engageKeptNote(const ToughPickFacts& f, const char* label) -> const char*
 {
-    if (!f.safe || f.party || f.con < static_cast<std::uint8_t>(SoloCon::Tough) || label == nullptr || std::string_view(label) != "pick")
+    if (f.party || f.con < static_cast<std::uint8_t>(SoloCon::Tough) || label == nullptr || std::string_view(label) != "pick")
     {
         return "";
     }
@@ -490,11 +486,11 @@ inline auto activityFarmKeeps(const bool activityFarm, const bool missionFarmLeg
     return activityFarm && !missionFarmLeg;
 }
 
-// The mission farm leg's picker (missionFarmSpot) and its arrival check. Capped only with the
-// switch on, unpartied, and not a job, subjob, or limit-break runner. Off: no cap, 303cbe3's pick.
-inline auto missionFarmCapped(const bool safe, const bool party, const bool runner) -> bool
+// The mission farm leg's picker (missionFarmSpot) and its arrival check. Capped only when
+// unpartied, and not a job, subjob, or limit-break runner. A party or a runner: no cap, 303cbe3's pick.
+inline auto missionFarmCapped(const bool party, const bool runner) -> bool
 {
-    return safe && !party && !runner;
+    return !party && !runner;
 }
 
 // A capped leg takes Even Match or easier. Same con as the engage line: CheckMob(bot level, mob).
@@ -546,7 +542,7 @@ inline auto missionFarmHardSayDue(std::string& last, const std::string_view mob)
 //   - stands within the NM book's reach of a spot where an NM hit or killed an unpartied bot (NmNear);
 //   - has a roaming camp member that would link (Links; linkBeside, TryLink's own test);
 //   - has an aggressive mob 3+ levels over the bot within 18 yalms (AggroNear; higherAggroNear).
-// Not capped (switch off, a party, a job/subjob/limit-break runner): Ok, nothing is read.
+// Not capped (a party, a job/subjob/limit-break runner): Ok, nothing is read.
 enum class FarmSpotRisk : std::uint8_t
 {
     Ok = 0,
@@ -612,11 +608,11 @@ inline constexpr auto farmSpotRiskNote(const FarmSpotRisk risk) -> const char*
 //     took an Even Match Amber and pulled its camp;
 //   - the item farm (Activity::Farm, pickFarmPlace / runFarm) picks any dropper in the solo window with no look at
 //     its camp, the NM book, or a higher aggressive mob beside it (the mission farm's R2 rules).
-// soloLinkRefused: the live pick asks linkBeside of every unpartied bot with SAFE_SOLO_PICKS on (an ordered mob is
-// still taken). Off, or a party: the old rule (spell-less melee and low mages only).
-inline auto soloLinkRefused(const bool weak, const bool lowMage, const bool safe, const bool party, const bool ordered) -> bool
+// soloLinkRefused: the live pick asks linkBeside of every unpartied bot (an ordered mob is still taken).
+// A party keeps the old rule (spell-less melee and low mages only).
+inline auto soloLinkRefused(const bool weak, const bool lowMage, const bool party, const bool ordered) -> bool
 {
-    return weak || lowMage || (safe && !party && !ordered);
+    return weak || lowMage || (!party && !ordered);
 }
 
 // SUBJOB_FARM_SAFE. A runner target is a link risk when another mob of the same family is within link range of it
@@ -664,11 +660,11 @@ inline auto noMpBailApplies(const bool subjobTrip, const bool missionTrip, const
     return !missionTrip;
 }
 
-// RUNNER_FARM_EVEN_ONLY at the engage. Only an unpartied subjob runner, and not when allowTough.
+// Only an unpartied subjob runner, and not when allowTough.
 // Tough and worse are refused. A battlefield, a nation mission, a job or a limit-break runner is not this rule.
-inline auto runnerEvenEngageRefused(const bool tripRunner, const bool subjob, const bool unpartied, const bool evenOnly, const bool allowTough, const std::uint8_t con) -> bool
+inline auto runnerEvenEngageRefused(const bool tripRunner, const bool subjob, const bool unpartied, const bool allowTough, const std::uint8_t con) -> bool
 {
-    if (!tripRunner || !subjob || !unpartied || !evenOnly || allowTough)
+    if (!tripRunner || !subjob || !unpartied || allowTough)
     {
         return false;
     }
@@ -746,10 +742,10 @@ inline auto soloMpText(const bool on, const int maxMp, const int mpp) -> std::st
 }
 
 // soloFarmRisk: the item farm's check on one dropper (no con cap here: the farm's level window is its own, and the
-// engage gate still refuses Tough). Off, a party, or an NM row: Ok, nothing is read.
-inline auto soloFarmRisk(const bool safe, const bool party, const bool nmRow, const bool nmNear, const bool linker, const bool higherAggro) -> FarmSpotRisk
+// engage gate still refuses Tough). A party, or an NM row: Ok, nothing is read.
+inline auto soloFarmRisk(const bool party, const bool nmRow, const bool nmNear, const bool linker, const bool higherAggro) -> FarmSpotRisk
 {
-    if (!safe || party || nmRow)
+    if (party || nmRow)
     {
         return FarmSpotRisk::Ok;
     }
@@ -770,12 +766,12 @@ inline auto soloFarmRisk(const bool safe, const bool party, const bool nmRow, co
 
 // S415 R2. A nation-mission battlefield an unpartied bot would enter alone. Save the Children (San d'Oria 1-3,
 // Ghelsba Outpost) is Fodderchief Vokdek lv 8, Sureshot Snatgat lv 6 and Strongarm Zodvad lv 6 at once:
-// unpartied L6-10 bots entered with minPlayers 1 and died. Refused with the switch on, unpartied, not a job,
+// unpartied L6-10 bots entered with minPlayers 1 and died. Refused when unpartied, not a job,
 // subjob, or limit-break runner (their fights have their own rules), below the circle's solo floor.
-// floor 0: no floor. Off: never refused (the entry before this round).
-inline auto soloBattlefieldRefused(const bool safe, const bool party, const bool runner, const int level, const int floor) -> bool
+// floor 0: no floor.
+inline auto soloBattlefieldRefused(const bool party, const bool runner, const int level, const int floor) -> bool
 {
-    return safe && !party && !runner && floor > 0 && level < floor;
+    return !party && !runner && floor > 0 && level < floor;
 }
 
 // The solo floor per nation battlefield, by the arena's battlefield id and zone. A level the fight is
@@ -798,10 +794,10 @@ inline constexpr auto soloBattlefieldFloor(const std::uint16_t bcnmId, const std
     return 0;
 }
 
-// Camp and spot lists. Off: a death-book name still counts as prey. On: it does not.
-inline auto campPreyCounts(const bool safe, const bool avoided) -> bool
+// Camp and spot lists. A death-book name does not count as prey.
+inline auto campPreyCounts(const bool avoided) -> bool
 {
-    return !safe || !avoided;
+    return !avoided;
 }
 
 // Where a death-book name is refused. Only the plain unpartied solo hunt:
@@ -879,16 +875,16 @@ inline constexpr auto farmKillsBookedPlaceholder(const bool booked) -> bool
     return !booked || !readsDeathBook(BookCaller::FarmHunt);
 }
 
-// A plain unpartied death clears the hunt focus only while the switch is on.
-inline auto clearHuntFocus(const bool safe, const bool party, const bool ordered, const bool help, const bool charmAsk, const bool mission, const bool hourglass) -> bool
+// A plain unpartied death clears the hunt focus. A party, an order, help, a charm ask, a mission, or an hourglass keeps it.
+inline auto clearHuntFocus(const bool party, const bool ordered, const bool help, const bool charmAsk, const bool mission, const bool hourglass) -> bool
 {
-    return safe && !party && !ordered && !help && !charmAsk && !mission && !hourglass;
+    return !party && !ordered && !help && !charmAsk && !mission && !hourglass;
 }
 
-// The death book is written only while the switch is on, and never for a party.
-inline auto rememberDeath(const bool safe, const bool party) -> bool
+// The death book is written for an unpartied death, and never for a party.
+inline auto rememberDeath(const bool party) -> bool
 {
-    return safe && !party;
+    return !party;
 }
 
 // Which fight to write. The killer (last attacker) is the only name when it
@@ -1106,7 +1102,7 @@ inline auto soloDeathBook() -> SoloDeaths&
     return book;
 }
 
-// Camp and spot choice. on is false when the switch is off or the bot is in a party,
+// Camp and spot choice. on is false when the bot is in a party,
 // and then the name check does not read the book.
 struct DeathLook
 {

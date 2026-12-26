@@ -35,7 +35,7 @@ gives the default, what it does, what a player notices, what it needs, and how t
 
 ## Parties
 
-With `PARTY_LOCAL_FIRST` on (it ships off), bot parties form from the bots nearby and look for a healer first. They pull by con, capped by party size and healer: a short party, or one with no healer or only a low one, pulls close to its own level. They pick camps whose prey they may actually pull, move on when a camp runs dry (`PULL_CLOCK_V2`), remember deaths and wipes, skip targets that sit beside a linking or aggressive monster, and walk to far camps in stages. A party with a real player tells the player when it is keeping pulls easy, and answers questions about healers; "pull anyway" lifts the cap. `BOTS_GUIDE.md` has the rules, the party switches with their defaults, and the log lines that show a party is healthy.
+With `PARTY_LOCAL_FIRST` on (it ships off), bot parties form from the bots nearby and look for a healer first. They pull by con, capped by party size and healer: a short party, or one with no healer or only a low one, pulls close to its own level. They pick camps whose prey they may actually pull, move on when a camp runs dry, remember deaths and wipes, skip targets that sit beside a linking or aggressive monster, and walk to far camps in stages. A party with a real player tells the player when it is keeping pulls easy, and answers questions about healers; "pull anyway" lifts the cap. `BOTS_GUIDE.md` has the rules, the party switches with their defaults, and the log lines that show a party is healthy.
 
 ## Install
 

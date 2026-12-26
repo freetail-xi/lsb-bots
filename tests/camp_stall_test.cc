@@ -67,19 +67,19 @@ int main()
     check(lookWhy(1, one(away)) == "other zone", "why: other zone");
     check(lookWhy(1, one(live)) == "no Waiting look", "why: present, no Waiting look");
 
-    check(replaceStalePuller(true, true, false, false), "stale puller, bot party, not ordered: rename");
-    check(!replaceStalePuller(true, true, true, false), "a party with a real player keeps its puller");
-    check(!replaceStalePuller(true, true, false, true), "an ordered pull keeps its puller");
-    check(!replaceStalePuller(true, false, false, false), "a live puller is not renamed");
-    check(!replaceStalePuller(false, true, false, false), "switch off: a stale puller stays");
+    check(replaceStalePuller(true, false, false), "stale puller, bot party, not ordered: rename");
+    check(!replaceStalePuller(true, true, false), "a party with a real player keeps its puller");
+    check(!replaceStalePuller(true, false, true), "an ordered pull keeps its puller");
+    check(!replaceStalePuller(false, false, false), "a live puller is not renamed");
+    // "switch off: a stale puller stays" was removed with CAMP_STALL_GUARD.
 
     const std::int64_t now = 1'000'000'000;
     const std::int64_t fight = 20 * kNoLookMs;
-    const auto         during = lookStampWhileBusy(now, now - fight, true, true);
+    const auto         during = lookStampWhileBusy(now, now - fight, true);
     check(during == now, "busy refreshes the look");
-    check(!lookStale(now, during, 0, true), "the first tick after a long fight is not a 10 min drop");
-    check(lookStale(now, lookStampWhileBusy(now, now - fight, false, true), 0, true), "not busy: an old look stays stale");
-    check(lookStampWhileBusy(now, now - fight, true, false) == now - fight, "switch off: busy does not stamp");
+    check(!lookStale(now, during, 0), "the first tick after a long fight is not a 10 min drop");
+    check(lookStale(now, lookStampWhileBusy(now, now - fight, false), 0), "not busy: an old look stays stale");
+    // "switch off: busy does not stamp" was removed with CAMP_STALL_GUARD.
 
     const auto failed = settleInZoneCap(true, true, true, true);
     check(failed.clearCampAvg && failed.headOutNow && !failed.markAtCamp, "in-zone failure: not at camp, head out now");
@@ -87,26 +87,26 @@ int main()
     check(!landed.clearCampAvg && !landed.headOutNow && landed.markAtCamp, "a landing with the walk over still marks at camp");
     check(!settleInZoneCap(false, true, false, true).markAtCamp, "a walk still in progress is not an arrival");
 
-    check(!lookStale(now, now - kNoLookMs, 0, true), "look exactly 10 min old: not stale");
-    check(lookStale(now, now - kNoLookMs - 1, 0, true), "look 10 min and 1 ms old: stale");
-    check(!lookStale(now, now - kNoLookMs + 1, 0, true), "look 1 ms under 10 min: not stale");
-    check(!lookStale(now, now - kNoLookMs - 1, -1, true), "a pull out is not stale");
-    check(!lookStale(now, now - kNoLookMs - 1, 0, false), "switch off: not stale");
-    check(!lookStale(now, 0, 0, true), "no stamp and no anchor: not stale");
-    check(!lookStale(now, 0, now - kNoLookMs, true), "no stamp, anchor exactly 10 min: not stale");
-    check(lookStale(now, 0, now - kNoLookMs - 1, true), "no stamp, anchor older than 10 min: stale");
-    check(!lookStale(now, now - 1000, now - kNoLookMs - 1, true), "a fresh stamp wins over an old anchor");
-    check(!lookStale(now, now + 1, 0, true), "a stamp in the future is not stale");
+    check(!lookStale(now, now - kNoLookMs, 0), "look exactly 10 min old: not stale");
+    check(lookStale(now, now - kNoLookMs - 1, 0), "look 10 min and 1 ms old: stale");
+    check(!lookStale(now, now - kNoLookMs + 1, 0), "look 1 ms under 10 min: not stale");
+    check(!lookStale(now, now - kNoLookMs - 1, -1), "a pull out is not stale");
+    // "switch off: not stale" was removed with CAMP_STALL_GUARD.
+    check(!lookStale(now, 0, 0), "no stamp and no anchor: not stale");
+    check(!lookStale(now, 0, now - kNoLookMs), "no stamp, anchor exactly 10 min: not stale");
+    check(lookStale(now, 0, now - kNoLookMs - 1), "no stamp, anchor older than 10 min: stale");
+    check(!lookStale(now, now - 1000, now - kNoLookMs - 1), "a fresh stamp wins over an old anchor");
+    check(!lookStale(now, now + 1, 0), "a stamp in the future is not stale");
 
-    for (int bits = 0; bits < 16; ++bits)
+    // The switch-off half of this loop was removed with CAMP_STALL_GUARD.
+    for (int bits = 0; bits < 8; ++bits)
     {
-        const bool on      = (bits & 1) != 0;
-        const bool capped  = (bits & 2) != 0;
-        const bool arrived = (bits & 4) != 0;
-        const bool inZone  = (bits & 8) != 0;
-        const bool got     = inZoneCapFails(on, capped, arrived, inZone);
-        const bool want    = on && capped && !arrived && inZone;
-        check(got == want, std::string("in-zone cap ") + (on ? "on" : "off") + (capped ? " capped" : " open") + (arrived ? " arrived" : " short") +
+        const bool capped  = (bits & 1) != 0;
+        const bool arrived = (bits & 2) != 0;
+        const bool inZone  = (bits & 4) != 0;
+        const bool got     = inZoneCapFails(capped, arrived, inZone);
+        const bool want    = capped && !arrived && inZone;
+        check(got == want, std::string("in-zone cap ") + (capped ? "capped" : "open") + (arrived ? " arrived" : " short") +
                                (inZone ? " in zone" : " outside") + (want ? " fails" : " does not fail"));
     }
 

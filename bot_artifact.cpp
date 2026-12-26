@@ -13,6 +13,7 @@
 #include "bots.h"
 
 #include "bot_artifact.h"
+#include "bot_shard.h"
 #include "bot_mission_data.h"
 #include "bot_quest_group.h"
 #include "bot_route.h"
@@ -1013,7 +1014,7 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     if (grouped)
     {
         const auto all = partyFightOf(PChar, step.zone, false);
-        if (questgroup::bossFightRefused(safeSoloPicksOn(), false, false, all.size, all.healer, all.minLevel, step.nmLevel))
+        if (questgroup::bossFightRefused(false, false, all.size, all.healer, all.minLevel, step.nmLevel))
         {
             partyBackoff();
             return false;
@@ -1072,7 +1073,7 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     if (grouped && step.kind == afq::Kind::Nm)
     {
         const auto here  = partyFightOf(PChar, step.zone, true);
-        const bool ready = !questgroup::bossFightRefused(safeSoloPicksOn(), false, false, here.size, here.healer, here.minLevel, step.nmLevel);
+        const bool ready = !questgroup::bossFightRefused(false, false, here.size, here.healer, here.minLevel, step.nmLevel);
         if (!ready && !partyEnRoute(PChar, step.zone))
         {
             partyBackoff();
@@ -1119,7 +1120,7 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
         const bool pop         = step.kind == afq::Kind::Npc && step.mob == afq::Mob::Down;
         if (const int nmLevel = afq::judgedLevel(step);
             (livingFight || pop) && nmLevel > 0 &&
-            questgroup::bossFightRefused(safeSoloPicksOn(), false, false, 1, false, static_cast<int>(PChar->GetMLevel()), nmLevel))
+            questgroup::bossFightRefused(false, false, 1, false, static_cast<int>(PChar->GetMLevel()), nmLevel))
         {
             if (step.group)
             {
@@ -1128,9 +1129,10 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
             bot.afFails     = bot.afFails > 0 && bot.afFailFact == fact ? static_cast<uint8>(std::min<int>(bot.afFails + 1, 4)) : uint8{ 1 };
             bot.afFailFact  = fact;
             const auto minutes = afq::ladderMinutes(bot.afFails);
-            ShowInfoFmt("bots: {} artifact stopped: pop too hard solo ({} lv {}, needs lv {})", bot.name, step.name, nmLevel,
-                        nmLevel - questgroup::bossSlack(1, false));
-            noteRescueStuck(bot, fmt::format("errand:artifact quest:{}", fact), "artifact pop too hard solo", false);
+            const auto row = rescueRowSuffix(bot, fmt::format("errand:artifact quest:{}", fact), "artifact pop too hard solo", step.npc,
+                                             static_cast<uint8>(shard::FightKind::Boss));
+            ShowInfoFmt("bots: {} artifact stopped: pop too hard solo ({} lv {}, needs lv {}{})", bot.name, step.name, nmLevel,
+                        nmLevel - questgroup::bossSlack(1, false), row);
             ShowInfoFmt("bots: {} backoff {} minutes before this mission step", bot.name, minutes);
             waitFor(bot, tick, job, std::chrono::minutes(minutes));
             return false;
@@ -1230,7 +1232,7 @@ auto onArtifact(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool 
     if (groupedPop)
     {
         const auto  here    = partyFightOf(PChar, step.zone, true);
-        const bool  ready   = !questgroup::bossFightRefused(safeSoloPicksOn(), false, false, here.size, here.healer, here.minLevel, step.nmLevel);
+        const bool  ready   = !questgroup::bossFightRefused(false, false, here.size, here.healer, here.minLevel, step.nmLevel);
         const float within  = step.stand > 0.f ? step.stand : errand::kStand;
         const auto  at      = position_t{ step.x, step.y, step.z, 0, 0 };
         const bool  arrived = static_cast<uint16>(PChar->getZone()) == step.zone && distance(PChar->loc.p, at, true) <= within;

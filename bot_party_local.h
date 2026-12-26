@@ -469,6 +469,7 @@ inline auto headOutHoldMs(const bool onLanding, const bool known, const std::int
     return kReturnDoorMs - enteredAgoMs + 1; // refused while <= kReturnDoorMs: the first allowed ms
 }
 
+inline constexpr std::uint16_t kCarpentersLanding  = 2;
 inline constexpr std::uint16_t kValkurmDunes       = 103;
 inline constexpr std::uint16_t kJugnerForest       = 104;
 inline constexpr std::uint16_t kBatalliaDowns      = 105;
@@ -617,11 +618,34 @@ struct DeadLine
     std::uint32_t    lineId{};
     bool             onlyLine{};
     std::string_view why;
+    float            endX{}; // where every far route to the line ends (the pocket). endSet false: none known
+    float            endZ{};
+    bool             endSet{};
 };
 
 inline constexpr DeadLine kDeadLines[] = {
-    { kKonschtatHighlands, kValkurmDunes, "z304", 875574138u, true, "Konschtat zone line unwalkable" },
+    { kKonschtatHighlands, kValkurmDunes, "z304", 875574138u, true, "Konschtat zone line unwalkable", -6.0f, -206.0f, true },
 };
+
+// fix64: a bot within this flat distance of a dead line's pocket has walked as far as the mesh goes. 41.5.63 pocket
+// positions: -6.0,-25.7,-206.0 and -7.0,-26.4,-204.2 (all 33 z304 warps); the z2y6 landing is ~415 away.
+inline constexpr float kDeadPocketYalms = 40.0f;
+
+// True when (x, z) is inside the recorded pocket of the dead line leaving `from` by `tag` / `lineId`.
+inline auto atDeadPocket(const std::uint16_t from, const std::string_view tag, const std::uint32_t lineId, const float x, const float z) -> bool
+{
+    for (const auto& dead : kDeadLines)
+    {
+        if (!dead.endSet || dead.from != from || (dead.tag != tag && (lineId == 0 || dead.lineId != lineId)))
+        {
+            continue;
+        }
+        const float dx = x - dead.endX;
+        const float dz = z - dead.endZ;
+        return dx * dx + dz * dz <= kDeadPocketYalms * kDeadPocketYalms;
+    }
+    return false;
+}
 
 // The line leaving `from` (by tag, or by the server's line id when known) is not a walk edge.
 inline auto deadLine(const std::uint16_t from, const std::string_view tag, const std::uint32_t lineId = 0) -> bool
@@ -634,6 +658,69 @@ inline auto deadLine(const std::uint16_t from, const std::string_view tag, const
         }
     }
     return false;
+}
+
+// LINE_CROSS_FIX: zone lines that work, but whose LANDING is cut off from the rest of the next zone on the server's navmesh.
+// A walker that crosses one cannot walk on, whatever its goal. Unlike a DeadLine there is nothing to warp past (the warp
+// would set the bot down on that same landing), so walks do not plan over it (bot_route.cpp lineBlocked) and UNBLOCK_GRANTS does
+// not open it. A walk behind a real player keeps it (followsRealPlayer): the bot crosses with them. A row needs another line to the same zone, or that zone would lose its road.
+// - Carpenters' Landing z022 -> Jugner Forest (842150010; lands -536.2,1.2,336.6). mesh-profile Dec 21: the landing stands
+//   on an island of 10 polygons with no drops, and there is no path from it to the z2w2 stand. z020 goes to Jugner too.
+struct IslandLanding
+{
+    std::uint16_t    from{};
+    std::uint16_t    to{};
+    std::string_view tag;
+    std::uint32_t    lineId{};
+};
+
+inline constexpr IslandLanding kIslandLandings[] = {
+    { kCarpentersLanding, kJugnerForest, "z022", 842150010u },
+};
+
+inline auto islandLanding(const bool on, const std::uint16_t from, const std::uint16_t to, const std::uint32_t lineId) -> bool
+{
+    if (!on)
+    {
+        return false;
+    }
+    for (const auto& row : kIslandLandings)
+    {
+        if (row.from == from && row.to == to && row.lineId == lineId)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Who still takes such a line: a bot behind a real player. Real players first: z020 is about 495 yalms from z022, and a
+// party member set down on the island is warped to its leader once 50 yalms behind (bot_ai.cpp follow).
+// - pfollow / follow with a real player in the party or its alliance: the player leads, a follow order on a member, a
+//   filler healer, a subjob party the player leads, a bot-led party with a player in it.
+// - playerFollow (Bot::playerFollowParty) and withPlayer cover a player whom this map process cannot see.
+// - a hunt help row that walks with its player (quest, mission, escort). The NM row walks to a camp, not to the player.
+// Every other label is the bot's own trip, also inside a player's party.
+struct RealFollowFacts
+{
+    bool playerFollow{};
+    bool withPlayer{};
+    bool realInGroup{};
+    bool huntFollow{};
+};
+
+inline auto followLabel(const std::string_view what) -> bool
+{
+    return what == "pfollow" || what == "follow";
+}
+
+inline auto followsRealPlayer(const std::string_view what, const RealFollowFacts& facts) -> bool
+{
+    if (what == "hunt help")
+    {
+        return facts.huntFollow;
+    }
+    return followLabel(what) && (facts.playerFollow || facts.withPlayer || facts.realInGroup);
 }
 
 // WALKS2 C (UNBLOCK_GRANTS, owner rule Dec 8): with grants on, the walk planner keeps the dead line as an edge
@@ -1239,9 +1326,8 @@ inline auto perBotHour(const std::int64_t count, const double botHours) -> doubl
     return botHours > 0.0 ? static_cast<double>(count) / botHours : 0.0;
 }
 
-// APART_HOLD_CAP (default false). Three holds in startHeadOut had no clock, so a party with no camp yet could sit
-// forever. Off: each function is today's answer (leaderOdd holds with no limit, a party with no recruit row does not
-// run the drop check for that reason, and a set returnUntil returns at once).
+// Three holds in startHeadOut had no clock, so a party with no camp yet could sit forever (always on since
+// 41.5.57). Each ends after kLeaderWalksCapMs.
 
 enum class LeaderOddAct : std::uint8_t
 {
@@ -1264,12 +1350,12 @@ inline auto heirEligible(const HeirView& heir) -> bool
     return heir.present && heir.alive && !heir.zoning && heir.inGroupZone;
 }
 
-// (a) The leader is the one away from a group of two or more. Held until kLeaderWalksCapMs when the switch is on.
+// (a) The leader is the one away from a group of two or more. Held until kLeaderWalksCapMs.
 // groupMember: an eligible heir is in the group's zone. A real player who is not that heir does not take the lead
 // from another zone, and the bot does not leave their party.
-inline auto leaderOddAct(const bool capOn, const bool leaderOdd, const std::int64_t oddMs, const bool groupMember, const bool realPlayer) -> LeaderOddAct
+inline auto leaderOddAct(const bool leaderOdd, const std::int64_t oddMs, const bool groupMember, const bool realPlayer) -> LeaderOddAct
 {
-    if (!leaderOdd || !capOn || oddMs < kLeaderWalksCapMs)
+    if (!leaderOdd || oddMs < kLeaderWalksCapMs)
     {
         return LeaderOddAct::Hold;
     }
@@ -1292,9 +1378,9 @@ enum class OddStep : std::uint8_t
 };
 
 // What the call site does with leaderOddAct. Leave is the inline leave: no eligible heir, no real player.
-inline auto leaderOddStep(const bool capOn, const bool leaderOdd, const std::int64_t oddMs, const bool eligibleHeir, const bool realPlayer) -> OddStep
+inline auto leaderOddStep(const bool leaderOdd, const std::int64_t oddMs, const bool eligibleHeir, const bool realPlayer) -> OddStep
 {
-    const auto act = leaderOddAct(capOn, leaderOdd, oddMs, eligibleHeir, realPlayer);
+    const auto act = leaderOddAct(leaderOdd, oddMs, eligibleHeir, realPlayer);
     if (act == LeaderOddAct::Hand && eligibleHeir)
     {
         return OddStep::Hand;
@@ -1306,10 +1392,10 @@ inline auto leaderOddStep(const bool capOn, const bool leaderOdd, const std::int
     return OddStep::Hold;
 }
 
-// (b) No recruit row and no pull. The drop check runs after the same cap, and only with the switch on.
-inline auto noRowDropDue(const bool capOn, const bool hasRecruit, const bool hasPull, const std::int64_t idleMs) -> bool
+// (b) No recruit row and no pull. The drop check runs after the same cap.
+inline auto noRowDropDue(const bool hasRecruit, const bool hasPull, const std::int64_t idleMs) -> bool
 {
-    return capOn && !hasRecruit && !hasPull && idleMs >= kLeaderWalksCapMs;
+    return !hasRecruit && !hasPull && idleMs >= kLeaderWalksCapMs;
 }
 
 enum class ReturnHold : std::uint8_t
@@ -1319,14 +1405,14 @@ enum class ReturnHold : std::uint8_t
     Clear,    // clear returnUntil and log once
 };
 
-// (c) returnUntil's early return. A party with a pull is not idle. Idle past the cap, switch on: Clear.
-inline auto returnUntilHold(const bool capOn, const bool returnSet, const bool idle, const std::int64_t heldMs) -> ReturnHold
+// (c) returnUntil's early return. A party with a pull is not idle. Idle past the cap: Clear.
+inline auto returnUntilHold(const bool returnSet, const bool idle, const std::int64_t heldMs) -> ReturnHold
 {
     if (!returnSet)
     {
         return ReturnHold::Open;
     }
-    if (!capOn || !idle || heldMs < kLeaderWalksCapMs)
+    if (!idle || heldMs < kLeaderWalksCapMs)
     {
         return ReturnHold::Block;
     }

@@ -72,7 +72,6 @@ auto main() -> int
     check(!runnerPackLinks(true, true, false, true), "a different family beside it is not a pack");
 
     ToughPickFacts subjob;
-    subjob.safe          = true;
     subjob.focus         = true;
     subjob.scripted      = true;
     subjob.subjobErrand  = true;
@@ -107,7 +106,6 @@ auto main() -> int
     check(toughPickKept(subjob) == EngageKept::OnBot, "a mob already on the bot is still fought");
 
     ToughPickFacts farm;
-    farm.safe           = true;
     farm.focus          = true;
     farm.farm           = true;
     farm.con            = conAt(SoloCon::Tough);
@@ -123,7 +121,6 @@ auto main() -> int
     check(toughPickKept(farm) == EngageKept::Farm, "allowTough keeps a Tough subjob item farm");
 
     ToughPickFacts battle;
-    battle.safe           = true;
     battle.focus          = true;
     battle.scripted       = true;
     battle.subjobFarmSafe = true;
@@ -133,7 +130,6 @@ auto main() -> int
     check(toughPickKept(battle) == EngageKept::Scripted, "a battlefield, hourglass, job or limit-break runner keeps Tough");
 
     ToughPickFacts nation;
-    nation.safe           = true;
     nation.focus          = true;
     nation.scripted       = true;
     nation.tripOwned      = true;
@@ -146,7 +142,6 @@ auto main() -> int
     check(toughPickKept(nation) == EngageKept::Refused, "a nation NM still refuses Incredibly Tough");
 
     ToughPickFacts offSafe;
-    offSafe.safe           = false;
     offSafe.focus          = true;
     offSafe.scripted       = true;
     offSafe.subjobErrand   = true;
@@ -154,10 +149,11 @@ auto main() -> int
     offSafe.mobLevel       = 21;
     offSafe.botLevel       = 18;
     offSafe.subjobFarmSafe = true;
-    check(toughPickKept(offSafe) == EngageKept::Refused, "the cap holds with SAFE_SOLO_PICKS off");
+    check(toughPickKept(offSafe) == EngageKept::Refused, "the subjob farm cap refuses Tough");
 
     offSafe.scripted = false;
-    check(toughPickKept(offSafe) == EngageKept::Off, "a plain Tough hunt stays the old keep when SAFE_SOLO_PICKS is off");
+    // The old "switch off keeps a plain Tough hunt" case was SAFE_SOLO_PICKS.
+    check(toughPickKept(offSafe) == EngageKept::Refused, "a plain Tough hunt is refused");
 
     check(soloMpText(true, 0, 100) == "-", "no MP pool logs mp -");
     check(soloMpText(true, 200, 9) == "9%", "a pool still logs the percent");
@@ -170,12 +166,12 @@ auto main() -> int
     check(!noMpBailApplies(true, true, false, true), "a party does not take the bail");
     check(!noMpBailApplies(false, true, true, true) && !noMpBailApplies(false, false, true, false), "a mission trip and a pet stay the old fight");
 
-    check(runnerEvenEngageRefused(true, true, true, true, false, conAt(SoloCon::Tough)), "even-only refuses a Tough subjob runner");
-    check(!runnerEvenEngageRefused(true, true, true, false, false, conAt(SoloCon::Tough)), "even-only off keeps the Tough subjob runner");
-    check(!runnerEvenEngageRefused(true, false, true, true, false, conAt(SoloCon::Tough)), "a job or limit-break runner is not the even-only refuse");
-    check(!runnerEvenEngageRefused(false, false, true, true, false, conAt(SoloCon::Tough)), "a nation mission is not the even-only refuse");
-    check(!runnerEvenEngageRefused(true, true, true, true, true, conAt(SoloCon::Tough)), "allowTough keeps Tough under even-only");
-    check(!runnerEvenEngageRefused(true, true, false, true, false, conAt(SoloCon::Tough)), "a party keeps Tough under even-only");
+    check(runnerEvenEngageRefused(true, true, true, false, conAt(SoloCon::Tough)), "even-only refuses a Tough subjob runner");
+    // The old "even-only off keeps Tough" case was the retired switch.
+    check(!runnerEvenEngageRefused(true, false, true, false, conAt(SoloCon::Tough)), "a job or limit-break runner is not the even-only refuse");
+    check(!runnerEvenEngageRefused(false, false, true, false, conAt(SoloCon::Tough)), "a nation mission is not the even-only refuse");
+    check(!runnerEvenEngageRefused(true, true, true, true, conAt(SoloCon::Tough)), "allowTough keeps Tough under even-only");
+    check(!runnerEvenEngageRefused(true, true, false, false, conAt(SoloCon::Tough)), "a party keeps Tough under even-only");
 
     check(!farmStartAllowed(true), "a full bag does not start a farm");
     check(farmStartAllowed(false), "a bag with room starts a farm");
@@ -191,13 +187,13 @@ auto main() -> int
     check(!subjobPackWaitAsks(1), "one linking-pack wait does not ask yet");
     check(subjobPackWaitAsks(2), "two linking-pack waits ask or level");
 
-    check(qg::subjobFarmWindowKeeps(false, true, false, qg::kTough, true, false), "not a subjob farm: Tough stays in the window");
-    check(!qg::subjobFarmWindowKeeps(true, false, false, qg::kTough, true, false), "subjob even-only caps Tough out of the window");
-    check(qg::subjobFarmWindowKeeps(true, false, false, qg::kTough, true, true), "allowTough keeps Tough in the window");
-    check(qg::subjobFarmWindowKeeps(true, true, false, qg::kTough, false, false), "even-only off: Tough stays in the window");
-    check(!qg::subjobFarmWindowKeeps(true, true, false, qg::kVeryTough, false, false), "safe picks still cap Very Tough");
-    check(qg::subjobFarmWindowKeeps(true, true, true, qg::kVeryTough, true, false), "a party keeps the old window");
-    check(qg::subjobFarmWindowKeeps(true, false, false, qg::kVeryTough, false, false), "both farm switches off: the old window");
+    check(qg::subjobFarmWindowKeeps(false, false, qg::kTough), "not a subjob farm: Tough stays in the window");
+    check(!qg::subjobFarmWindowKeeps(true, false, qg::kTough), "subjob even-only caps Tough out of the window");
+    check(qg::subjobFarmWindowKeeps(true, false, qg::kTough, true), "allowTough keeps Tough in the window");
+    // The old "even-only off: Tough stays" case was the retired switch.
+    check(!qg::subjobFarmWindowKeeps(true, false, qg::kVeryTough), "Very Tough is out of the window");
+    check(qg::subjobFarmWindowKeeps(true, true, qg::kVeryTough), "a party keeps the old window");
+    // The old "safe picks off still drops Very Tough" case was SAFE_SOLO_PICKS. Even-only already refuses it.
 
     if (gFailed != 0)
     {

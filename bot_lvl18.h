@@ -27,6 +27,9 @@ inline constexpr int kLvl18Level = 18;
 inline constexpr int kLvl18BarHp  = 80;
 inline constexpr int kLvl18WeakHp = 70;
 inline constexpr int kLvl18BarMp  = 50;
+// Round 4 (41.5.53 +1 h: 34 Carpenters deaths/h): a road hunter picks a new fight only near full HP. Bots rested to 71%
+// after an 11% fight and chained into an Even Match Poison Funguar. The rest drop and kneel use the same bar.
+inline constexpr int kLvl18RoadPickHp = 90;
 
 // How long one road-hunt death keeps that zone off that bot's meet route.
 inline constexpr std::int64_t kLvl18DeathSec = 60 * 60;
@@ -67,7 +70,7 @@ struct Lvl18Bars
 inline auto lvl18Bars(const bool hasPool) -> Lvl18Bars
 {
     Lvl18Bars bars;
-    bars.hp        = kLvl18WeakHp;
+    bars.hp        = kLvl18RoadPickHp;
     bars.mp        = kLvl18BarMp;
     bars.mpIgnored = !hasPool;
     return bars;
@@ -111,7 +114,7 @@ inline auto lvl18SkipRoad(const bool fixOn, const bool inParty, const int level,
     return fixOn && partyWalk && !inParty && level == kLvl18Level && blocked;
 }
 
-// crowdPick's +1 is Tough when SAFE_SOLO_PICKS is off. A road hunt does not take that shortcut.
+// A road hunt does not use the crowd pick.
 inline auto lvl18SkipCrowd(const int toughFloor) -> bool
 {
     return toughFloor >= 0;

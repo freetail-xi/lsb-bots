@@ -183,7 +183,7 @@ inline auto lowHealerFull(const Comp& c, const bool exempt) -> bool
     return !exempt && c.healer && c.here >= kFullParty && c.lowHealer && c.meleeTank;
 }
 
-// Levels above the present average the party may pull (nullopt: no composition cap). fullOk (S415 R38, PULL_CLOCK_V2):
+// Levels above the present average the party may pull (nullopt: no composition cap). fullOk (S415 R38):
 // a Full party's low healer caps it at kLowHealerFullOver (R41; 1 since R42, the same as a short party). false: avg + 1.
 inline auto healerCapOver(const Comp& c, const bool fullOk = false) -> std::optional<int>
 {
@@ -282,11 +282,32 @@ inline auto headOutWaitsForHealer(const Comp& c, const std::int64_t recruitingSe
     return !c.healer && recruitingSec < kHealerWaitSec;
 }
 
+// NO_HEALER_NEAR (IDLEPARTY item 3). headOutWaitsForHealer is a clock only: after 10 min a no-healer party went to any
+// camp the pick returned, however far (41.5.77 Fumira: the wiki fallback Gusgen Mines, members walking from San d'Oria;
+// 56 min there with 2 of 3). Past the clock, a party with no healer and a free seat does not head out to a camp more
+// than kNoHealerMaxLines zone lines from any member (farthestLines: the most foot hops of the leader and every member
+// to the camp, -1 when one has no walk inside the cap). It keeps recruiting; the recruit clocks bound the wait.
+// exempt: a farm, a player's "let's go", a real player, a party already camped.
+inline constexpr int kNoHealerMaxLines = 2;
+
+// kNoHealerHoldMin: the hold's own cap (it must not lean on PARTY_HOLDS_FORMING). After it the party goes as before.
+inline constexpr std::int64_t kNoHealerHoldMin = 30;
+
+inline auto noHealerFarHold(const bool on, const Comp& c, const bool seatFree, const bool exempt, const int farthestLines,
+                            const std::int64_t heldMin = 0) -> bool
+{
+    if (!on || c.healer || !seatFree || exempt || heldMin >= kNoHealerHoldMin)
+    {
+        return false;
+    }
+    return farthestLines < 0 || farthestLines > kNoHealerMaxLines;
+}
+
 // S415 R44 (owner, 2026-12-06 Valkurm: a THF player in a no-healer party pulled VT/IT lizards): a real player's party is
 // no longer exempt from the composition cap as such. It is exempt (the R35 rule: the con top only lowers its window) when
 // no cap applies to the whole party (a healer that is not low, or a low one beside a curing tank) or when the player
 // waived it ("pull anyway"). Otherwise it is capped like a bot-only party: avg + 0 with no healer, avg + 1 and no linking
-// packs with only low healers. fullOk: PULL_CLOCK_V2 (healerCapOver).
+// packs with only low healers. fullOk: the camp clock (healerCapOver).
 inline auto realPlayerExempt(const Comp& whole, const bool fullOk, const bool waived) -> bool
 {
     return waived || !healerCapOver(whole, fullOk).has_value();

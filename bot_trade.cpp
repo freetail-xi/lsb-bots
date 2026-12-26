@@ -1943,6 +1943,11 @@ void takeSupply(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe*
     bot.supply.recipe = recipe != nullptr ? recipe->id : 0;
     bot.supply.hold   = held(PChar, itemId);
     bot.supply.until  = now + kSupplyFor;
+    if (sellLootOn() && recipe != nullptr)
+    {
+        // The supply plan ends with this one ingredient. The synth it is for still wants the others.
+        sellloot::notePlan(bot.craftPlans, recipe->id, recipe->result, sellloot::kSupplyWant, partyLocalMs(now));
+    }
     bot.wantedItem    = (source == kSupplyFarm || source == kSupplyAh) ? itemId : 0;
     countSupply(source);
 }
@@ -2162,7 +2167,7 @@ void planSupply(Bot& bot, CCharEntity* PChar, const uint16 itemId, const Recipe*
     // zone held, past the on-foot cap, or unsafe is no source), so the plan can end "none" and the grant can fire.
     // Off: as before (any dropper the bot can camp is a farm source).
     const bool farmable = canFarmItem(PChar, itemId);
-    if (const auto where = farmable ? farmSupplyZone(PChar, itemId) : std::nullopt; farmable && (where.has_value() || !unblockGrantsOn()))
+    if (const auto where = farmable ? farmSupplyZone(PChar, itemId, now) : std::nullopt; farmable && (where.has_value() || !unblockGrantsOn()))
     {
         takeSupply(bot, PChar, itemId, recipe, kSupplyFarm, now);
         logSupply(bot, itemId, recipe, "farm", where ? zoneLabel(*where) : std::string("a mob"));
@@ -2886,6 +2891,68 @@ auto soonCraftItem(const xi::SkillType craft, const int level, const uint16 item
 }
 
 // The first slots of this id, up to one stack. A later slot is the pile a vendor buys.
+auto keepsFirst(CCharEntity* PChar, const CItem* PItem, const uint32 need, const uint32 stack) -> bool
+{
+    auto* PBag = PChar != nullptr && PItem != nullptr ? PChar->getStorage(xi::Container::Inventory) : nullptr;
+    if (PBag == nullptr)
+    {
+        return true;
+    }
+    uint32 before = 0;
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* row = PBag->GetItem(slot);
+        if (row == nullptr || row->getID() != PItem->getID())
+        {
+            continue;
+        }
+        if (row == PItem)
+        {
+            break;
+        }
+        before += row->getQuantity();
+    }
+    return sellloot::keepsSlot(before, PItem->getQuantity(), need, std::max<uint32>(1, stack));
+}
+
+auto planKeeps(const Bot& bot, CCharEntity* PChar, const CItem* PItem, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr || PItem == nullptr)
+    {
+        return false;
+    }
+    const auto id   = PItem->getID();
+    uint32     need = 0;
+    auto       look = [&](const uint32 recipeId)
+    {
+        const auto found = recipeId != 0 ? gRecipeById.find(recipeId) : gRecipeById.end();
+        if (found == gRecipeById.end())
+        {
+            return;
+        }
+        uint32 n = found->second->crystal == id ? 1 : 0;
+        for (const auto part : found->second->ingredient)
+        {
+            n += part == id ? 1 : 0;
+        }
+        need = std::max(need, n);
+    };
+    for (const auto& plan : bot.craftPlans)
+    {
+        if (sellloot::planLive(plan, partyLocalMs(tick)))
+        {
+            look(plan.recipe);
+        }
+    }
+    look(bot.wantRecipe);
+    if (bot.supply.source != 0)
+    {
+        look(bot.supply.recipe);
+        look(bot.supply.via);
+    }
+    return need != 0 && keepsFirst(PChar, PItem, need, PItem->getStackSize());
+}
+
 auto keepsCrystalStack(CCharEntity* PChar, const CItem* PItem) -> bool
 {
     if (PChar == nullptr || PItem == nullptr)
@@ -2923,7 +2990,8 @@ auto wageKeepsCraft(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> b
         return false;
     }
     const auto id = PItem->getID();
-    if (!gilWageOn())
+    const bool loot = sellLootOn();
+    if (!gilWageOn() && !loot)
     {
         return ownsCraftMaterial(bot, id);
     }
@@ -2940,7 +3008,8 @@ auto wageKeepsCraft(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> b
     {
         return false;
     }
-    if (isCrystal(id))
+    // SELL_LOOT: one stack of any ingredient is what the next synths use. The rest is surplus.
+    if (isCrystal(id) || loot)
     {
         return keepsCrystalStack(PChar, PItem);
     }
@@ -2958,7 +3027,10 @@ void stopFishing(Bot& bot, PacketSystem& packets, const timer::time_point tick, 
     {
         releaseLine(bot, packets, PChar);
     }
-    ShowInfoFmt("bots: {} stops fishing: {}", bot.name, reason);
+    if (reason != "meet")
+    {
+        ShowInfoFmt("bots: {} stops fishing: {}", bot.name, reason);
+    }
     bot.tripReason.assign(reason);
     dropClaims(bot.charId);
     bot.fishing.reset();
@@ -3324,6 +3396,12 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
     {
         return false;
     }
+    // Same water or another zone. A cast already in this zone used to take the tick.
+    if (meetErrandWaits(bot, "fish"))
+    {
+        stopFishing(bot, packets, tick, "meet");
+        return false;
+    }
     if (playerTalking(bot))
     {
         stopFishing(bot, packets, tick, "a player talking");
@@ -3365,6 +3443,11 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
             if (moveFreeOn())
             {
                 const auto step = routeFree(PChar, trip.zone, trip.spot, "fish", tick, &bot, &packets);
+                if (step == RouteMove::Kept)
+                {
+                    stopFishing(bot, packets, tick, "meet");
+                    return false;
+                }
                 if (step == RouteMove::Failed)
                 {
                     stopFishing(bot, packets, tick, "no path");
@@ -3377,6 +3460,11 @@ auto onFishingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const st
             }
             else
             {
+                if (meetErrandWaits(bot, "fish"))
+                {
+                    stopFishing(bot, packets, tick, "meet");
+                    return false;
+                }
                 travel(PChar, trip.zone, trip.spot, "fish");
                 return true;
             }
@@ -3552,7 +3640,10 @@ void stopCrafting(Bot& bot, const timer::time_point tick, const std::string_view
     {
         finishSynth(bot, PChar, tick);
     }
-    ShowInfoFmt("bots: {} stops crafting: {}", bot.name, reason);
+    if (reason != "meet")
+    {
+        ShowInfoFmt("bots: {} stops crafting: {}", bot.name, reason);
+    }
     bot.tripReason.assign(reason);
     if (playerItemsOn())
     {
@@ -3870,16 +3961,13 @@ auto startCrafting(Bot& bot, CCharEntity* PChar, const timer::time_point tick, c
     {
         trip.spot   = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f, true).point;
         trip.placed = true;
-        if (pathGuard())
+        if (const auto ring = ringAround(PChar, trip.anchor))
         {
-            if (const auto ring = ringAround(PChar, trip.anchor))
-            {
-                trip.spot = *ring;
-            }
-            else
-            {
-                trip.placed = false;
-            }
+            trip.spot = *ring;
+        }
+        else
+        {
+            trip.placed = false;
         }
     }
 
@@ -3917,6 +4005,12 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     {
         return false;
     }
+    // Same guild or another zone. Standing at the bench used to take the tick.
+    if (meetErrandWaits(bot, "craft"))
+    {
+        stopCrafting(bot, tick, "meet");
+        return false;
+    }
     if (playerTalking(bot))
     {
         stopCrafting(bot, tick, "a player talking");
@@ -3945,6 +4039,11 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
             if (moveFreeOn())
             {
                 const auto step = routeFree(PChar, trip.zone, at, "craft", tick, &bot, &packets);
+                if (step == RouteMove::Kept)
+                {
+                    stopCrafting(bot, tick, "meet");
+                    return false;
+                }
                 if (step == RouteMove::Failed)
                 {
                     stopCrafting(bot, tick, "no path");
@@ -3957,6 +4056,11 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
             }
             else
             {
+                if (meetErrandWaits(bot, "craft"))
+                {
+                    stopCrafting(bot, tick, "meet");
+                    return false;
+                }
                 travel(PChar, trip.zone, at, "craft");
                 return true;
             }
@@ -3969,16 +4073,13 @@ auto onCraftingTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const s
     if (!trip.placed)
     {
         trip.spot = spotNear(trip.zone, trip.anchor, 1.5f, 3.5f, true).point;
-        if (pathGuard())
+        if (const auto ring = ringAround(PChar, trip.anchor))
         {
-            if (const auto ring = ringAround(PChar, trip.anchor))
-            {
-                trip.spot = *ring;
-            }
-            else
-            {
-                return true;
-            }
+            trip.spot = *ring;
+        }
+        else
+        {
+            return true;
         }
         trip.placed = true;
     }

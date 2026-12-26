@@ -14,10 +14,10 @@ namespace bots
 {
 
 // A bot already walking to one of this band's meet zones is "heading to the meet".
-// With MEET_FIX a bot standing in one of them with no walk left (waiting at the meet) counts too.
-inline auto recruitToMeet(const bool walkingToMeet, const bool waitingInMeet, const bool meetFix) -> bool
+// A bot standing in one of them with no walk left (waiting at the meet) counts too.
+inline auto recruitToMeet(const bool walkingToMeet, const bool waitingInMeet) -> bool
 {
-    return walkingToMeet || (meetFix && waitingInMeet);
+    return walkingToMeet || waitingInMeet;
 }
 
 // pickRole's "a is the better fill" after the slot's own score: rank first (higher or lower is better

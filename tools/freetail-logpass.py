@@ -1629,6 +1629,12 @@ def _verdict_kind(rest: str) -> str | None:
         return "excluded:" + rest[mark + len(" excluded:") :]
     if rest.startswith("excluded:"):
         return rest
+    # Newer builds say which cap: "cap:attached cap" or "cap:hourly cap".
+    mark = rest.rfind(" cap:")
+    if mark >= 0:
+        return "cap:" + rest[mark + len(" cap:") :]
+    if rest.startswith("cap:"):
+        return rest
     return None
 
 

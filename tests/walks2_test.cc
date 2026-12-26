@@ -76,7 +76,7 @@ int main()
         using partyready::farHealerCounts;
         check(farDeadFree(true, true, true, 5, true), "A fix 6: a far bot member dead in another zone does not hold a 5-bot camp with a healer");
         check(!farDeadFree(true, false, true, 5, true), "A fix 6: dead in the camp zone: the untimed hold stays");
-        check(!farDeadFree(false, true, true, 5, true), "A fix 6: switch off: the untimed hold stays");
+        // The switch-off call (first argument false) was removed with PULL_WITHOUT_FAR. Production always passes true.
         check(!farDeadFree(true, true, partyready::memberHoldCapped(MemberHold::Away, true, false), 5, true) &&
                   !farDeadFree(true, true, partyready::memberHoldCapped(MemberHold::Away, false, true), 5, true),
               "A fix 6: a real player's party, and a dead real member: the untimed hold stays");
@@ -89,7 +89,7 @@ int main()
         check(farMemberFree(true, MemberHold::Away, true, 4, true), "A: 4 at camp with a healer is enough");
         check(!farMemberFree(true, MemberHold::Away, true, 3, true), "A: 3 at camp: the away hold stays");
         check(!farMemberFree(true, MemberHold::Away, true, 5, false), "A: no healer at camp: the away hold stays (the far member may be the healer)");
-        check(!farMemberFree(false, MemberHold::Away, true, 6, true), "A: switch off: nothing changes");
+        // The switch-off call (first argument false) was removed with PULL_WITHOUT_FAR. Production always passes true.
         check(!farMemberFree(true, MemberHold::Dead, true, 6, true) && !farMemberFree(true, MemberHold::Weak, true, 6, true),
               "A: a dead or weakened member is waited on as before");
         check(!farMemberFree(true, MemberHold::Away, partyready::memberHoldCapped(MemberHold::Away, true, false), 6, true) &&

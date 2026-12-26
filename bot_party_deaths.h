@@ -17,7 +17,9 @@
 #include "bot_pull_cap.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -35,6 +37,7 @@ struct Death
     std::uint16_t zone{};
     std::uint16_t family{}; // the killer's mob family (0: unknown)
     std::int64_t  at{};
+    std::optional<std::array<float, 3>> pos{}; // CAMP_HOT_WIDER: where it lay (x, y, z), set by the caller
 };
 
 struct FamilyMark
@@ -88,7 +91,7 @@ inline auto noteDeath(Book& book, const std::uint32_t party, const std::uint32_t
     Noted out;
     const bool memberAlready = std::ranges::any_of(book.deaths, [&](const Death& d) { return d.party == party && d.zone == zone && d.member == member; });
     const int  deadBefore    = distinctDead(book, party, zone);
-    book.deaths.push_back(Death{ party, member, zone, family, now });
+    book.deaths.push_back(Death{ party, member, zone, family, now, {} });
     out.zoneDead   = memberAlready ? deadBefore : deadBefore + 1;
     out.spreadWipe = !memberAlready && pullcap::isWipe(partySize, out.zoneDead) && !pullcap::isWipe(partySize, deadBefore);
     if (family == 0)

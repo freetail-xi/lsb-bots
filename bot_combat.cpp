@@ -8,6 +8,7 @@
 
 #include "bots.h"
 #include "bot_party_ready.h"
+#include "bot_sleep_fix.h"
 #include "bot_spell_base_data.h" // S415 LSBUP
 
 #include "common/logging.h"
@@ -195,6 +196,9 @@ auto pretty(std::string name) -> std::string;
 // Party-local "I'm casting this on them", so two bots don't start the same spell in one tick.
 // A few seconds covers the cast; the mob's effect container is what lasts after that.
 constexpr uint16 kCureClaim  = 0xFFFE;
+constexpr uint16 kSleepClaim = 0xFFFD; // PARTY_SLEEP_FIX: one sleeper per extra monster
+constexpr uint16 kRaiseClaim = 0xFFFC; // RAISE_KNOWN_FIX: one Raise per body
+constexpr auto   kRaiseHold  = std::chrono::seconds(18); // its cast is 15
 constexpr uint32 kSkipLogKey = 0xA0000;
 constexpr auto   kClaimHold  = std::chrono::seconds(6);
 constexpr auto   kCureHold   = std::chrono::seconds(1); // added on top of the cast or the waltz animation
@@ -1045,16 +1049,12 @@ auto tryAbility(Bot& bot, PacketSystem& packets, const uint16 id, CBattleEntity*
     return true;
 }
 
-struct SleepTries
-{
-    uint8             casts{};
-    timer::time_point last{};
-};
+using SleepTries = sleepfix::Tries;
 
 // Sleep casts per monster, shared by every bot: reset when one lands, given up after a few resists.
 std::map<uint32, SleepTries> sleepTries;
 
-constexpr uint8 kSleepTries  = 3;
+constexpr int   kSleepTries  = sleepfix::kTries;
 constexpr float kHordeRadius = 10.0f; // Horde Lullaby this close to another monster would put it to sleep too
 constexpr uint8 kNotWorthHPP = 25;    // an add this low is killed, not slept
 
@@ -1064,17 +1064,171 @@ enum class SleepKind : uint8
     Area,   // several adds together, clear of the monster being fought
 };
 
+constexpr std::array kSleeps = { xi::Spell::HordeLullaby, xi::Spell::FoeLullaby, xi::Spell::Sleepga, xi::Spell::SleepIi, xi::Spell::Sleep };
+
+// PARTY_SLEEP_FIX from here to trySleepOnce.
+struct SleepCast
+{
+    uint32    mob{};
+    xi::Spell spell{};
+};
+
+// A sleep in the air, by caster. It counts as a try once it has finished.
+std::map<uint32, SleepCast> sleepCasts;
+
+void noteSleepLog(const CCharEntity* PChar, const uint32 mobId, const timer::time_point tick)
+{
+    if (deathLogOn() && PChar->PParty != nullptr && PChar->PParty->GetLeader() != nullptr) // DEATH_LOG: the wipe line's sleep count
+    {
+        deathlog::noteSleepTry(deathlog::fights(), PChar->PParty->GetLeader()->id, mobId, partyLocalMs(tick));
+    }
+}
+
+void settleSleep(CCharEntity* PChar, const timer::time_point tick)
+{
+    const auto it = sleepCasts.find(PChar->id);
+    if (it == sleepCasts.end())
+    {
+        return;
+    }
+    const auto end = sleepfix::castEnd(PChar->PAI->IsCurrentState<CMagicState>(),
+                                       PChar->PRecastContainer->HasRecast(xi::RecastType::Magic, static_cast<xi::Recast>(it->second.spell), 0s));
+    if (end == sleepfix::CastEnd::Casting)
+    {
+        return;
+    }
+    if (end == sleepfix::CastEnd::Finished)
+    {
+        sleepfix::noteFinished(sleepTries[it->second.mob], partyLocalMs(tick));
+        noteSleepLog(PChar, it->second.mob, tick);
+    }
+    else
+    {
+        sleepfix::noteBroken(sleepTries[it->second.mob], partyLocalMs(tick));
+    }
+    sleepCasts.erase(it);
+}
+
+// A real player is on this monster: swinging, casting at it, or holding its claim with nothing else to fight.
+auto playerFights(const CCharEntity* PChar, const CBattleEntity* PMob) -> bool
+{
+    const auto* PTarget = dynamic_cast<const CMobEntity*>(PMob);
+    return std::ranges::any_of(realPlayerIds(PChar->getZone()),
+                               [&](const uint32 id)
+                               {
+                                   auto* PPlayer = PChar->loc.zone->GetCharByID(id);
+                                   if (PPlayer == nullptr || PPlayer->PAI == nullptr)
+                                   {
+                                       return false;
+                                   }
+                                   sleepfix::PlayerFacts f;
+                                   const bool            engaged = PPlayer->PAI->IsEngaged() && PPlayer->GetBattleTarget() != nullptr;
+                                   f.engagedOnIt                 = engaged && PPlayer->GetBattleTarget() == PMob;
+                                   f.engagedElsewhere            = engaged && !f.engagedOnIt;
+                                   f.castingAtIt = PPlayer->PAI->IsCurrentState<CMagicState>() && static_cast<CMagicState*>(PPlayer->PAI->GetCurrentState())->target() == PMob;
+                                   f.ownsClaim   = PTarget != nullptr && PTarget->m_OwnerID.isSet() && PTarget->m_OwnerID.UniqueNo == id;
+                                   return sleepfix::playerFights(f);
+                               });
+}
+
+// The first of these spells the bot can cast on this monster now and that could hold it. nullopt: leave it alone.
+auto sleepFor(CCharEntity* PChar, CBattleEntity* PMob, const std::span<const xi::Spell> spells, const timer::time_point tick) -> std::optional<xi::Spell>
+{
+    std::optional<xi::Spell> pick;
+    sleepfix::AddFacts       f;
+    for (const auto id : spells)
+    {
+        auto* PSpell = spell::GetSpell(id);
+        if (PSpell == nullptr || !spellReady(PChar, PSpell) || PChar->health.mp < PSpell->getMPCost() ||
+            PChar->PRecastContainer->HasRecast(xi::RecastType::Magic, static_cast<xi::Recast>(id), 0s) ||
+            (keepsCureMp(PChar) && PChar->GetMPP() < healerMpReserve() && !reserveAllows(PSpell, PMob, PChar)))
+        {
+            continue;
+        }
+        const bool song = PSpell->getSpellGroup() == xi::SpellGroup::Song;
+        f.immune        = PMob->hasImmunity(song ? xi::Immunity::LightSleep : xi::Immunity::DarkSleep);
+        f.rank          = PMob->getMod(song ? xi::Mod::LIGHT_SLEEP_RES_RANK : xi::Mod::DARK_SLEEP_RES_RANK);
+        if (sleepfix::sleepable(f))
+        {
+            pick = id;
+            break;
+        }
+    }
+    if (!pick || PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Silence))
+    {
+        return std::nullopt;
+    }
+    f.dot          = PMob->getMod(xi::Mod::REGEN_DOWN) > 0;
+    f.claimed      = claimedBy(PChar, PMob->id, kSleepClaim, tick).has_value();
+    f.playerFights = playerFights(PChar, PMob);
+    return sleepfix::sleepable(f) ? pick : std::nullopt;
+}
+
+// One member's sleep on this monster: Elemental Seal first, then the best sleep that can hold it.
+auto trySleepOnce(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const SleepKind kind, SleepTries& tries, const timer::time_point tick) -> bool
+{
+    static constexpr std::array area   = { xi::Spell::HordeLullaby, xi::Spell::SleepgaIi, xi::Spell::Sleepga, xi::Spell::FoeLullaby, xi::Spell::SleepIi, xi::Spell::Sleep };
+    static constexpr std::array single = { xi::Spell::FoeLullaby, xi::Spell::SleepIi, xi::Spell::Sleep };
+
+    auto* PChar = bot.entity();
+    settleSleep(PChar, tick);
+    if (tries.casts >= kSleepTries || distance(PChar->loc.p, PMob->loc.p) > kSpellRange || dynamisMob(PChar, PMob))
+    {
+        return false;
+    }
+    bool wide = kind == SleepKind::Area;
+    if (wide)
+    {
+        snapshotHot(PChar->loc.zone,
+                    [&](CMobEntity* POther)
+                    { wide = wide && (POther == PMob || !POther->isAlive() || distance(POther->loc.p, PMob->loc.p) >= kHordeRadius || !playerFights(PChar, POther)); });
+    }
+    const auto id = sleepFor(PChar, PMob, wide ? std::span<const xi::Spell>(area) : std::span<const xi::Spell>(single), tick);
+    if (!id || restrained(bot, spell::GetSpell(*id)))
+    {
+        return false;
+    }
+
+    sleepfix::SealFacts seal;
+    seal.blackMage = PChar->GetMJob() == Job::BLM;
+    seal.level     = PChar->GetMLevel();
+    seal.active    = PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::ElementalSeal);
+    seal.song      = spell::GetSpell(*id)->getSpellGroup() == xi::SpellGroup::Song;
+    seal.forbidden = (bot.directives.restraints & kNoAbilities) != 0;
+    if (sleepfix::sealFirst(seal) && tryAbility(bot, packets, ABILITY_ELEMENTAL_SEAL, PChar, tick))
+    {
+        claimCast(PChar, PMob->id, kSleepClaim, std::chrono::seconds(5), tick); // or a second mage spends its seal on this one too
+        return true;
+    }
+
+    if (!tryCast(bot, packets, *id, PMob, std::chrono::seconds(3), tick))
+    {
+        return false;
+    }
+    if (!PChar->PAI->IsCurrentState<CMagicState>())
+    {
+        // The server refused it (line of sight). It counts, or the same refusal comes back every 3 seconds.
+        sleepfix::noteFinished(tries, partyLocalMs(tick));
+        return false;
+    }
+    sleepCasts[PChar->id] = SleepCast{ PMob->id, *id };
+    claimCast(PChar, PMob->id, kSleepClaim,
+              std::chrono::duration_cast<timer::duration>(spell::GetSpell(*id)->getCastTime()) + std::chrono::seconds(3), tick);
+    return true;
+}
+
 auto trySleep(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const SleepKind kind, const timer::time_point tick) -> bool
 {
     if (sleepTries.size() > 256)
     {
-        std::erase_if(sleepTries, [&](const auto& entry) { return tick - entry.second.last > std::chrono::minutes(5); });
+        std::erase_if(sleepTries, [&](const auto& entry) { return partyLocalMs(tick) - entry.second.last > 5 * 60 * 1000; });
     }
 
     auto& tries = sleepTries[PMob->id];
-    if (tick - tries.last > std::chrono::minutes(2))
+    sleepfix::forgetOld(tries, partyLocalMs(tick));
+    if (partySleepFixOn())
     {
-        tries = {};
+        return trySleepOnce(bot, packets, PMob, kind, tries, tick);
     }
     if (tries.casts >= kSleepTries)
     {
@@ -1089,15 +1243,28 @@ auto trySleep(Bot& bot, PacketSystem& packets, CBattleEntity* PMob, const SleepK
     if (cast)
     {
         ++tries.casts;
-        tries.last = tick;
+        tries.last = partyLocalMs(tick);
+        if (deathLogOn()) // DEATH_LOG: the wipe line's sleep count
+        {
+            auto* PChar = bot.entity();
+            if (PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->GetLeader() != nullptr)
+            {
+                deathlog::noteSleepTry(deathlog::fights(), PChar->PParty->GetLeader()->id, PMob->id, partyLocalMs(tick));
+            }
+        }
     }
     return cast;
 }
 
+// PARTY_SLEEP_FIX: a sleep it has learned. Off: any its job and level allow. findAdd asks the rest (MP, recast) per monster,
+// so a mage on recast still sees that its sleep landed.
 auto canSleep(CCharEntity* PChar) -> bool
 {
-    return std::ranges::any_of(std::array{ xi::Spell::HordeLullaby, xi::Spell::FoeLullaby, xi::Spell::Sleepga, xi::Spell::SleepIi, xi::Spell::Sleep },
-                               [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); });
+    if (partySleepFixOn())
+    {
+        return bots::knowsSleep(PChar);
+    }
+    return std::ranges::any_of(kSleeps, [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); });
 }
 
 // An awake add on the party worth sleeping: not this bot's target or the tank's, not being pulled, not out of tries.
@@ -1108,6 +1275,11 @@ auto findAdd(CCharEntity* PChar, CBattleEntity* PTarget, std::size_t* groupSize 
         return nullptr;
     }
 
+    const bool fix = partySleepFixOn();
+    if (fix)
+    {
+        settleSleep(PChar, timer::now());
+    }
     auto*                       PTank    = mainTank(PChar);
     const auto*                 PTanking = PTank != nullptr ? PTank->GetBattleTarget() : nullptr;
     std::vector<CBattleEntity*> adds;
@@ -1122,9 +1294,14 @@ auto findAdd(CCharEntity* PChar, CBattleEntity* PTarget, std::size_t* groupSize 
             if (asleep(PMob))
             {
                 sleepTries[PMob->id].casts = 0; // it landed
+                if (deathLogOn())
+                {
+                    deathlog::noteAsleep(deathlog::fights(), PMob->id, partyLocalMs(timer::now()));
+                }
                 return;
             }
-            if (PMob->GetHPP() >= kNotWorthHPP && sleepTries[PMob->id].casts < kSleepTries)
+            const bool left = fix ? sleepfix::mayTry(sleepTries[PMob->id], partyLocalMs(timer::now())) : sleepTries[PMob->id].casts < kSleepTries;
+            if (PMob->GetHPP() >= kNotWorthHPP && left && (!fix || sleepFor(PChar, PMob, kSleeps, timer::now())))
             {
                 adds.push_back(PMob);
             }
@@ -1454,16 +1631,19 @@ auto isSquishy(const Job job) -> bool
 }
 
 // One line per skipped cure, per target and reason, at most every 30s. The text is a static literal.
-auto noteHealSkip(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const uint32 why, const char* text, const timer::time_point tick) -> void
+// true when the line was logged (not throttled).
+auto noteHealSkip(Bot& bot, CCharEntity* PChar, CBattleEntity* PTarget, const uint32 why, const char* text, const timer::time_point tick) -> bool
 {
     if (PTarget == nullptr || text == nullptr)
     {
-        return;
+        return false;
     }
     if (throttle(bot, kHealSkipKey | why, PTarget->id, std::chrono::seconds(30), tick))
     {
         ShowInfoFmt("bots: {} skips Cure on {} ({})", PChar->getName(), memberName(PTarget), text);
+        return true;
     }
+    return false;
 }
 
 // Someone in this zone is under the cure line, or has asked. Dia and Paralyze wait. The real player is in the party list.
@@ -1687,6 +1867,7 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     std::size_t tier    = cures.size();
     std::size_t biggest = cures.size();
     bool        knows   = false;
+    bool        held    = false; // a cure the MP pays for, held only by the reserve
     for (std::size_t i = 0; i < cures.size(); ++i)
     {
         auto* PSpell = spell::GetSpell(cures[i]);
@@ -1697,6 +1878,7 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
         knows = true;
         if (!pays(PSpell))
         {
+            held = held || PChar->health.mp >= static_cast<int32>(PSpell->getMPCost());
             continue;
         }
         if (biggest == cures.size() || amount[i] > amount[biggest])
@@ -1716,7 +1898,11 @@ auto heal(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& me
     {
         if (knows)
         {
-            noteHealSkip(bot, PChar, PWorst, 3, "no MP", tick);
+            const bool fix = fillerHealFixOn();
+            if (noteHealSkip(bot, PChar, PWorst, 3, filler::cureSkipText(fix, held), tick) && fix)
+            {
+                fillerNoteCureSkip(PChar->id, held);
+            }
         }
         return false;
     }
@@ -2373,6 +2559,11 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
     auto*      PChar  = bot.entity();
     const auto job    = PChar->GetMJob();
     const bool covers = job == Job::WHM || job == Job::RDM || job == Job::SCH;
+    // FILLER_HEAL_FIX: a filler's MP is for cures; its party buffs wait for filler::kBuffMPP.
+    if (fillerHealFixOn() && fillerBotsOn() && isFillerChar(PChar->id) && !filler::buffMpOk(static_cast<int>(PChar->GetMPP())))
+    {
+        return false;
+    }
 
     std::vector<CBattleEntity*> melee;
     std::vector<CBattleEntity*> mana;
@@ -2523,6 +2714,33 @@ auto support(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>&
     return buff(bot, packets, hasted, StatusEffect::Haste, { xi::Spell::Haste }, tick);
 }
 
+// Mobs already fighting this party. Three or more is desperate()'s "several awake linked mobs".
+constexpr int kAwakeOnParty = 3;
+
+auto awakeOnParty(CCharEntity* PChar) -> int
+{
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return 0;
+    }
+    int awake = 0;
+    snapshotHot(PChar->loc.zone,
+        [&](CMobEntity* POther)
+        {
+            if (POther == nullptr || POther->PAI == nullptr)
+            {
+                return;
+            }
+            auto* PVictim = POther->GetBattleTarget();
+            if (POther->isAlive() && POther->PAI->IsEngaged() && PVictim != nullptr && (PVictim == PChar || (PChar->PParty != nullptr && PVictim->PParty == PChar->PParty)) &&
+                !asleep(POther))
+            {
+                ++awake;
+            }
+        });
+    return awake;
+}
+
 // A notorious monster, three or more awake on the party, or the tank about to fall with the monster still fresh.
 auto desperate(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
 {
@@ -2536,18 +2754,7 @@ auto desperate(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
         return true;
     }
 
-    int awake = 0;
-    snapshotHot(PChar->loc.zone, 
-        [&](CMobEntity* POther)
-        {
-            auto* PVictim = POther->GetBattleTarget();
-            if (POther->isAlive() && POther->PAI->IsEngaged() && PVictim != nullptr && (PVictim == PChar || (PChar->PParty != nullptr && PVictim->PParty == PChar->PParty)) &&
-                !asleep(POther))
-            {
-                ++awake;
-            }
-        });
-    if (awake >= 3)
+    if (awakeOnParty(PChar) >= kAwakeOnParty)
     {
         return true;
     }
@@ -2712,6 +2919,62 @@ auto upkeep(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& 
     return false;
 }
 
+// Highest level in this zone. CheckMob on that level is how hard the NM is for the party.
+auto helperPartyCon(CCharEntity* PChar, CMobEntity* PMob) -> uint8
+{
+    auto level = PChar->GetMLevel();
+    if (PChar->PParty != nullptr && PChar->loc.zone != nullptr)
+    {
+        for (auto* member : PChar->PParty->members)
+        {
+            if (member == nullptr || member->objtype != TYPE_PC || member->loc.zone == nullptr || member->getZone() != PChar->getZone())
+            {
+                continue;
+            }
+            if (member->GetMLevel() > level)
+            {
+                level = member->GetMLevel();
+            }
+        }
+    }
+    return static_cast<uint8>(charutils::CheckMob(level, PMob));
+}
+
+// A living party member in this zone under the red bar.
+auto helperPartyRed(CCharEntity* PChar) -> bool
+{
+    const auto red = [](CBattleEntity* member) -> bool
+    {
+        if (member == nullptr || member->objtype != TYPE_PC || member->PAI == nullptr || !member->isAlive())
+        {
+            return false;
+        }
+        return member->GetHPP() < kHuntRedHp;
+    };
+    if (red(PChar))
+    {
+        return true;
+    }
+    if (PChar->PParty == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    for (auto* member : PChar->PParty->members)
+    {
+        if (member == nullptr || member == PChar || member->objtype != TYPE_PC || member->loc.zone == nullptr || member->getZone() != PChar->getZone())
+        {
+            continue;
+        }
+        if (red(member))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static_assert(static_cast<uint8>(EMobDifficulty::Tough) == kHuntTwoHourCon);
+
 // Two-hour and other big abilities, saved for when they're needed.
 auto emergency(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*>& members, CBattleEntity* PTarget, const timer::time_point tick) -> bool
 {
@@ -2729,6 +2992,31 @@ auto emergency(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*
         return PChar->GetMJob() == Job::RDM && PChar->GetMPP() < 25 && PChar->GetHPP() > 70 && tryAbility(bot, packets, ABILITY_CONVERT, PChar, tick);
     }
 
+    // A hunt helper keeps a two-hour for a fight the party could lose. Other bots keep desperate().
+    const auto spendTwoHour = [&]() -> bool
+    {
+        if (PTarget == nullptr)
+        {
+            return false;
+        }
+        if (huntHelpFixOn() && huntHelpActive(bot.charId))
+        {
+            const bool red    = helperPartyRed(PChar);
+            const bool linked = awakeOnParty(PChar) >= kAwakeOnParty;
+            if (red || linked)
+            {
+                return true;
+            }
+            auto* PMob = dynamic_cast<CMobEntity*>(PTarget);
+            if (PMob == nullptr)
+            {
+                return false;
+            }
+            return huntHelperTwoHour(helperPartyCon(PChar, PMob), false, false);
+        }
+        return desperate(PChar, PTarget);
+    };
+
     switch (PChar->GetMJob())
     {
         case Job::WHM:
@@ -2741,7 +3029,7 @@ auto emergency(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*
             return announce(PTarget != nullptr && PChar->GetMPP() < 15 && PTarget->GetHPP() > 50 && tryAbility(bot, packets, ABILITY_MANAFONT, PChar, tick), "Manafont!");
         case Job::RDM:
             return (PChar->GetMPP() < 25 && PChar->GetHPP() > 70 && tryAbility(bot, packets, ABILITY_CONVERT, PChar, tick)) ||
-                   announce(PTarget != nullptr && desperate(PChar, PTarget) && tryAbility(bot, packets, ABILITY_CHAINSPELL, PChar, tick), "Chainspell!");
+                   announce(PTarget != nullptr && spendTwoHour() && tryAbility(bot, packets, ABILITY_CHAINSPELL, PChar, tick), "Chainspell!");
         case Job::THF:
             return announce(PTarget != nullptr && PTarget->GetBattleTarget() == PChar && PChar->GetHPP() < 40 && tryAbility(bot, packets, ABILITY_PERFECT_DODGE, PChar, tick),
                             "Perfect Dodge!");
@@ -2749,7 +3037,7 @@ auto emergency(Bot& bot, PacketSystem& packets, const std::vector<CBattleEntity*
             break;
     }
 
-    if (PTarget == nullptr || !desperate(PChar, PTarget))
+    if (PTarget == nullptr || !spendTwoHour())
     {
         return false;
     }
@@ -3386,7 +3674,7 @@ auto healingWanted(CCharEntity* PChar) -> bool
 
     const bool  geoHeals  = job == Job::GEO && PChar->GetSJob() == Job::WHM && !partyHas(PChar, Job::WHM) && !partyHas(PChar, Job::RDM) && !partyHas(PChar, Job::SCH);
     const uint8 threshold = job == Job::WHM ? kWhmCureHPP : job == Job::RDM || job == Job::SCH || geoHeals ? 60 : kEmergencyHPP;
-    const bool  raises    = spell::CanUseSpell(PChar, xi::Spell::Raise) || spell::CanUseSpell(PChar, xi::Spell::RaiseIi);
+    const bool  raises    = raiseReady(PChar, xi::Spell::Raise) || raiseReady(PChar, xi::Spell::RaiseIi);
     return std::ranges::any_of(partyMembersAll(PChar),
                                [&](CBattleEntity* PMember)
                                {
@@ -3664,6 +3952,10 @@ auto strangers(CCharEntity* PChar, const float range) -> std::vector<CCharEntity
 
 auto canRaise(CBattleEntity* PCaster) -> bool
 {
+    if (raiseKnownFixOn())
+    {
+        return !PCaster->isDead() && raiseReach(PCaster) != raiseknown::Reach::No;
+    }
     return !PCaster->isDead() && (spell::CanUseSpell(PCaster, xi::Spell::Raise) || spell::CanUseSpell(PCaster, xi::Spell::RaiseIi));
 }
 
@@ -3763,7 +4055,7 @@ auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool
     {
         auto* PChar = bot.entity();
         if (bot.leaving || bot.citizen || bot.withPlayer || PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() != PDead->getZone() ||
-            PChar->PParty != nullptr || huntHelpActive(bot.charId) || gRaiseCalls.contains(bot.charId) || PChar->PAI == nullptr || PChar->PAI->IsEngaged() ||
+            PChar->PParty != nullptr || huntHelpActive(bot.charId) || kazhamRideBusy(bot.charId) || gRaiseCalls.contains(bot.charId) || PChar->PAI == nullptr || PChar->PAI->IsEngaged() ||
             !affordRaise(PChar))
         {
             continue;
@@ -3784,6 +4076,59 @@ auto noteRaiseShout(std::vector<Bot>& online, CCharEntity* PDead) -> bool
     ShowInfoFmt("bots: {} answers {}'s raise call ({:.0f} yalms)", best->name, PDead->getName(), near);
     return true;
 }
+
+namespace
+{
+
+// Bodies the party has been told about: once each, from one bot.
+auto cantRaiseSaid() -> std::map<uint32, timer::time_point>&
+{
+    static std::map<uint32, timer::time_point> said;
+    return said;
+}
+
+// RAISE_KNOWN_FIX: how a bot's raise of a body is going, by bot and body.
+auto raiseAttempts() -> std::map<std::pair<uint32, uint32>, raiseknown::Attempt>&
+{
+    static std::map<std::pair<uint32, uint32>, raiseknown::Attempt> rows;
+    return rows;
+}
+
+// Asked again. False: this bot has been brought back to this body often enough for now, and says so.
+auto freshRaise(const Bot& bot, const CCharEntity* PDead, const timer::time_point tick) -> bool
+{
+    const auto row = raiseAttempts().find({ bot.charId, PDead->id });
+    if (!raiseKnownFixOn() || row == raiseAttempts().end() || raiseknown::askAgain(row->second, partyLocalMs(tick)))
+    {
+        return true;
+    }
+    gRaiseCalls.erase(bot.charId);
+    partySay(bot, raiseknown::enoughLine(PDead->getName()));
+    return false;
+}
+
+void noteCantRaise(const uint32 deadId, const timer::time_point tick)
+{
+    cantRaiseSaid()[deadId] = tick;
+}
+
+// A living real player in this party, here, who can raise. Their name, or nothing.
+auto playerWhoRaises(const CCharEntity* PNear) -> std::string
+{
+    if (PNear->PParty != nullptr)
+    {
+        for (auto* PMember : PNear->PParty->members)
+        {
+            if (PMember->objtype == TYPE_PC && !isPoolChar(PMember->id) && PMember->getZone() == PNear->getZone() && canRaise(PMember))
+            {
+                return PMember->getName();
+            }
+        }
+    }
+    return {};
+}
+
+} // namespace
 
 // "{ Raise } { Can I have it? }" from a party member. The body is the speaker if they are down, else a dead
 // party member. One bot who can pay for Raise takes the call. A living speaker and a party with no corpse
@@ -3827,11 +4172,29 @@ auto takePartyRaise(const std::vector<Bot*>& hearing, CCharEntity* PSpeaker) -> 
 
     const auto now = timer::now();
     std::erase_if(gRaiseCalls, [&](const auto& row) { return now >= row.second.until; });
+    if (raiseKnownFixOn())
+    {
+        std::erase_if(gRaiseCalls, [&](const auto& row) { return !down(zoneutils::GetChar(row.second.deadId)); }); // raised or gone: its holder is free
+        std::erase_if(gRaiseCalls, [&](const auto& row)
+                      {
+                          auto* PHolder = row.second.deadId == PDead->id ? zoneutils::GetChar(row.first) : nullptr;
+                          return row.second.deadId == PDead->id && (PHolder == nullptr || PHolder->getZone() != PDead->getZone() || !canRaise(PHolder));
+                      });
+    }
     for (const auto& [id, call] : gRaiseCalls)
     {
         if (call.deadId != PDead->id)
         {
             continue;
+        }
+        if (auto* holder = raiseKnownFixOn() ? missionBot(id) : nullptr; holder != nullptr)
+        {
+            // Turned down, or given up, and asked for again: a fresh offer, or the honest line.
+            if (freshRaise(*holder, PDead, now))
+            {
+                partySay(*holder, raiseknown::willRaise(raiseReach(holder->entity()), PDead->getName(), awakeOnParty(holder->entity()) > 0));
+            }
+            return true;
         }
         for (auto* bot : hearing)
         {
@@ -3857,34 +4220,79 @@ auto takePartyRaise(const std::vector<Bot*>& hearing, CCharEntity* PSpeaker) -> 
         }
     };
 
-    Bot*  best = nullptr;
-    int   rank = 99;
-    float away = 1.0e9f;
-    for (auto* bot : hearing)
+    // Everyone in the party, not only who heard it: a tell reaches one bot, and another may know the spell.
+    std::vector<Bot*> asked = hearing;
+    if (raiseKnownFixOn() && PSpeaker->PParty != nullptr)
+    {
+        asked.clear();
+        for (auto* PMember : PSpeaker->PParty->members)
+        {
+            if (auto* bot = PMember != nullptr && isPoolChar(PMember->id) ? missionBot(PMember->id) : nullptr; bot != nullptr && !bot->leaving && !bot->citizen)
+            {
+                asked.push_back(bot);
+            }
+        }
+    }
+
+    std::vector<Bot*>               able;
+    std::vector<raiseknown::Raiser> raisers;
+    for (auto* bot : asked)
     {
         auto* PChar = bot != nullptr ? bot->entity() : nullptr;
-        if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() != PDead->getZone() || !affordRaise(PChar) || gRaiseCalls.contains(bot->charId))
+        if (PChar == nullptr || PChar->loc.zone == nullptr || PChar->getZone() != PDead->getZone() || gRaiseCalls.contains(bot->charId))
         {
             continue;
         }
-        const int   r = rankOf(PChar->GetMJob());
-        const float d = distance(PChar->loc.p, PDead->loc.p);
-        if (best == nullptr || r < rank || (r == rank && d < away))
+        const auto reach = !raiseKnownFixOn() ? (affordRaise(PChar) ? raiseknown::Reach::Now : raiseknown::Reach::No)
+                           : PChar->isDead()  ? raiseknown::Reach::No
+                                              : raiseReach(PChar);
+        able.push_back(bot);
+        raisers.push_back({ reach, rankOf(PChar->GetMJob()), distance(PChar->loc.p, PDead->loc.p) });
+    }
+    const auto at   = raiseknown::pick(raisers);
+    Bot*       best = at >= 0 ? able[static_cast<std::size_t>(at)] : nullptr;
+    const auto how  = at >= 0 ? raisers[static_cast<std::size_t>(at)].reach : raiseknown::Reach::No;
+    if (best == nullptr && raiseKnownFixOn())
+    {
+        // The healer that could is on its way to somebody else: this one is next (raiseErrand takes the bodies in turn).
+        for (auto* bot : asked)
         {
-            best = bot;
-            rank = r;
-            away = d;
+            const auto it     = gRaiseCalls.find(bot->charId);
+            auto*      PChar  = bot->entity();
+            auto*      PFirst = it != gRaiseCalls.end() ? zoneutils::GetChar(it->second.deadId) : nullptr;
+            if (PFirst != nullptr && PChar != nullptr && PChar->loc.zone != nullptr && PChar->getZone() == PDead->getZone() && canRaise(PChar))
+            {
+                if (!freshRaise(*bot, PDead, now))
+                {
+                    return true;
+                }
+                partySay(*bot, raiseknown::nextInLine(PFirst->getName(), PDead->getName()));
+                ShowInfoFmt("bots: {} raises {} after {}", bot->name, PDead->getName(), PFirst->getName());
+                return true;
+            }
         }
     }
     if (best == nullptr)
     {
-        partySay(*speaker, "can't raise");
+        if (raiseKnownFixOn())
+        {
+            noteCantRaise(PDead->id, now); // this is that line
+            partySay(*speaker, raiseknown::nobodyCan(playerWhoRaises(PSpeaker)));
+        }
+        else
+        {
+            partySay(*speaker, "can't raise");
+        }
         ShowInfoFmt("bots: raise request from {} and nobody here can raise", PSpeaker->getName());
         return true;
     }
+    if (!freshRaise(*best, PDead, now))
+    {
+        return true;
+    }
     gRaiseCalls[best->charId] = RaiseCall{ PDead->id, now + std::chrono::minutes(10) };
-    partySay(*best, fmt::format("raising {}", PDead->getName()));
-    ShowInfoFmt("bots: {} takes {}'s raise request", best->name, PDead->getName());
+    partySay(*best, raiseknown::willRaise(how, PDead->getName(), raiseKnownFixOn() && awakeOnParty(best->entity()) > 0));
+    ShowInfoFmt("bots: {} takes {}'s raise request{}", best->name, PDead->getName(), how == raiseknown::Reach::Rest ? " after a rest" : "");
     return true;
 }
 
@@ -3927,10 +4335,84 @@ auto raiseCallPending(const Bot& bot) -> bool
     return true;
 }
 
+auto raiseReady(CBattleEntity* PCaster, const xi::Spell id) -> bool
+{
+    return raiseKnownFixOn() ? spellReady(PCaster, spell::GetSpell(id)) : spell::CanUseSpell(PCaster, id);
+}
+
+auto raiseReach(CBattleEntity* PCaster) -> raiseknown::Reach
+{
+    auto best = raiseknown::Reach::No;
+    for (const auto id : { xi::Spell::RaiseIi, xi::Spell::Raise })
+    {
+        const auto* PSpell = spell::GetSpell(id);
+        if (PCaster == nullptr || PSpell == nullptr || PCaster->PAI == nullptr || (PCaster->objtype == TYPE_TRUST && static_cast<CMobEntity*>(PCaster)->m_SpellListContainer == nullptr))
+        {
+            continue;
+        }
+        raiseknown::Facts f;
+        f.learned  = raiseReady(PCaster, id);
+        f.silenced = PCaster->StatusEffectContainer->HasStatusEffect(StatusEffect::Silence);
+        f.mp       = PCaster->health.mp;
+        f.maxMp    = PCaster->GetMaxMP();
+        f.cost     = PSpell->getMPCost();
+        best       = std::max(best, raiseknown::reach(f));
+    }
+    return best;
+}
+
+auto raiseCastable(CCharEntity* PChar, const xi::Spell id) -> bool
+{
+    if (!raiseKnownFixOn() || (id != xi::Spell::Raise && id != xi::Spell::RaiseIi))
+    {
+        return spell::CanUseSpell(PChar, id);
+    }
+    return raiseReady(PChar, id) && raiseReach(PChar) == raiseknown::Reach::Now;
+}
+
+auto raiseUnlearned(CCharEntity* PChar, const xi::Spell id) -> bool
+{
+    return raiseKnownFixOn() && (id == xi::Spell::Raise || id == xi::Spell::RaiseIi) && spell::CanUseSpell(PChar, id) && !raiseReady(PChar, id);
+}
+
+// Dead, here, with no raise or tractor menu up. A living player zoning out also reads as dead: its HP says otherwise.
+auto raisable(const CCharEntity* PChar, CBattleEntity* PMember) -> bool
+{
+    const auto* PDown = dynamic_cast<const CCharEntity*>(PMember);
+    return PDown != nullptr && PDown != PChar && PDown->PAI != nullptr && PDown->health.hp <= 0 && PDown->status != xi::Status::Disappear &&
+           (PChar == nullptr || PDown->getZone() == PChar->getZone()) && PDown->m_hasRaise == 0 && PDown->m_hasTractor == 0;
+}
+
+auto restsToRaise(CCharEntity* PChar) -> bool
+{
+    return raiseKnownFixOn() && PChar != nullptr && PChar->PParty != nullptr &&
+           std::ranges::any_of(PChar->PParty->members, [&](CBattleEntity* PMember) { return raisable(PChar, PMember); }) &&
+           raiseReach(PChar) == raiseknown::Reach::Rest;
+}
+
+auto raiseAsked(const std::string& text, CCharEntity* PSpeaker) -> bool
+{
+    if (autoTranslateRaise(text))
+    {
+        return true;
+    }
+    // Typed words count while a real player is down: the asker, or somebody in the party.
+    if (!raiseKnownFixOn() || PSpeaker == nullptr || PSpeaker->PParty == nullptr)
+    {
+        return false;
+    }
+    const bool down = std::ranges::any_of(PSpeaker->PParty->members,
+                                          [&](CBattleEntity* PMember)
+                                          { return PMember != nullptr && !isPoolChar(PMember->id) && PMember->loc.zone != nullptr && raisable(nullptr, PMember); });
+    // "i can raise" from a healer on its feet is not a request.
+    const bool offers = !PSpeaker->isDead() && canRaise(PSpeaker);
+    return !offers && raiseknown::answers(!isPoolChar(PSpeaker->id), down, text);
+}
+
 // A dead player or bot a free healer should walk over to and raise.
 auto deadToRaise(CCharEntity* PChar) -> CCharEntity*
 {
-    if (!canRaise(PChar))
+    if (!canRaise(PChar) || (raiseKnownFixOn() && raiseReach(PChar) != raiseknown::Reach::Now))
     {
         return nullptr;
     }
@@ -3963,7 +4445,7 @@ auto affordSpell(CBattleEntity* PCaster, const xi::Spell id) -> bool
 {
     const auto* PSpell = spell::GetSpell(id);
     return PSpell != nullptr && !PCaster->StatusEffectContainer->HasStatusEffect(StatusEffect::Silence) &&
-           spell::CanUseSpell(PCaster, id) && PCaster->health.mp >= PSpell->getMPCost();
+           raiseReady(PCaster, id) && PCaster->health.mp >= PSpell->getMPCost();
 }
 
 auto affordRaise(CBattleEntity* PCaster) -> bool
@@ -4011,7 +4493,7 @@ auto partyCanRecover(CCharEntity* PChar, const bool outside) -> bool
                                    {
                                        return false;
                                    }
-                                   return canRaise(PMember) || (outside && knowsTractor(PMember));
+                                   return canRaise(PMember) || (!raiseKnownFixOn() && outside && knowsTractor(PMember)); // Tractor is parked in raiseErrand
                                });
 }
 
@@ -4024,14 +4506,96 @@ auto bodyOutsideCamp(CCharEntity* PChar, CCharEntity* PDead) -> bool
 // Once per corpse, from one bot, when nobody here can raise or tractor.
 void sayCantRaise(Bot& bot, const uint32 deadId, const timer::time_point tick)
 {
-    static std::map<uint32, timer::time_point> said;
+    auto& said = cantRaiseSaid();
     std::erase_if(said, [&](const auto& entry) { return tick - entry.second > std::chrono::minutes(10); });
     if (said.contains(deadId))
     {
         return;
     }
     said.emplace(deadId, tick);
-    callout(bot, "can't raise", false);
+    callout(bot, raiseKnownFixOn() ? raiseknown::nobodyCan({}) : std::string("can't raise"), false);
+}
+
+} // namespace
+
+namespace
+{
+
+// RAISE_KNOWN_FIX: short of the 150 MP. rest() kneels only at 30% MP or less, beside its leader or at camp, and the leader may be
+// the one lying there, so a healer at half MP promised a raise and stood. Walk to the body and kneel. False: not this tick.
+auto restBesideBody(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const CCharEntity* PDead, const timer::time_point tick) -> bool
+{
+    if (!raiseKnownFixOn() || raiseReach(PChar) != raiseknown::Reach::Rest || PChar->health.mp >= spell::GetSpell(xi::Spell::Raise)->getMPCost() ||
+        !canAct(PChar) || PChar->PPet != nullptr || awakeOnParty(PChar) > 0 || PChar->PAI->IsEngaged() || cureOwed(PChar, kEmergencyHPP, tick))
+    {
+        return false;
+    }
+    const bool resting = PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Healing);
+    if (resting)
+    {
+        return true;
+    }
+    if (distance(PChar->loc.p, PDead->loc.p) > kRaiseClose)
+    {
+        walkTo(PChar, PDead->loc.p, kRaiseStop, tick);
+        return true;
+    }
+    if (PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+    kneel(bot, packets, true);
+    return true;
+}
+
+} // namespace
+
+namespace
+{
+
+// The next body for this bot: the one it was asked for, then the others. One it has given up, or offered a moment ago, is passed
+// over. nullptr: none left. gaveUp: a body it gives up on this tick.
+auto nextBody(CCharEntity* PChar, const timer::time_point tick, raiseknown::Step& step, CCharEntity*& PGaveUp) -> CCharEntity*
+{
+    const auto              now  = partyLocalMs(tick);
+    const auto              call = gRaiseCalls.find(PChar->id);
+    std::vector<CCharEntity*> bodies;
+    for (auto* PMember : PChar->PParty->members)
+    {
+        if (PMember != nullptr && !isPoolChar(PMember->id) && raisable(PChar, PMember))
+        {
+            bodies.push_back(static_cast<CCharEntity*>(PMember));
+        }
+    }
+    std::ranges::stable_partition(bodies, [&](const CCharEntity* PBody) { return call != gRaiseCalls.end() && call->second.deadId == PBody->id; });
+    auto& rows = raiseAttempts();
+    if (rows.size() > 128)
+    {
+        std::erase_if(rows, [&](const auto& row) { return now - row.second.seen > raiseknown::kForgetMs; });
+    }
+    for (auto* PBody : bodies)
+    {
+        if (claimedBy(PChar, PBody->id, kRaiseClaim, tick))
+        {
+            continue; // another member's Raise is on its way
+        }
+        auto& row = rows[{ PChar->id, PBody->id }];
+        if (row.casting && !PChar->PAI->IsCurrentState<CMagicState>())
+        {
+            const auto recast = [&](const xi::Spell id) { return PChar->PRecastContainer->HasRecast(xi::RecastType::Magic, static_cast<xi::Recast>(id), 0s); };
+            raiseknown::castEnded(row, now, recast(xi::Spell::Raise) || recast(xi::Spell::RaiseIi));
+        }
+        step = raiseknown::step(row, now);
+        if (step == raiseknown::Step::GiveUp)
+        {
+            PGaveUp = PBody;
+        }
+        if (step == raiseknown::Step::Go || step == raiseknown::Step::Stay)
+        {
+            return PBody;
+        }
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -4045,6 +4609,16 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
     if (PChar == nullptr || PChar->PAI == nullptr || PChar->loc.zone == nullptr)
     {
         return false;
+    }
+    if (raiseKnownFixOn() && !raiseAttempts().empty() && PChar->PParty != nullptr)
+    {
+        for (const auto* PMember : PChar->PParty->members)
+        {
+            if (PMember != nullptr && PMember->health.hp > 0)
+            {
+                raiseAttempts().erase({ PChar->id, PMember->id }); // on their feet: the next death starts from nothing
+            }
+        }
     }
     auto* PDead = partyCorpse(PChar);
     if (PDead == nullptr)
@@ -4080,7 +4654,10 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
     // Cannot put the spell out. rest() and the echo drop in act() run this tick. Do not stand them up.
     if (!paysRaise && !paysTractor)
     {
-        return false;
+        // Another bot that can pay now does it. A real player's healer may not, and this bot may have said it would.
+        const bool botPays = std::ranges::any_of(PChar->PParty->members, [&](CBattleEntity* PMember)
+                                                 { return PMember != PChar && isPoolChar(PMember->id) && PMember->getZone() == PChar->getZone() && affordRaise(PMember); });
+        return !botPays && restBesideBody(bot, packets, PChar, PDead, tick);
     }
 
     // A cast already going out (the raise, or whatever was started): hold still, don't walk over it.
@@ -4103,6 +4680,31 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
     {
         return false;
     }
+    auto step = raiseknown::Step::Go;
+    if (raiseKnownFixOn())
+    {
+        CCharEntity* PGaveUp = nullptr;
+        PDead                = nextBody(PChar, tick, step, PGaveUp);
+        if (PGaveUp != nullptr)
+        {
+            if (const auto call = gRaiseCalls.find(PChar->id); call != gRaiseCalls.end() && call->second.deadId == PGaveUp->id)
+            {
+                gRaiseCalls.erase(call);
+            }
+            partySay(bot, raiseknown::gaveUpLine(PGaveUp->getName()));
+            ShowInfoFmt("bots: {} gives up raising {}", PChar->getName(), PGaveUp->getName());
+        }
+        if (PDead == nullptr)
+        {
+            return false;
+        }
+        if (PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Healing))
+        {
+            kneel(bot, packets, false); // rested enough: the server refuses a spell from the ground
+            return true;
+        }
+    }
+    else
     // A body this bot can't get to, or keeps failing to raise, is given up after 2 minutes; the
     // 'can't raise' line is the honest answer then.
     {
@@ -4144,9 +4746,23 @@ auto raiseErrand(Bot& bot, PacketSystem& packets, const timer::time_point tick) 
     }
 
     // One Raise per corpse per 2 minutes: a player who declines (to homepoint) is not asked again every recast.
-    if (paysRaise && throttle(bot, kRaiseTryKey, PDead->id, std::chrono::minutes(2), tick) &&
+    if (raiseKnownFixOn() && claimedBy(PChar, PDead->id, kRaiseClaim, tick))
+    {
+        return true; // another member's Raise is on its way
+    }
+    if (paysRaise && (raiseKnownFixOn() ? step == raiseknown::Step::Go : throttle(bot, kRaiseTryKey, PDead->id, std::chrono::minutes(2), tick)) &&
         castBest(bot, packets, { xi::Spell::RaiseIi, xi::Spell::Raise }, PDead, std::chrono::seconds(8), tick))
     {
+        if (raiseKnownFixOn())
+        {
+            // Not casting after the packet: the server refused it. nextBody books that as an interrupted one.
+            raiseknown::castStarted(raiseAttempts()[{ PChar->id, PDead->id }], partyLocalMs(tick));
+            if (!PChar->PAI->IsCurrentState<CMagicState>())
+            {
+                return true;
+            }
+        }
+        claimCast(PChar, PDead->id, kRaiseClaim, kRaiseHold, tick);
         ShowInfoFmt("bots: {} Raise >> {}", PChar->getName(), PDead->getName());
         callout(bot, fmt::format("Raise >> {}", PDead->getName()), false);
         return true;
@@ -4220,6 +4836,10 @@ auto addNeedsSleep(CCharEntity* PChar, CBattleEntity* PTarget) -> bool
     {
         return false;
     }
+    if (partySleepFixOn())
+    {
+        return true; // findAdd returned one this mage can sleep now
+    }
     return std::ranges::any_of(std::array{ xi::Spell::FoeLullaby, xi::Spell::HordeLullaby, xi::Spell::Sleep, xi::Spell::SleepIi, xi::Spell::Sleepga },
                                [&](const xi::Spell id)
                                {
@@ -4252,6 +4872,34 @@ auto conceal(Bot& bot, PacketSystem& packets, const CCharEntity* PGuide, const t
     return false;
 }
 
+void forgetSleepTries(const uint32 mobId)
+{
+    if (!sleepTries.empty())
+    {
+        sleepTries.erase(mobId);
+    }
+}
+
+auto knowsSleep(CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && std::ranges::any_of(kSleeps, [&](const xi::Spell id) { return spellReady(PChar, spell::GetSpell(id)); });
+}
+
+auto sleepsNow(CCharEntity* PChar) -> bool
+{
+    // A healer under its reserve keeps the MP for cures (sleepFor's test).
+    if (PChar == nullptr || PChar->PAI == nullptr || PChar->isDead() || PChar->StatusEffectContainer->HasStatusEffect(StatusEffect::Silence) ||
+        (keepsCureMp(PChar) && PChar->GetMPP() < healerMpReserve()))
+    {
+        return false;
+    }
+    return std::ranges::any_of(kSleeps, [&](const xi::Spell id)
+                               {
+                                   auto* PSpell = spell::GetSpell(id);
+                                   return spellReady(PChar, PSpell) && PChar->health.mp >= PSpell->getMPCost();
+                               });
+}
+
 auto asleep(const CBattleEntity* PEntity) -> bool
 {
     return PEntity->StatusEffectContainer->HasStatusEffect({ StatusEffect::SleepI, StatusEffect::SleepIi, StatusEffect::Lullaby });
@@ -4264,7 +4912,8 @@ auto prettyName(const std::string& name) -> std::string
 
 auto raiserNearby(CCharEntity* PChar) -> bool
 {
-    return std::ranges::any_of(strangers(PChar, kNoticeRange), [](CCharEntity* POther) { return canRaise(POther); });
+    return std::ranges::any_of(strangers(PChar, kNoticeRange), [](CCharEntity* POther)
+                               { return canRaise(POther) && (!raiseKnownFixOn() || raiseReach(POther) == raiseknown::Reach::Now); }); // nobody rests for a stranger
 }
 
 auto throttle(Bot& bot, const uint32 key, const uint32 targetId, const timer::duration cooldown, const timer::time_point tick) -> bool
@@ -4720,6 +5369,11 @@ auto wantsRest(const CBattleEntity* PMember) -> bool
     {
         return false;
     }
+    // A member lies here and this healer is short of the MP to raise it.
+    if (restsToRaise(const_cast<CCharEntity*>(PChar)))
+    {
+        return true;
+    }
     // A spell-less mage rests on HP, the same line a melee job uses. Sitting for MP with nothing to cast
     // is the "rests (mp 100%)" kneel on the sync41 log.
     const bool caster  = !spelllessMelee(PChar) && (isCaster(PChar->GetMJob()) || PChar->GetMJob() == xi::Job::RDM) && PChar->PPet == nullptr;
@@ -4780,6 +5434,36 @@ auto cureLine(CCharEntity* PChar, const uint8 threshold) -> uint8
     return (!main && !cover) ? kDangerHPP : threshold;
 }
 
+// PARTY_SLEEP_FIX: a black mage casts nothing but nukes, so its Sleep has no skill behind it. Between nukes, with MP to spare,
+// one cheap enfeeble on the monster the tank holds. The server gives skill only for one that lands.
+auto trainEnfeebling(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const timer::time_point tick) -> bool
+{
+    auto* PChar = bot.entity();
+    if (!partySleepFixOn() || PTarget == nullptr)
+    {
+        return false;
+    }
+    sleepfix::TrainFacts f;
+    f.blackMage = PChar->GetMJob() == Job::BLM;
+    f.inParty   = PChar->PParty != nullptr;
+    f.mpp       = PChar->GetMPP();
+    f.mobHpp    = PTarget->GetHPP();
+    f.skill     = PChar->GetSkill(xi::SkillType::EnfeeblingMagic);
+    f.cap       = battleutils::GetMaxSkill(xi::SkillType::EnfeeblingMagic, PChar->GetMJob(), std::min(PChar->GetMLevel(), PTarget->GetMLevel()));
+    f.tankHolds = true;
+    if (!sleepfix::trains(f)) // the cheap half first
+    {
+        return false;
+    }
+    f.tankHolds = tankHoldsHate(PChar, PTarget);
+    f.holdBack  = holdDamage(PChar, PTarget);
+    f.cureOwed  = cureOwed(PChar, 60, tick);
+    f.awake     = awakeOnParty(PChar);
+    return sleepfix::trains(f) && (enfeeble(bot, packets, PTarget, StatusEffect::Poison, { xi::Spell::Poison }, tick) ||
+                                   enfeeble(bot, packets, PTarget, StatusEffect::Blindness, { xi::Spell::Blind }, tick) ||
+                                   enfeeble(bot, packets, PTarget, StatusEffect::Dia, { xi::Spell::Dia }, tick));
+}
+
 auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool travelling, const timer::time_point tick) -> bool
 {
     auto* PChar = bot.entity();
@@ -4788,6 +5472,7 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
         return false;
     }
     learnNuke(bot, PChar, tick);
+    settleSleep(PChar, tick); // PARTY_SLEEP_FIX: no row without it
     directivesOf(bot);
 
     const auto members = partyMembers(PChar);
@@ -4907,6 +5592,10 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 continue;
             }
+            if (raiseKnownFixOn() && claimedBy(PChar, PMember->id, kRaiseClaim, tick))
+            {
+                continue;
+            }
             // A real player's corpse is raiseErrand's walk. A menu already up is not cast on again.
             if (PMember->objtype == TYPE_PC)
             {
@@ -4918,6 +5607,7 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             }
             if (castBest(bot, packets, { xi::Spell::RaiseIi, xi::Spell::Raise }, PMember, std::chrono::seconds(15), tick))
             {
+                claimCast(PChar, PMember->id, kRaiseClaim, kRaiseHold, tick);
                 ShowInfoFmt("bots: {} Raise >> {}", PChar->getName(), PMember->getName());
                 callout(bot, fmt::format("Raise >> {}", PMember->getName()), false);
                 return true;
@@ -5078,7 +5768,7 @@ auto act(Bot& bot, PacketSystem& packets, CBattleEntity* PTarget, const bool tra
             {
                 return lowMageCast(bot, packets, PTarget, tick);
             }
-            return nuke(bot, packets, PTarget, std::chrono::seconds(6), tick);
+            return nuke(bot, packets, PTarget, std::chrono::seconds(6), tick) || trainEnfeebling(bot, packets, PTarget, tick);
         case Job::BLU:
         {
             // Defence when it's being hit, then physical blue magic while hate allows and MP lasts.

@@ -219,7 +219,7 @@ void testExclusions()
     freshIn.botN = 1;
     check(bots::presence::plan(freshIn).size() == 1, "just logged in");
 
-    // R5: a meet is never taken, whatever MEET_FIX says, even while the bot is still in the city.
+    // R5: a meet is never taken, even while the bot is still in the city.
     auto meet = base;
     meet.onMeet = true;
     meet.inCity = true;

@@ -548,7 +548,9 @@ return {
         other.levelCap   = 99;
         other.freeBot    = true;
         other.groupOk    = true;
-        check(sh::pickFallback(other, {}) == sh::RescueTool::Skip, "otherwise the fallback is skip_step_for_now");
+        const auto plainOrder = sh::fallbackOrder(false);
+        check(!plainOrder.empty() && plainOrder.back() == sh::RescueTool::Skip, "skip is last in the fallback");
+        check(sh::pickFallback(other, {}) == sh::RescueTool::LevelFirst, "otherwise level_first comes before skip");
         other.skipOk   = false;
         other.freeBot  = false;
         other.groupOk  = false;
@@ -689,6 +691,722 @@ return {
         check(offered.size() == 1 && offered.front() == sh::RescueTool::Done, "only done remains");
         check(sh::nothingUseful(offered) && sh::leaveAfterRefusal(offered, 0), "only done: leave without another think");
         check(!sh::nothingUseful(sh::offerTools(only, {})), "skip still counts as useful");
+    }
+
+    {
+        check(!sh::stepMayAttach("") && !sh::stepMayAttach("mission:0:0:65535") && !sh::stepMayAttach("mission:1:2:65535"), "fact 65535 never attaches");
+        check(sh::stepMayAttach("mission:1:2:18") && sh::stepMayAttach("errand:rank:0"), "a real step still attaches");
+        check(sh::rankStepKey(0) == "errand:rank:0" && sh::rankNationOf("errand:rank:2") == 2, "rank key is its own step");
+        check(sh::rankNationOf("mission:0:0:65535") < 0, "a mission key is not a rank key");
+        sh::RankLook rank;
+        rank.was = 2;
+        rank.now = 2;
+        check(!sh::rankFinished(rank), "rank unchanged is not finished");
+        rank.now = 3;
+        check(sh::rankFinished(rank), "a higher rank finishes the donation");
+        sh::StuckBook book;
+        book.note(3, "mission:0:0:65535", "quest death guard", false, 1000);
+        check(book.get(3) == nullptr, "the book refuses fact 65535");
+        book.note(3, "errand:rank:1", "quest death guard", false, 1000, 2);
+        check(book.get(3) != nullptr && book.get(3)->step == "errand:rank:1" && book.get(3)->mark == 2, "a rank step is stored with its rank");
+    }
+    {
+        auto facts = ready();
+        facts.cooled       = true;
+        facts.stallMinutes = 30;
+        facts.failures     = 0;
+        check(sh::decideAttach(facts).verdict == sh::AttachVerdict::Wait, "after a leave, 30 min is not enough");
+        facts.failures = 2;
+        check(sh::decideAttach(facts).verdict == sh::AttachVerdict::Wait, "after a leave, two new failures wait");
+        facts.failures = 3;
+        const auto again = sh::decideAttach(facts);
+        check(again.verdict == sh::AttachVerdict::Attach && std::string(again.why) == "failed", "after a leave, three new failures attach");
+        sh::StuckBook book;
+        book.note(9, "mission:1:2:4", "died", false, 1000);
+        book.quiet(9, 5000);
+        check(book.get(9)->cooled && book.get(9)->failures == 0, "quiet requires new failures");
+        book.note(9, "mission:1:2:4", "died", false, 5100);
+        check(book.get(9)->cooled && book.get(9)->failures == 1, "a new failure keeps the cooled step");
+    }
+    {
+        const auto left = 1'700'000'000;
+        check(!sh::lateDue(left, left + 60, false), "an open step is not a late rescue");
+        check(sh::lateDue(left, left + 23 * 3600, true), "finished inside 24 h");
+        check(!sh::lateDue(left, left + 24 * 3600 + 1, true), "finished after 24 h is not late");
+        check(sh::lateLine("Quell", "errand:rank:0") == "bots: shard late rescue Quell errand:rank:0", "late rescue line");
+        check(sh::stepDoneLine("Quell", "mission:1:2:18", "go_to_step") == "bots: shard step done Quell mission:1:2:18 via go_to_step", "step done names the tool");
+    }
+    {
+        sh::FightGate fight;
+        check(std::string(sh::fightRefuseReason(fight)) == "no blocker", "fight: no mob");
+        fight.hasMob = true;
+        check(std::string(sh::fightRefuseReason(fight)) == "no gate", "fight: a mob with no stored gate is refused");
+        fight.kind     = sh::FightKind::Mission;
+        fight.con      = sh::kConIncrediblyTough;
+        fight.botLevel = 10;
+        check(std::string(sh::fightRefuseReason(fight)) == "con", "fight: incredibly tough solo uses missionFightRefused");
+        fight.inParty = true;
+        check(sh::fightRefuseReason(fight) == nullptr, "fight: a live party is not refused on con");
+        fight.inParty   = false;
+        fight.kind      = sh::FightKind::Boss;
+        fight.mobLevel  = 20;
+        fight.partySize = 1;
+        check(std::string(sh::fightRefuseReason(fight)) == "needs a party", "fight: an NM under the level uses bossFightRefused");
+        fight.botLevel = 22;
+        check(sh::fightRefuseReason(fight) == nullptr, "fight: an NM two levels under is taken, con ignored");
+        // The old "SAFE_SOLO_PICKS off keeps the boss pick" case was the retired switch.
+        sh::FightGate farm;
+        farm.hasMob   = true;
+        farm.kind     = sh::FightKind::Farm;
+        farm.con      = 6;
+        check(std::string(sh::fightRefuseReason(farm)) == "con", "farm: Very Tough solo uses runnerFarmRefused");
+        farm.con = 5;
+        // The old "Tough is kept when even-only is off" case was the retired switch.
+        check(std::string(sh::fightRefuseReason(farm)) == "con", "farm: Tough solo is refused");
+        farm.inParty = true;
+        farm.con     = 7;
+        check(sh::fightRefuseReason(farm) == nullptr, "farm: a live party is not refused");
+        sh::FightGate missionFarm;
+        missionFarm.hasMob = true;
+        missionFarm.kind   = sh::FightKind::MissionFarm;
+        missionFarm.con    = 5;
+        check(std::string(sh::fightRefuseReason(missionFarm)) == "con", "mission farm: Tough solo uses the farm cap");
+        missionFarm.con = 4;
+        check(sh::fightRefuseReason(missionFarm) == nullptr, "mission farm: Even Match is kept");
+        missionFarm.con     = 7;
+        missionFarm.inParty = true;
+        check(sh::fightRefuseReason(missionFarm) == nullptr, "mission farm: a live party is not capped");
+        missionFarm.inParty     = false;
+        missionFarm.con         = 4;
+        missionFarm.runner      = sh::stepIsRunner("errand:subjob quest:3001");
+        missionFarm.nmNear      = true;
+        check(sh::fightRefuseReason(missionFarm) == nullptr, "mission farm: a subjob step is the runner, so the camp is not capped");
+        missionFarm.runner = sh::stepIsRunner("mission:1:2:4");
+        check(std::string(sh::fightRefuseReason(missionFarm)) == "NM near", "mission farm: the stuck mission step still refuses an NM nearby");
+        missionFarm.nmNear = false;
+        missionFarm.linker = true;
+        check(std::string(sh::fightRefuseReason(missionFarm)) == "links", "mission farm: a linking camp is refused");
+        missionFarm.linker      = false;
+        missionFarm.higherAggro = true;
+        check(std::string(sh::fightRefuseReason(missionFarm)) == "aggro near", "mission farm: a higher aggressive mob is refused");
+        missionFarm.higherAggro = false;
+        missionFarm.inParty     = true;
+        missionFarm.nmNear      = true;
+        missionFarm.linker      = true;
+        missionFarm.higherAggro = true;
+        missionFarm.con         = 7;
+        check(sh::fightRefuseReason(missionFarm) == nullptr, "mission farm: a live party is not capped by the camp checks");
+        sh::FightGate bossStep;
+        bossStep.hasMob    = true;
+        bossStep.kind      = sh::FightKind::Boss;
+        bossStep.mobLevel  = 20;
+        bossStep.botLevel  = 10;
+        bossStep.partySize = 1;
+        bossStep.runner    = sh::stepIsRunner("mission:0:1:2");
+        check(std::string(sh::fightRefuseReason(bossStep)) == "needs a party", "boss: the stuck mission step is not a runner");
+        bossStep.runner = sh::stepIsRunner("errand:limit break:1");
+        check(sh::fightRefuseReason(bossStep) == nullptr, "boss: a limit-break step is the runner");
+        bossStep.kind   = sh::FightKind::Mission;
+        bossStep.con    = sh::kConIncrediblyTough;
+        bossStep.runner = sh::stepIsRunner("errand:artifact quest:3");
+        check(std::string(sh::fightRefuseReason(bossStep)) == "con", "mission fight: an artifact step is not a runner");
+        bossStep.runner = sh::stepIsRunner("errand:job quest:9");
+        check(sh::fightRefuseReason(bossStep) == nullptr, "mission fight: a job step is the runner");
+        check(sh::stepIsRunner("errand:job quest:1004") && sh::stepIsRunner("errand:subjob quest:3001") && sh::stepIsRunner("errand:limit break:2") &&
+                  !sh::stepIsRunner("mission:1:2:4") && !sh::stepIsRunner("errand:artifact quest:12") && !sh::stepIsRunner("errand:rank:0"),
+              "runner is the stuck step, not a later trip");
+        sh::FightMember dead;
+        dead.dead     = true;
+        dead.sameZone = true;
+        dead.level    = 1;
+        dead.healer   = true;
+        sh::FightMember away;
+        away.sameZone = false;
+        away.level    = 75;
+        away.healer   = true;
+        sh::FightMember zoning;
+        zoning.sameZone = true;
+        zoning.zoning   = true;
+        zoning.level    = 75;
+        sh::FightMember here;
+        here.sameZone = true;
+        here.level    = 12;
+        here.healer   = true;
+        const auto counted = sh::countFightParty(20, false, { dead, away, zoning, here });
+        check(counted.size == 2 && counted.minLevel == 12 && counted.healer, "fight party counts only a live member in the zone");
+        const auto alone = sh::countFightParty(20, false, { dead, away, zoning });
+        check(alone.size == 1 && alone.minLevel == 20 && !alone.healer, "dead, away, and zoning members are not the party");
+
+        sh::JobGate job;
+        check(std::string(sh::jobRefuseReason(job)) == "no job", "job: none named");
+        job.job = 3;
+        check(std::string(sh::jobRefuseReason(job)) == "JOB_CHANGE is off", "job: switch off");
+        job.changeOn = true;
+        check(std::string(sh::jobRefuseReason(job)) == "not on the card", "job: not on the card");
+        job.onCard = true;
+        check(std::string(sh::jobRefuseReason(job)) == "not at level", "job: locked");
+        job.unlocked = true;
+        job.hasLevel = true;
+        job.already  = true;
+        check(std::string(sh::jobRefuseReason(job)) == "already that job", "job: already wearing it");
+        job.already = false;
+        check(std::string(sh::jobRefuseReason(job)) == "can't change", "job: not in town");
+        job.canChange = true;
+        check(sh::jobRefuseReason(job) == nullptr, "job: the card allows it");
+
+        check(std::string(sh::goRefuseReason(false)) == "no trip", "go: no trip");
+        check(sh::goRefuseReason(true) == nullptr, "go: the trip can run");
+        check(sh::refusalRemoves("no trip") && sh::refusalRemoves("JOB_CHANGE is off") && sh::refusalRemoves("no card job possible") &&
+                  sh::refusalRemoves("lease ending") && !sh::refusalRemoves("con") && !sh::refusalRemoves("needs a party") &&
+                  !sh::refusalRemoves("can't change") && !sh::refusalRemoves("no job") && !sh::refusalRemoves("not on the card") &&
+                  !sh::refusalRemoves("already that job"),
+              "a bad job name stays listed; no card job possible is removed");
+        job.cardPossible = false;
+        check(std::string(sh::jobRefuseReason(job)) == "no card job possible", "job: the card has nothing else to wear");
+        job.cardPossible = true;
+        job.job          = 0;
+        check(std::string(sh::jobRefuseReason(job)) == "no job" && !sh::refusalRemoves("no job"), "job: a missing name does not remove change_job");
+
+        sh::ToolFacts tool;
+        tool.tool      = sh::RescueTool::GoToStep;
+        tool.reasonOk  = true;
+        tool.goOk      = false;
+        check(std::string(sh::checkTool(tool).refuse) == "no trip", "check: go refuses");
+        tool.tool            = sh::RescueTool::FightBlocker;
+        tool.fight.hasMob    = true;
+        tool.fight.kind      = sh::FightKind::Mission;
+        tool.fight.con       = sh::kConIncrediblyTough;
+        check(std::string(sh::checkTool(tool).refuse) == "con", "check: fight refuses on con");
+        tool.tool          = sh::RescueTool::ChangeJob;
+        tool.job.job       = 3;
+        tool.job.changeOn  = false;
+        check(std::string(sh::checkTool(tool).refuse) == "JOB_CHANGE is off", "check: job refuses");
+        tool.tool       = sh::RescueTool::LevelFirst;
+        tool.reasonOk   = true;
+        tool.leaseShort = true;
+        tool.botLevel   = 10;
+        tool.untilLevel = 15;
+        tool.levelCap   = 99;
+        check(std::string(sh::checkTool(tool).refuse) == "lease ending", "level: the lease is inside five minutes");
+    }
+    {
+        check(sh::isYes("Yes I'll help") && sh::isYes("ok") && !sh::isYes("no") && !sh::isYes("maybe later"), "yes words");
+        check(!sh::isYes("nope, I'm in the middle of a fight right now, ask someone else for help"), "a long nope that says help is not a yes");
+        check(!sh::isYes("I won't help") && !sh::isYes("help") && !sh::isYes("coming"), "help and coming are not a yes");
+        std::string longYes(49, 'a');
+        longYes.replace(0, 4, "yes ");
+        check(!sh::isYes(longYes) && sh::isYes("yes"), "a yes has to be a short tell");
+        check(!sh::thinkNowAfterAnswer(true) && sh::thinkNowAfterAnswer(false), "a yes does not think again on that tick");
+        check(!sh::escortingNow(true, false, false, false) && sh::escortingNow(true, true, false, false), "escorting starts when the asked player has joined");
+        check(!sh::escortingNow(true, true, true, false) && !sh::escortingNow(true, true, false, true), "a decline or a timeout clears escorting");
+        check(sh::followAfterLeave(5, 5) == 0 && sh::followAfterLeave(9, 5) == 9, "leaving clears the follow this ask set");
+        const auto accept = sh::helpPlan(true, true);
+        check(accept.act == sh::HelpAct::Accept && accept.follow && accept.hold, "a yes to their invite accepts and follows");
+        const auto invite = sh::helpPlan(true, false);
+        check(invite.act == sh::HelpAct::Invite && invite.follow, "a yes with no invite sends one");
+        check(sh::helpPlan(false, false).act == sh::HelpAct::None, "not a yes: no follow");
+    }
+    {
+        sh::OfferFacts farm;
+        farm.grantStepOk = true;
+        farm.grantsOn    = true;
+        farm.botLevel    = 10;
+        farm.levelCap    = 99;
+        farm.askable     = 1;
+        farm.players     = 1;
+        const auto smallFarm = sh::listedTools(farm, {}, true);
+        check(smallFarm.size() == 3 && smallFarm[0] == sh::RescueTool::Grant && smallFarm[1] == sh::RescueTool::LevelFirst &&
+                  smallFarm[2] == sh::RescueTool::AskPlayer,
+              "small model, farm: grant, level, ask");
+        sh::OfferFacts block;
+        block.monster   = true;
+        block.canFight  = true;
+        block.groupOk   = true;
+        block.freeBot   = true;
+        block.askable   = 1;
+        block.players   = 1;
+        block.botLevel  = 10;
+        block.levelCap  = 99;
+        const auto smallBlock = sh::listedTools(block, {}, true);
+        check(smallBlock.size() == 3 && smallBlock[0] == sh::RescueTool::FightBlocker && smallBlock[1] == sh::RescueTool::GroupBots &&
+                  smallBlock[2] == sh::RescueTool::AskPlayer,
+              "small model, blocker: fight, group, ask");
+        sh::OfferFacts walk;
+        walk.canGo    = true;
+        walk.groupOk  = true;
+        walk.freeBot  = true;
+        walk.askable  = 1;
+        walk.players  = 1;
+        walk.botLevel = 10;
+        walk.levelCap = 99;
+        const auto smallWalk = sh::listedTools(walk, {}, true);
+        check(smallWalk.size() == 3 && smallWalk[0] == sh::RescueTool::GoToStep && smallWalk[1] == sh::RescueTool::AskPlayer &&
+                  smallWalk[2] == sh::RescueTool::Skip,
+              "small model, walk: go, ask, skip");
+        const auto full = sh::listedTools(walk, {}, false);
+        const auto old  = sh::offerTools(walk, {});
+        check(full == old && full.size() > 3 && full.front() == sh::RescueTool::GroupBots, "small model off: the old full list");
+        sh::OfferFacts bare;
+        bare.monster   = true;
+        bare.deathGuard = true;
+        bare.botLevel  = 10;
+        bare.levelCap  = 99;
+        const auto filled = sh::listedTools(bare, {}, true);
+        check(filled.size() == 2 && filled[0] == sh::RescueTool::LevelFirst && filled[1] == sh::RescueTool::Skip,
+              "small model, no fight or player: level_first, then skip");
+        check(sh::cohortBlocksRescue(true, false) && !sh::cohortBlocksRescue(true, true) && !sh::cohortBlocksRescue(false, false),
+              "a JP cohort bot is not excluded");
+    }
+    {
+        check(sh::verdictDue(0, 1000) && !sh::verdictDue(1000, 1000 + 599) && sh::verdictDue(1000, 1000 + 600), "verdict line at most once per 10 min");
+        check(sh::verdictStampKey(7, sh::VerdictKind::Attach) != sh::verdictStampKey(7, sh::VerdictKind::Excluded) &&
+                  sh::verdictStampKey(7, sh::VerdictKind::Attach) == sh::verdictStampKey(7, sh::VerdictKind::Attach),
+              "verdict rate limit is per bot and kind");
+        check(!sh::lateArmed("with a player") && !sh::lateArmed("switch off") && sh::lateArmed("timeout"), "a player join or a switch-off is not a late rescue");
+        check(sh::lateCheckDue(0, 100) && !sh::lateCheckDue(1000, 1059) && sh::lateCheckDue(1000, 1060), "a late check is at most once a minute");
+        const auto limitRelease = sh::stepRelease("errand:limit break:1");
+        check(limitRelease.backoff && !limitRelease.limitBlock && !limitRelease.questGate, "change_job releases the wait, not the limit block");
+        const auto gateRelease = sh::stepRelease("mission:1:2:18");
+        check(gateRelease.backoff && !gateRelease.questGate && !gateRelease.limitBlock, "go_to_step does not release a quest gate");
+        sh::StuckBook fought;
+        fought.note(4, "mission:1:2:4", "fight", false, 1000, -1, 99, sh::FightKind::Boss);
+        check(fought.get(4) != nullptr && fought.get(4)->fight == sh::FightKind::Boss && fought.get(4)->blocker == 99, "the stuck row keeps the gate that refused");
+        fought.note(4, "mission:1:2:4", "again", false, 1100);
+        check(fought.get(4)->fight == sh::FightKind::Boss, "a later note without a gate keeps the one stored");
+        check(sh::verdictLine("Quell", "mission:1:2:18", sh::VerdictKind::Attach, {}) == "bots: shard verdict Quell mission:1:2:18 attach", "verdict attach");
+        check(sh::verdictLine("Quell", "mission:1:2:18", sh::VerdictKind::Excluded, "cohort") == "bots: shard verdict Quell mission:1:2:18 excluded:cohort",
+              "verdict excluded");
+        check(sh::verdictLine("Quell", "mission:1:2:18", sh::VerdictKind::NotStuck, {}) == "bots: shard verdict Quell mission:1:2:18 not stuck", "verdict not stuck");
+        check(sh::verdictLine("Quell", "mission:1:2:18", sh::VerdictKind::Cap, {}) == "bots: shard verdict Quell mission:1:2:18 cap", "verdict cap");
+        check(sh::verdictLine("Quell", "mission:1:2:18", sh::VerdictKind::Cap, "attached cap") == "bots: shard verdict Quell mission:1:2:18 cap:attached cap", "a cap verdict names its cap");
+        sh::AttachFacts excluded;
+        excluded.cohort = true;
+        check(std::string(sh::exclusionWhy(excluded)) == "cohort", "exclusion names the cohort");
+        check(sh::levelHuntSeconds(0, 60 * 60) == 55 * 60, "level_first ends five minutes before the lease");
+        check(sh::levelHuntSeconds(58 * 60, 60 * 60) == 0, "inside the last five minutes the hunt does not start");
+        sh::StepPlace place;
+        place.npc  = "Ambrotien";
+        place.zone = "Southern San d'Oria";
+        place.item = "4148";
+        check(sh::stepPlaceLine(place) == "Next: Ambrotien in Southern San d'Oria, item 4148.", "state names the npc, zone, and item");
+        check(sh::stepPlaceLine({}).empty(), "no place: no next line");
+        sh::OfferFacts company;
+        company.withPlayer  = true;
+        company.canFight    = true;
+        company.canGo       = true;
+        company.canJob      = true;
+        company.monster     = true;
+        company.groupOk     = true;
+        company.freeBot     = true;
+        company.grantsOn    = true;
+        company.grantStepOk = true;
+        company.askable     = 1;
+        company.players     = 1;
+        company.botLevel    = 10;
+        company.levelCap    = 99;
+        const auto beside = sh::listedTools(company, {}, true);
+        check(beside.size() == 3 && beside[0] == sh::RescueTool::Done && beside[1] == sh::RescueTool::Skip && beside[2] == sh::RescueTool::AskPlayer,
+              "a real player's party keeps done, skip, and ask");
+        check(std::string(sh::dropWhy(sh::RescueTool::FightBlocker, company)) == "with a player" && sh::dropWhy(sh::RescueTool::Skip, company) == nullptr &&
+                  !sh::allowedBesidePlayer(sh::RescueTool::GoToStep) && !sh::allowedBesidePlayer(sh::RescueTool::ChangeJob),
+              "fight, go, and a job change are off beside a real player");
+    }
+    {
+        sh::ToolFacts named;
+        named.withPlayer = true;
+        named.reasonOk   = true;
+        named.goOk       = true;
+        named.tool       = sh::RescueTool::GoToStep;
+        check(std::string(sh::checkTool(named).refuse) == "with a player", "check: go the model named is refused beside a player");
+        named.tool         = sh::RescueTool::Grant;
+        named.grantsOn     = true;
+        named.grantWordOk  = true;
+        named.grantStepOk  = true;
+        named.grantAllowed = true;
+        check(std::string(sh::checkTool(named).refuse) == "with a player", "check: a grant the model named is refused beside a player");
+        named.tool        = sh::RescueTool::GroupBots;
+        named.roleOk      = true;
+        named.questGroups = true;
+        named.hasGate     = true;
+        named.partyInBand = true;
+        check(std::string(sh::checkTool(named).refuse) == "with a player", "check: grouping bots is refused beside a player");
+        named.tool            = sh::RescueTool::FightBlocker;
+        named.fight.hasMob    = true;
+        named.fight.kind      = sh::FightKind::Mission;
+        check(std::string(sh::checkTool(named).refuse) == "with a player", "check: a fight the model named is refused beside a player");
+        named.tool          = sh::RescueTool::ChangeJob;
+        named.job.job       = 3;
+        named.job.changeOn  = true;
+        named.job.onCard    = true;
+        named.job.unlocked  = true;
+        named.job.hasLevel  = true;
+        named.job.canChange = true;
+        check(std::string(sh::checkTool(named).refuse) == "with a player", "check: a job change is refused beside a player");
+        named.tool        = sh::RescueTool::LevelFirst;
+        named.leaseShort  = false;
+        named.untilLevel  = 20;
+        named.botLevel    = 10;
+        named.levelCap    = 99;
+        check(std::string(sh::checkTool(named).refuse) == "with a player", "check: level_first is refused beside a player");
+        named.tool        = sh::RescueTool::Skip;
+        named.skipMinutes = 30;
+        check(sh::checkTool(named).ok, "check: skip stays beside a player");
+        named.tool = sh::RescueTool::Done;
+        check(sh::checkTool(named).ok, "check: done stays beside a player");
+        named.tool      = sh::RescueTool::AskPlayer;
+        named.hasPlayer = true;
+        named.ask       = sh::AskVerdict::Ok;
+        check(sh::checkTool(named).ok, "check: ask stays beside a player");
+        named.withPlayer = false;
+        named.tool       = sh::RescueTool::GoToStep;
+        check(sh::checkTool(named).ok, "check: go still runs when no real player is there");
+        check(!sh::refusalRemoves("with a player") && !sh::refusalRemoves("NM near") && !sh::refusalRemoves("links") && !sh::refusalRemoves("aggro near"),
+              "a player beside the bot, or a farm camp, does not remove the tool");
+
+        const sh::CardJob war{ 1, true };
+        const sh::CardJob pldLocked{ 7, false };
+        const sh::CardJob samLocked{ 12, false };
+        const sh::CardJob pldOpen{ 7, true };
+        check(!sh::cardSwitchPossible(false, true, 1, pldLocked, samLocked, war), "card: locked home and support, wearing start, no switch");
+        check(sh::cardSwitchPossible(false, true, 1, pldOpen, samLocked, war), "card: an unlocked home at a level can be worn");
+        check(!sh::cardSwitchPossible(true, false, 1, war, pldOpen, samLocked), "neverChange already on its home job: no switch");
+        check(sh::cardSwitchPossible(true, false, 7, war, pldOpen, samLocked), "neverChange off its home job: home is the switch");
+        check(!sh::cardSwitchPossible(true, false, 1, pldLocked, pldOpen, war), "neverChange: a locked home is not a switch");
+        check(sh::cardSwitchPossible(false, false, 1, pldLocked, samLocked, war), "no card: change_job stays listed");
+        check(!sh::noteBlankThisTick(true, false, true) && !sh::noteBlankThisTick(true, true, true), "a yes drops the same-tick timeout blank");
+        check(!sh::noteBlankThisTick(false, true, true) && sh::noteBlankThisTick(false, false, true) && !sh::noteBlankThisTick(false, false, false),
+              "a timeout blank is noted only when this tick has no yes and no reply");
+    }
+
+    {
+        check(sh::toolSettles(sh::RescueTool::LevelFirst) && sh::toolSettles(sh::RescueTool::Skip) && sh::toolSettles(sh::RescueTool::Grant) &&
+                  sh::toolSettles(sh::RescueTool::ChangeJob) && sh::toolSettles(sh::RescueTool::FightBlocker) && sh::toolSettles(sh::RescueTool::Done),
+              "level, skip, grant, job, fight, and done settle the step");
+        check(!sh::toolSettles(sh::RescueTool::GoToStep) && !sh::toolSettles(sh::RescueTool::AskPlayer) && !sh::toolSettles(sh::RescueTool::GroupBots),
+              "a trip, an ask, and a group still need the shard");
+        check(std::string(sh::settleOutcome(sh::RescueTool::LevelFirst)) == "level_first" &&
+                  std::string(sh::settleOutcome(sh::RescueTool::Skip)) == "skipped" &&
+                  std::string(sh::settleOutcome(sh::RescueTool::Grant)) == "granted" &&
+                  std::string(sh::settleOutcome(sh::RescueTool::FightBlocker)) == "fight",
+              "a settling tool names its outcome");
+        check(sh::leaseWaitFor(sh::RescueTool::GoToStep) == sh::LeaseWait::Trip && sh::leaseWaitFor(sh::RescueTool::AskPlayer) == sh::LeaseWait::Ask &&
+                  sh::leaseWaitFor(sh::RescueTool::GroupBots) == sh::LeaseWait::Group &&
+                  sh::leaseWaitFor(sh::RescueTool::LevelFirst) == sh::LeaseWait::Decision,
+              "only a trip, an ask, or a group holds the slot");
+        check(sh::holdMinutes(sh::LeaseWait::Trip, 30, 5) == 30 && sh::holdMinutes(sh::LeaseWait::Group, 90, 5) == 90 &&
+                  sh::holdMinutes(sh::LeaseWait::Ask, 30, 5) == 5 && sh::holdMinutes(sh::LeaseWait::Decision, 30, 5) == sh::kShardMinutes &&
+                  sh::holdMinutes(sh::LeaseWait::Trip, 0, 5) == 1,
+              "a trip and a group use the hop budget, an ask uses its window");
+        check(std::string(sh::timeoutName(sh::LeaseWait::Trip)) == "timeout: trip" && std::string(sh::timeoutName(sh::LeaseWait::Ask)) == "timeout: ask" &&
+                  std::string(sh::timeoutName(sh::LeaseWait::Group)) == "timeout: group" && std::string(sh::timeoutName(sh::LeaseWait::Decision)) == "timeout",
+              "a timeout names the wait");
+        check(sh::rescueAgainBlocked("mission:0:1:2", "mission:0:1:2", 1000, 1001) &&
+                  sh::rescueAgainBlocked("mission:0:1:2", "mission:0:1:2", 1000, 1000 + sh::kRescueAgainSec - 1) &&
+                  !sh::rescueAgainBlocked("mission:0:1:2", "mission:0:1:2", 1000, 1000 + sh::kRescueAgainSec),
+              "the same step is not rescued again for 2 hours");
+        check(!sh::rescueAgainBlocked("mission:0:1:3", "mission:0:1:2", 1000, 1001) && !sh::rescueAgainBlocked("mission:0:1:2", "mission:0:1:2", 1000, 999) &&
+                  !sh::rescueAgainBlocked("", "mission:0:1:2", 1000, 2000),
+              "a different step, a future stamp, or an empty step is not blocked");
+        check(sh::stepDoneLateLine("Akichi", "mission:0:1:2", "level_first") == "bots: shard step done Akichi mission:0:1:2 via level_first (late)",
+              "a later finish is credited on the step-done line");
+        const std::vector<sh::Waiter> waiting{ { 4, 200, 1000 }, { 2, 100, 1000 }, { 9, 100, 1000 } };
+        check(sh::pickLongestWaiting(waiting, 1050, sh::kWaiterStaleSec) == 2, "the longest-waiting bot is the one refused first");
+        check(sh::pickLongestWaiting(waiting, 1000 + sh::kWaiterStaleSec, sh::kWaiterStaleSec) == 2, "a bot seen exactly 60 seconds ago is still waiting");
+        const std::vector<sh::Waiter> stale{ { 2, 100, 1000 }, { 4, 300, 1061 } };
+        check(sh::pickLongestWaiting(stale, 1061, sh::kWaiterStaleSec) == 4, "a bot not seen for over 60 seconds drops out");
+        check(sh::pickLongestWaiting({}, 1000, sh::kWaiterStaleSec) == 0, "nobody waiting: no pick");
+        const auto summary = sh::hourLine(2, { { "skip_step_for_now", 1 }, { "level_first", 2 } }, { { "timeout: trip", 1 }, { "level_first", 1 } }, 15, 0, 4, 120);
+        check(summary ==
+                  "bots: shard hour: attached 2, decisions by tool level_first 2, skip_step_for_now 1, outcomes level_first 1, timeout: trip 1, refused 15 "
+                  "(attached cap) 0 (hourly cap), slot minutes used 4 of 120",
+              "the hour line names attaches, tools, outcomes, refusals, and slot minutes");
+        check(sh::hourLine(0, {}, {}, 0, 0, 0, 120) ==
+                  "bots: shard hour: attached 0, decisions by tool none, outcomes none, refused 0 (attached cap) 0 (hourly cap), slot minutes used 0 of 120",
+              "an empty hour still prints the line");
+        check(sh::hourToolOutcome("done", "the model wrote a long unique outcome about this step") == "done", "done is counted by the tool name");
+        check(sh::hourToolOutcome("level_first", "level_first") == "level_first" && sh::hourToolOutcome("go_to_step", "timeout: trip") == "timeout: trip",
+              "a named outcome stays the hour key");
+        std::vector<std::pair<std::string, int>> longOutcomes;
+        for (int i = 0; i < 30; ++i)
+        {
+            longOutcomes.emplace_back("outcome-text-" + std::to_string(i) + "-xxxx", 1);
+        }
+        const auto clipped = sh::hourLine(1, {}, std::move(longOutcomes), 3, 4, 9, 120, 180);
+        const std::string tail = "slot minutes used 9 of 120";
+        check(clipped.size() <= 180 && clipped.size() >= tail.size() && clipped.compare(clipped.size() - tail.size(), tail.size(), tail) == 0,
+              "the slot-minutes tail is appended after the clip");
+
+        std::vector<sh::StepFollow> follows;
+        std::vector<sh::StepLate>   lates;
+        sh::StepFollow              stepA;
+        stepA.step      = "mission:0:1:2";
+        stepA.decision  = "level_first";
+        stepA.atSec     = 1000;
+        stepA.mark      = 1;
+        sh::rememberStep(follows, stepA);
+        sh::StepFollow stepB;
+        stepB.step      = "mission:0:1:3";
+        stepB.decision  = "skipped";
+        stepB.atSec     = 1100;
+        stepB.mark      = 2;
+        sh::rememberStep(follows, std::move(stepB));
+        check(follows.size() == 2 && sh::rescueBlockedBy(follows, "mission:0:1:2", 1100) && sh::rescueBlockedBy(follows, "mission:0:1:3", 1100),
+              "settling B leaves A's two-hour block");
+        check(!sh::rescueBlockedBy(follows, "mission:0:1:9", 1100), "a step with no row is not blocked");
+        const auto finishedA = [](const std::string& step, const int) -> bool { return step == "mission:0:1:2"; };
+        const auto hits = sh::takeLateCredits(follows, lates, 1200, finishedA);
+        check(hits.size() == 1 && hits[0].follow && hits[0].step == "mission:0:1:2" && hits[0].decision == "level_first",
+              "a finish of A is still credited after B settled");
+        check(sh::stepDoneLateLine("Akichi", hits[0].step, hits[0].decision).find("(late)") != std::string::npos, "that credit is the (late) line");
+        check(follows.size() == 1 && sh::rescueBlockedBy(follows, "mission:0:1:3", 1200) && !sh::rescueBlockedBy(follows, "mission:0:1:2", 1200),
+              "crediting A drops only A's row");
+
+        std::vector<sh::StepFollow> follows2;
+        std::vector<sh::StepLate>   lates2;
+        sh::StepLate                lateA;
+        lateA.step    = "mission:0:1:2";
+        lateA.leftSec = 1000;
+        lateA.mark    = 1;
+        sh::rememberStep(lates2, std::move(lateA));
+        sh::StepFollow settleB;
+        settleB.step     = "mission:0:1:3";
+        settleB.decision = "skipped";
+        settleB.atSec    = 1100;
+        sh::rememberStep(follows2, std::move(settleB));
+        sh::dropStep(lates2, std::string("mission:0:1:3"));
+        check(lates2.size() == 1 && lates2[0].step == "mission:0:1:2", "settling B does not drop A's late row");
+        const auto lateHits = sh::takeLateCredits(follows2, lates2, 1200, finishedA);
+        check(lateHits.size() == 1 && !lateHits[0].follow && lateHits[0].step == "mission:0:1:2", "a finish of A's late row is still credited");
+        check(follows2.size() == 1 && follows2[0].step == "mission:0:1:3", "B's follow is still there");
+
+        std::vector<sh::StepFollow> bounded;
+        for (int i = 0; i < 5; ++i)
+        {
+            sh::StepFollow row;
+            row.step  = "step:" + std::to_string(i);
+            row.atSec = 1000 + i;
+            sh::rememberStep(bounded, std::move(row));
+        }
+        check(bounded.size() == static_cast<std::size_t>(sh::kStepRows) && bounded.front().step == "step:1" && bounded.back().step == "step:4",
+              "a fifth step drops the oldest row");
+        sh::StepFollow again;
+        again.step  = "step:4";
+        again.atSec = 2000;
+        sh::rememberStep(bounded, std::move(again));
+        check(bounded.size() == 4 && bounded.back().step == "step:4" && bounded.back().atSec == 2000 && bounded.front().step == "step:1",
+              "the same step replaces its own row");
+    }
+    {
+        check(sh::tooHardSoloText("mission fight too hard solo: Warchief Vatgit") && sh::tooHardSoloText("Battlefield too hard solo"),
+              "a solo fight and a solo battlefield are the same reason");
+        check(!sh::tooHardSoloText("mission fight too hard for the party") && !sh::tooHardSoloText("farm too hard"),
+              "a party refusal and a farm line are not too hard solo");
+        check(sh::hardSoloRecent(1000, 1000 + sh::kHardSoloWindowSec - 1) && !sh::hardSoloRecent(1000, 1000 + sh::kHardSoloWindowSec),
+              "too hard solo blocks go_to_step for 30 minutes, then not");
+        check(!sh::hardSoloRecent(0, 5000) && !sh::hardSoloRecent(2000, 1000), "no stamp, or a stamp in the future, does not block");
+        check(sh::attemptFailed(true, 2) && sh::attemptFailed(true, 0) && !sh::attemptFailed(false, 4) && !sh::attemptFailed(true, -1),
+              "a tool that started is dropped while the same step is still stuck, even when the failure count did not rise");
+
+        sh::StuckBook solo;
+        solo.note(4, "mission:2:6:139", "mission fight too hard solo", false, 1000);
+        check(solo.get(4) != nullptr && solo.get(4)->hardSoloSec == 1000, "the stuck row keeps the too-hard-solo time");
+        solo.note(4, "mission:2:6:139", "again", false, 1100);
+        check(solo.get(4)->hardSoloSec == 1000, "a later note that is not too hard solo keeps the time");
+        solo.note(4, "mission:2:6:139", "mission fight too hard solo", false, 2000);
+        check(solo.get(4)->hardSoloSec == 2000, "a new too-hard-solo note moves the time");
+        solo.note(4, "mission:0:2:9", "mission battlefield too hard solo", false, 3000);
+        check(solo.get(4)->step == "mission:0:2:9" && solo.get(4)->hardSoloSec == 3000, "a new step starts its own too-hard-solo time");
+        solo.note(4, "mission:0:2:9", "mission fight too hard for the party", false, 4000);
+        check(solo.get(4)->hardSoloSec == 3000, "a party refusal does not count as too hard solo");
+
+        sh::OfferFacts stale;
+        stale.monster    = true;
+        stale.canFight   = true;
+        stale.fightWhy   = "no blocker";
+        stale.canGo      = true;
+        stale.hardSoloRecent = true;
+        stale.botLevel   = 15;
+        stale.levelCap   = 99;
+        const auto oldList = sh::listedTools(stale, {}, true);
+        check(std::ranges::find(oldList, sh::RescueTool::FightBlocker) != oldList.end(), "switch off: a stored mob id still offers fight_blocker");
+        check(std::ranges::find(oldList, sh::RescueTool::GoToStep) == oldList.end(),
+              "switch off: a monster list that still has fight_blocker does not add go_to_step");
+        stale.toolFit = true;
+        const auto fitted = sh::listedTools(stale, {}, true);
+        check(std::ranges::find(fitted, sh::RescueTool::FightBlocker) == fitted.end(), "too hard solo: fight_blocker is not offered without a live fight");
+        check(std::ranges::find(fitted, sh::RescueTool::GoToStep) == fitted.end(), "too hard solo inside 30 minutes: go_to_step is not offered");
+        check(!fitted.empty() && fitted.front() == sh::RescueTool::LevelFirst && std::ranges::find(fitted, sh::RescueTool::Skip) != fitted.end(),
+              "the think falls through to level_first and skip");
+        check(std::string(sh::dropWhy(sh::RescueTool::FightBlocker, stale)) == "no blocker", "the unavailable reason is no blocker");
+        check(std::string(sh::dropWhy(sh::RescueTool::GoToStep, stale)) == "too hard solo", "the unavailable reason is too hard solo");
+        stale.fightWhy = "needs a party";
+        check(std::string(sh::dropWhy(sh::RescueTool::FightBlocker, stale)) == "needs a party", "a boss that needs a party is not offered");
+        stale.fightWhy       = nullptr;
+        stale.hardSoloRecent = false;
+        const auto open = sh::listedTools(stale, {}, true);
+        check(std::ranges::find(open, sh::RescueTool::FightBlocker) != open.end(), "a fight the gate allows is still offered");
+
+        sh::OfferFacts walk;
+        walk.canGo          = true;
+        walk.askable        = 1;
+        walk.players        = 1;
+        walk.botLevel       = 10;
+        walk.levelCap       = 99;
+        walk.hardSoloRecent = true;
+        const auto walkOld = sh::listedTools(walk, {}, true);
+        check(!walkOld.empty() && walkOld.front() == sh::RescueTool::GoToStep, "switch off: a recent too-hard-solo still offers go_to_step");
+        walk.toolFit = true;
+        const auto walkFit = sh::listedTools(walk, {}, true);
+        check(std::ranges::find(walkFit, sh::RescueTool::GoToStep) == walkFit.end() && !walkFit.empty() && walkFit.front() == sh::RescueTool::AskPlayer,
+              "switch on: the walk list starts at ask once go_to_step is blocked");
+
+        sh::OfferFacts repeat;
+        repeat.monster   = true;
+        repeat.canFight  = true;
+        repeat.toolFit   = true;
+        repeat.groupOk   = true;
+        repeat.askable   = 1;
+        repeat.players   = 1;
+        repeat.botLevel  = 10;
+        repeat.levelCap  = 99;
+        const std::vector<sh::RescueTool> removed{ sh::RescueTool::FightBlocker, sh::RescueTool::GoToStep };
+        repeat.alreadyAsked = true;
+        const auto left = sh::listedTools(repeat, removed, true);
+        check(std::ranges::find(left, sh::RescueTool::FightBlocker) == left.end() && std::ranges::find(left, sh::RescueTool::GoToStep) == left.end() &&
+                  !left.empty() && left.front() == sh::RescueTool::GroupBots,
+              "after the ask, a refused fight and a failed go_to_step stay off the list; the party is next");
+        std::vector<sh::RescueTool> none = removed;
+        none.push_back(sh::RescueTool::GroupBots);
+        none.push_back(sh::RescueTool::AskPlayer);
+        none.push_back(sh::RescueTool::LevelFirst);
+        none.push_back(sh::RescueTool::Skip);
+        none.push_back(sh::RescueTool::Grant);
+        none.push_back(sh::RescueTool::ChangeJob);
+        none.push_back(sh::RescueTool::Done);
+        check(sh::nothingUseful(sh::listedTools(repeat, none, true)), "nothing left to offer is not a workable list");
+
+        sh::ToolFacts go;
+        go.tool            = sh::RescueTool::GoToStep;
+        go.reasonOk        = true;
+        go.goOk            = true;
+        go.toolFit         = true;
+        go.hardSoloRecent  = true;
+        check(std::string(sh::checkTool(go).refuse) == "too hard solo", "check: go_to_step refuses a recent too-hard-solo");
+        go.toolFit = false;
+        check(sh::checkTool(go).ok, "check: the same call still runs when the switch is off");
+
+        const std::vector<sh::StepMate> mates{
+            { 1, true, "mission:2:6:139", "mission fight too hard solo" },
+            { 2, true, "mission:2:6:139", "mission fight too hard solo: Warchief Vatgit" },
+            { 3, true, "mission:2:6:139", "mission fight too hard solo" },
+            { 4, true, "mission:2:6:140", "mission fight too hard solo" },
+            { 5, true, "mission:0:2:9", "mission battlefield too hard solo" },
+            { 6, true, "mission:2:6:139", "mission fight too hard for the party" },
+            { 7, false, "mission:2:6:139", "mission fight too hard solo" },
+            { 8, true, "mission:1:6:139", "mission fight too hard solo" },
+        };
+        const auto same = sh::sameStepMates(1, "mission:2:6:139", "mission fight too hard solo", mates);
+        check(same.size() == 2 && same[0] == 2 && same[1] == 3, "two other pool bots on the same nation, mission, and fact");
+        check(sh::sameStepMates(1, "mission:2:6:139", "needs a party", mates).empty(), "the caller's reason has to be too hard solo");
+        check(sh::sameStepMates(5, "mission:0:2:9", "mission battlefield too hard solo", mates).empty(), "a different step has no mate");
+        std::vector<sh::StepMate> crowd;
+        crowd.push_back({ 1, true, "mission:2:6:139", "mission fight too hard solo" });
+        for (std::uint32_t id = 2; id <= 8; ++id)
+        {
+            crowd.push_back({ id, true, "mission:2:6:139", "mission fight too hard solo" });
+        }
+        check(sh::sameStepMates(1, "mission:2:6:139", "mission fight too hard solo", crowd).size() == sh::kSameStepInviteCap,
+              "same-step mates stop at five");
+        check(sh::restateLine({ sh::RescueTool::LevelFirst, sh::RescueTool::Skip }) == "Call one of these tools: level_first skip_step_for_now.",
+              "a no-decision retry names the tools that are actually offered");
+        const auto counted = sh::hourLine(1, { { "level_first", 1 } }, { { "level_first", 1 } }, 0, 0, 4, 120, sh::kHourLineChars, 2, 1);
+        check(counted.find("no decision 2 retried, 1 fallback") != std::string::npos && counted.find("slot minutes used 4 of 120") != std::string::npos,
+              "the hour line counts a restated retry and the fallback");
+        check(sh::hourLine(0, {}, {}, 0, 0, 0, 120).find("no decision") == std::string::npos, "switch off: the hour line is unchanged");
+
+        sh::OfferFacts askOnly;
+        askOnly.monster   = true;
+        askOnly.canFight  = false;
+        askOnly.askable   = 1;
+        askOnly.players   = 1;
+        askOnly.botLevel  = 15;
+        askOnly.levelCap  = 99;
+        const auto oldAsk = sh::listedTools(askOnly, {}, true);
+        check(oldAsk.size() == 1 && oldAsk[0] == sh::RescueTool::AskPlayer, "switch off: ask surviving is the whole small list");
+        askOnly.toolFit = true;
+        const auto mustAsk = sh::listedTools(askOnly, {}, true);
+        check(mustAsk.size() == 1 && mustAsk[0] == sh::RescueTool::AskPlayer, "ask first: the list is only ask_player_help");
+        const auto fullAsk = sh::listedTools(askOnly, {}, false);
+        check(fullAsk.size() == 1 && fullAsk[0] == sh::RescueTool::AskPlayer, "small model off: ask first is still only that tool");
+        askOnly.alreadyAsked = true;
+        askOnly.fightWhy     = "no blocker";
+        const auto besideAsk = sh::listedTools(askOnly, {}, true);
+        check(besideAsk.size() == 3 && besideAsk[0] == sh::RescueTool::AskPlayer && besideAsk[1] == sh::RescueTool::LevelFirst &&
+                  besideAsk[2] == sh::RescueTool::Skip,
+              "after the ask, level and skip stay beside ask when fight and group are gone");
+        sh::OfferFacts openFight = askOnly;
+        openFight.alreadyAsked   = false;
+        openFight.canFight       = true;
+        openFight.fightWhy       = nullptr;
+        const auto hiddenFight   = sh::listedTools(openFight, {}, true);
+        check(hiddenFight.size() == 1 && hiddenFight[0] == sh::RescueTool::AskPlayer, "a fight the gate allows waits until the player has been asked");
+        openFight.alreadyAsked = true;
+        const auto shownFight  = sh::listedTools(openFight, {}, true);
+        check(!shownFight.empty() && shownFight.front() == sh::RescueTool::FightBlocker, "after the ask, that fight is offered");
+
+        check(sh::argumentMiss("bad level") && sh::argumentMiss("bad minutes") && sh::argumentMiss("bad grant"), "a bad argument can be retried");
+        check(!sh::argumentMiss("no blocker") && !sh::argumentMiss("already that level") && !sh::argumentMiss("ask a player first") &&
+                  !sh::argumentMiss("no reason"),
+              "a precondition or an ordering refusal is not a bad argument");
+        check(!sh::argumentRules(sh::RescueTool::LevelFirst).empty() && sh::argumentRules(sh::RescueTool::LevelFirst).find("until") != std::string_view::npos,
+              "level_first restates its until rule");
+        check(sh::argumentRules(sh::RescueTool::Skip).find("1 to 240") != std::string_view::npos, "skip restates the minutes range");
+        check(sh::argumentRules(sh::RescueTool::Grant).find("item") != std::string_view::npos, "grant restates the item word");
+        check(sh::argumentRules(sh::RescueTool::GoToStep).empty(), "go_to_step has no argument rule to restate");
+
+        check(sh::nextBlank(0, false, false) == 1 && sh::nextBlank(1, true, false) == 2, "switch off: a timeout still counts as a blank");
+        check(sh::nextBlank(0, false, true) == 0 && sh::nextBlank(1, false, true) == 1, "switch on: a timeout does not use a blank strike");
+        check(sh::nextBlank(0, true, true) == 1 && sh::nextBlank(1, true, true) == 2 && sh::nextBlank(1000, true, true) == 1000,
+              "a reply with no tool call uses a blank strike");
+        check(sh::countBlankHour(true, true, true) && !sh::countBlankHour(true, true, false) && !sh::countBlankHour(false, true, true) &&
+                  !sh::countBlankHour(true, false, true),
+              "blank hour counts need the free switch, the fit switch, and a real reply");
+        check(sh::restateBlank(true, true) && !sh::restateBlank(true, false) && !sh::restateBlank(false, true),
+              "the tool list is restated for a real blank reply while the fit switch is on");
+
+        check(!sh::handedCampStill(false, true, false) && !sh::handedCampStill(true, false, false), "a finished camp or a later activity is not the watch");
+        check(sh::handedCampStill(true, true, false) && sh::handedCampStill(false, false, true), "a stretched solo or the watch's walk home is still the camp");
+
+        struct WatchRow
+        {
+            std::string step;
+            int         level{};
+        };
+        std::vector<WatchRow> watches;
+        auto dropped = sh::rememberWatch(watches, WatchRow{ "mission:0:1:2", 15 });
+        check(dropped.empty() && watches.size() == 1 && watches[0].level == 15, "the first level watch is kept");
+        dropped = sh::rememberWatch(watches, WatchRow{ "mission:0:1:3", 20 });
+        check(dropped.empty() && watches.size() == 2 && watches[0].step == "mission:0:1:2" && watches[1].step == "mission:0:1:3",
+              "a second step keeps the first watch");
+        dropped = sh::rememberWatch(watches, WatchRow{ "mission:0:1:2", 18 });
+        check(dropped.size() == 1 && dropped[0].step == "mission:0:1:2" && dropped[0].level == 15 && watches.size() == 2 &&
+                  watches.back().step == "mission:0:1:2" && watches.back().level == 18,
+              "the same step replaces its watch and that old row is the one to unpark");
+        for (int i = 0; i < 3; ++i)
+        {
+            dropped = sh::rememberWatch(watches, WatchRow{ "mission:0:1:" + std::to_string(4 + i), 20 + i });
+        }
+        check(watches.size() == static_cast<std::size_t>(sh::kStepRows) && !dropped.empty() && dropped.back().step == "mission:0:1:3",
+              "a fifth level watch drops the oldest step");
+        check(watches.front().step == "mission:0:1:2" && watches.back().step == "mission:0:1:6", "the replaced step stays and the new one is last");
+
+        auto quiet = ready();
+        quiet.failures     = 0;
+        quiet.stallMinutes = 0;
+        check(sh::decideAttach(quiet).verdict == sh::AttachVerdict::Wait && !sh::waiterStillQueued(sh::AttachVerdict::Wait),
+              "no verdict drops the cap waiter");
+        check(sh::waiterStillQueued(sh::AttachVerdict::RefuseLimit) && !sh::waiterStillQueued(sh::AttachVerdict::Attach),
+              "only a cap refusal keeps a place in the line");
     }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";

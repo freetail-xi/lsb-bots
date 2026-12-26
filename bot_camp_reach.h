@@ -200,16 +200,20 @@ inline auto progressMade(Progress& p, const std::uint16_t camp, const std::int64
 // 2+ lines away is "beyond it" (the fallback, a chained walk), unless nothing nearer is left.
 inline constexpr std::int64_t kHopWalkMs    = 15 * 60 * 1000;
 inline constexpr std::int64_t kHeadOutCapMs = 25 * 60 * 1000;
+// PARTY_CAMP_WALK_FIX: 12 min a foot line. 41.5.92/.93: 63 finished field crossings, median 8 min, 75th percentile 10, 90th
+// 11 (unfinished ones not counted), so a 2-line camp (24) fits the head-out.
+inline constexpr std::int64_t kHopWalkFixMs = 12 * 60 * 1000;
 
-inline auto walkEstimateMs(const int hops) -> std::int64_t
+// walkFix: PARTY_CAMP_WALK_FIX.
+inline auto walkEstimateMs(const int hops, const bool walkFix = false) -> std::int64_t
 {
-    return hops < 0 ? -1 : static_cast<std::int64_t>(hops) * kHopWalkMs;
+    return hops < 0 ? -1 : static_cast<std::int64_t>(hops) * (walkFix ? kHopWalkFixMs : kHopWalkMs);
 }
 
 // Unknown hops (-1) are the reach test's business, not this one's: they fit here.
-inline auto fitsHeadOut(const int hops) -> bool
+inline auto fitsHeadOut(const int hops, const bool walkFix = false) -> bool
 {
-    return hops < 0 || walkEstimateMs(hops) <= kHeadOutCapMs;
+    return hops < 0 || walkEstimateMs(hops, walkFix) <= kHeadOutCapMs;
 }
 
 // The beyond-pick line's crowd clause. The fit-off retry ranks by foot hops, then spot count. It does not ask how many
@@ -557,9 +561,9 @@ inline auto nextOpenSpot(const StuckSpots& stuck, const std::uint32_t leader, co
     return best;
 }
 
-// CAMP_POINT_SHARED_BAN (default false). One map for every leader: a camp point rounded to 15 yalms, how many
-// "can't reach" notes it has, which leaders sent them, and when a ban ends. Three different leaders ban it for 24 h.
-// Not kept across a restart. The lookup is one hash of (zone, cell).
+// One map for every leader (always on since 41.5.57): a camp point rounded to 15
+// yalms, how many "can't reach" notes it has, which leaders sent them, and when a ban ends. Three different
+// leaders ban it for 24 h. Not kept across a restart. The lookup is one hash of (zone, cell).
 
 inline constexpr std::int64_t kCampBanMs         = 24LL * 60 * 60 * 1000;
 inline constexpr int          kCampBanLeaders    = 3;
@@ -893,9 +897,9 @@ inline auto townCoolPick(const bool fixOn, const bool cooling, const bool nearFi
 }
 
 // A foot road inside the head-out. No road (hops < 0) is not a near camp.
-inline auto townCoolKeeps(const int hops) -> bool
+inline auto townCoolKeeps(const int hops, const bool walkFix = false) -> bool
 {
-    return hops >= 0 && fitsHeadOut(hops);
+    return hops >= 0 && fitsHeadOut(hops, walkFix);
 }
 
 } // namespace bots::campreach

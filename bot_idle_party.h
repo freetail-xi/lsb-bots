@@ -10,6 +10,7 @@
 // keeps (Pull's last wait key, the "nothing to pull" stamp, the skip flags, the head-out notes); nothing is recomputed
 // except the cap level for a "nothing pullable" line.
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -32,6 +33,7 @@ enum class State
     AtCamp,
     Arrived, // camp zone reached, camp claimed, no Pull yet
     NoCamp,  // in town (or a field) with no camp
+    Subhelp, // a subjob-help farm, not a camp party
 };
 
 inline auto stateName(const State s, const bool town) -> std::string
@@ -50,6 +52,8 @@ inline auto stateName(const State s, const bool town) -> std::string
             return "arrived, waiting for members";
         case State::NoCamp:
             return town ? "in town with no camp" : "in the field with no camp";
+        case State::Subhelp:
+            return "subjob help farm";
     }
     return "unknown";
 }
@@ -75,6 +79,9 @@ struct Facts
     bool        linkCap{};  // the link rule refused a mob
     std::string note;       // a fresh head-out note: "no camp to head to", "no healer / recruiting"
     std::string noLook;     // why no puller is in a Waiting look: "dead", "missing", "no Waiting look", ...
+    bool        subhelp{}; // this leader is running a subjob-help farm
+    bool        splitWalk{};     // PARTY_CAMP_WALK_FIX on, and the head-out has a camp to go to
+    int         hopsLeft{ -1 }; // zone lines left to that camp (-1 unknown; only read with splitWalk)
 };
 
 struct Verdict
@@ -91,6 +98,10 @@ inline auto startsWith(const std::string& s, const char* prefix) -> bool
 
 inline auto stateOf(const Facts& f) -> State
 {
+    if (f.subhelp)
+    {
+        return State::Subhelp;
+    }
     if (f.hasCamp)
     {
         return f.gathering ? State::Gathering : State::AtCamp;
@@ -147,6 +158,10 @@ inline auto classify(const Facts& f) -> Verdict
     if (!f.busy.empty())
     {
         return out({ {}, "leader busy (" + f.busy + ")", "leader busy" });
+    }
+    if (f.subhelp)
+    {
+        return out({ {}, "subjob help farm", "subjob help farm" });
     }
     if (state == State::Arrived)
     {
@@ -212,6 +227,11 @@ inline auto classify(const Facts& f) -> Verdict
     if (!f.away.empty())
     {
         // No pull in progress: the party has no camp yet. "waiting for X to arrive" is the at-camp line.
+        if (!f.hasCamp && f.splitWalk && state == State::Heading)
+        {
+            const auto left = f.hopsLeft < 0 ? std::string("hops unknown") : std::to_string(f.hopsLeft) + (f.hopsLeft == 1 ? " hop left" : " hops left");
+            return out({ {}, "on the way, party split over zones (" + left + ")", "on the way, party split" });
+        }
         if (!f.hasCamp)
         {
             return out({ {}, "no camp yet (" + stateName(state, f.town) + ")", "no camp yet" });
@@ -255,10 +275,63 @@ inline auto campField(const bool hasPull, const int pullZone, const bool heading
     return "heading to " + std::to_string(headZone) + ", from " + std::to_string(standZone);
 }
 
+// IDLEPARTY item 4 (text only): "idle N min" runs from the later of first seen and the last pull, across states (41.5.77
+// Fatira's 63 min were mostly recruiting and walking). The coarse phase (gathering counts as at camp) is sampled on every
+// look; the line adds the minutes in the phase it is in now, reset when the phase changes. The old total is kept.
+inline auto phaseOf(const Facts& f) -> State
+{
+    Facts coarse     = f;
+    coarse.gathering = false;
+    return stateOf(coarse);
+}
+
+struct PhaseClock
+{
+    int          phase{ -1 }; // -1: not sampled yet
+    std::int64_t sinceMs{};
+    std::int64_t jobKey{}; // SMALLFIX: the subhelp job this phase belongs to (its start stamp), 0 none
+};
+
+// SMALLFIX: jobKey names the leader's live subhelp job (0 none). A job that ends or a new one that starts restarts the
+// clock even when the phase stays "subjob help farm" (41.5.79 Grak: back-to-back jobs showed "72 min in state").
+inline auto stepPhase(const PhaseClock& c, const State phase, const std::int64_t idleSinceMs, const std::int64_t nowMs, const std::int64_t jobKey = 0)
+    -> PhaseClock
+{
+    const int p = static_cast<int>(phase);
+    if (c.phase != p || c.jobKey != jobKey)
+    {
+        return { p, nowMs, jobKey };
+    }
+    return { p, std::max(c.sinceMs, idleSinceMs), jobKey };
+}
+
+inline auto phaseMinutes(const PhaseClock& c, const std::int64_t nowMs) -> std::int64_t
+{
+    return c.phase >= 0 && nowMs > c.sinceMs ? (nowMs - c.sinceMs) / 60'000 : 0;
+}
+
 // Idle since: the later of first seen and the last pull. A line is due when idle kIdleMs+ and the last line is a minute old.
 inline auto lineDue(const std::int64_t idleSince, const std::int64_t lastLine, const std::int64_t now) -> bool
 {
     return now - idleSince >= kIdleMs && (lastLine == 0 || now - lastLine >= kLineMs);
+}
+
+// PARTY_CAMP_WALK_FIX: the time one idle line stands for in the hourly census: since this leader's last line, or one line's
+// minute for the first line and after a gap (the party pulled, or was not looked at).
+inline auto censusMs(const std::int64_t lastLine, const std::int64_t now) -> std::int64_t
+{
+    const auto gap = now - lastLine;
+    return lastLine == 0 || gap < 0 || gap > 2 * kLineMs ? kLineMs : gap;
+}
+
+inline auto wholeMinutes(const std::map<std::string, std::int64_t>& ms) -> std::map<std::string, int>
+{
+    std::map<std::string, int> out;
+    for (const auto& [key, n] : ms)
+    {
+        out[key] = static_cast<int>((n + 30'000) / 60'000);
+    }
+    return out;
 }
 
 // "a 2, b 1" from a count map, largest first (ties by name).
