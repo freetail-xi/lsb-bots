@@ -7,6 +7,7 @@
 //
 
 #include "bots.h"
+#include "bot_kazham_ride.h"
 #include "bot_filler.h"
 #include "bot_trip_time.h"
 
@@ -962,7 +963,7 @@ auto canChangeJob(Bot& bot) -> bool
     }
     auto* PChar = bot.entity();
     // A fish, craft, gather, or other activity is a trip. The roll waits until the bot is idle, so it lands before the next pick.
-    if (PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || bot.gather || bot.fishing || bot.crafting || bot.activity != Activity::None)
+    if (PChar == nullptr || PChar->loc.zone == nullptr || bot.citizen || bot.gather || bot.fishing || bot.crafting || bot.activity != Activity::None || kazhamRideBusy(bot.charId))
     {
         return false;
     }
@@ -2763,6 +2764,7 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
     }
 
     std::string script;
+    uint8       spareGiveUp = 0; // SELL_LOOT: the slot a full bag gives up
 
     // Loot piles up until nothing fits, ammunition and medicine included.
     // A gathering, fishing, crafting, or auction trip keeps its yield; the purge comes back once the trip is over.
@@ -2775,13 +2777,16 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
         static const std::set<uint16> kKept = { kEchoDrops, kSilentOil, kPrismPowder, kAutomatonOil, static_cast<uint16>(ITEMID::SHIHEI) };
         // S415 R51: PLAYER_ITEMS buys a gathering tool before the walk; the purge must not delete it.
         // R51c: up to triptime::kGatherToolKeep of each (keepsGatherTool); extras may go.
+        // SELL_LOOT: what a vendor would buy waits here, and only a full bag gives up the cheapest of it.
+        std::vector<sellloot::Stack> spared;
+        int                          freed = 0;
         for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
         {
             if (const auto* PItem = PBag->GetItem(slot); PItem != nullptr && !PItem->isBusy() && PItem->getCharPrice() == 0 &&
                                                          !PItem->isType(ITEM_EQUIPMENT) && !kKept.contains(PItem->getID()) && !foodKept(PChar, PItem) &&
-                                                         !keepsGatherTool(PChar, PItem) &&
+                                                         !keepsGatherTool(PChar, PItem) && !kazhamride::keepsScroll(PItem->getID(), kazhamRideBusy(bot.charId)) &&
                                                          !tradeKept(PItem->getID()) && !(bstCook(bot) && ownsCraftMaterial(bot, PItem->getID())) && !keptScroll(PChar, PItem) &&
-                                                         !bazaarProtects(bot, PChar, PItem) &&
+                                                         !bazaarClaimed(bot, PChar, PItem) &&
                                                          !auctionProtects(bot, PChar, PItem))
             {
                 bool worn = false;
@@ -2794,11 +2799,43 @@ void restock(Bot& bot, sol::state& lua, const timer::time_point tick)
                 }
                 // delItem(id, qty) deletes the first slot of that id. A smaller earlier stack makes take()
                 // fail and log "kept item in slot". This slot is the one that was checked.
+                uint32 value  = 0;
+                bool   useful = false;
+                if (!worn && lootSpared(bot, PChar, PItem, value, useful))
+                {
+                    if (value > 0)
+                    {
+                        spared.push_back({ slot, value, useful });
+                    }
+                    continue;
+                }
                 if (!worn && PItem->getQuantity() > 0)
                 {
+                    ++freed;
+                    noteLootDeleted(PItem->getBasePrice() * PItem->getQuantity());
                     script += fmt::format("p:delItemAt({}, {}, 0, {})\n", PItem->getID(), PItem->getQuantity(), slot);
                 }
             }
+        }
+        if (sellLootOn())
+        {
+            // Loot came in since the last sale that did not help: the next full-bag sale may try again.
+            const bool forSale = lootForSale(bot, PChar) > 0;
+            if (bot.shopNoSell && forSale && tick >= bot.lootRetryAt)
+            {
+                bot.shopNoSell  = false;
+                bot.lootRetryAt = tick + std::chrono::milliseconds(sellloot::kNearWaitMs);
+            }
+            spareGiveUp = sellloot::giveUp(spared, PBag->GetFreeSlotsCount(), freed, forSale);
+        }
+    }
+
+    if (const auto slot = spareGiveUp; slot != 0)
+    {
+        if (const auto* PItem = PChar->getStorage(xi::Container::Inventory)->GetItem(slot); PItem != nullptr)
+        {
+            noteLootDeleted(PItem->getBasePrice() * PItem->getQuantity());
+            script += fmt::format("p:delItemAt({}, {}, 0, {})\n", PItem->getID(), PItem->getQuantity(), slot);
         }
     }
 
@@ -2922,6 +2959,11 @@ auto otherLevelledJobs(const CCharEntity* PChar) -> std::string
         out += fmt::format("{} {}", jobAbbr(id), level);
     }
     return out;
+}
+
+auto jobChangeAllowed(Bot& bot) -> bool
+{
+    return canChangeJob(bot);
 }
 
 auto takeJob(Bot& bot, const uint8 job, const char* reason) -> bool
@@ -3354,7 +3396,7 @@ auto shopWeaponInTown(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     // A scroll still owed, or gil raised for one, is not spent on a weapon from this town.
     // A stale earmark (known spell, nothing owed, or older than 30 minutes) does not hold the buy.
     clearStaleCoreFund(bot, PChar, tick);
-    if (bot.coreFundItem != 0 || coreReadWaiting(bot, PChar, tick))
+    if (coreFundHolds(bot) || coreReadWaiting(bot, PChar, tick))
     {
         return false;
     }
@@ -3397,7 +3439,7 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
         // The scroll comes before cheap armour, including one this purse cannot pay for yet.
         // shopSmallPurse is what buys it. The answer is cached for a minute.
         clearStaleCoreFund(bot, PChar, tick);
-        if (scrollHoldsArmour(bot, PChar, tick) || bot.coreFundItem != 0 || coreReadWaiting(bot, PChar, tick))
+        if (scrollHoldsArmour(bot, PChar, tick) || coreFundHolds(bot) || coreReadWaiting(bot, PChar, tick))
         {
             return false;
         }
@@ -3446,7 +3488,7 @@ auto holdForWeapon(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -
     }
     // The scroll's gil, or a scroll still owed in the bag, is not spent on a weapon.
     clearStaleCoreFund(bot, PChar, tick);
-    if (bot.coreFundItem != 0 || coreReadWaiting(bot, PChar, tick))
+    if (coreFundHolds(bot) || coreReadWaiting(bot, PChar, tick))
     {
         return false;
     }

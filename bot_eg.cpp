@@ -644,7 +644,7 @@ auto supportJob(const xi::Job job) -> bool
 auto free75(const Bot& bot) -> bool
 {
     // Key bots party through formParties, not the farm roster. The Harem hunts its own table.
-    if (bot.leaving || endgameBot(bot) || (haremOn() && bot.haremBot))
+    if (bot.leaving || endgameBot(bot) || (haremOn() && bot.haremBot) || kazhamRideBusy(bot.charId))
     {
         return false;
     }
@@ -1370,7 +1370,7 @@ auto egPlace(CCharEntity* PLeader, const timer::time_point tick) -> std::optiona
         return std::nullopt;
     }
 
-    // S415 R37b/c (PULL_CLOCK_V2): clusters the camp clock dropped for this party (30 min, by center) are skipped inside
+    // S415 R37b/c: clusters the camp clock dropped for this party (30 min, by center) are skipped inside
     // pickCluster, so the zone's other clusters are tried; the first one skipped is kept for the hold line.
     std::optional<Place> held;
     for (std::size_t step = 0; step < std::size(kZones); ++step)

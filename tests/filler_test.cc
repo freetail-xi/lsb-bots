@@ -588,6 +588,64 @@ int main()
         failed(failedN, "level sync off gives up");
     }
 
+    // FILLER_HEAL_FIX. A level rise under Level Sync keeps the old MP number; the first landing and a rise fill up.
+    if (!bots::filler::mpTopUp(0, 23, 90, 150))
+    {
+        failed(failedN, "first sync landing below max fills");
+    }
+    if (bots::filler::mpTopUp(0, 23, 150, 150))
+    {
+        failed(failedN, "first landing already full: nothing to do");
+    }
+    if (!bots::filler::mpTopUp(12, 22, 61, 140))
+    {
+        failed(failedN, "sync level rose 12 -> 22 with the lv12 pool: fill");
+    }
+    if (bots::filler::mpTopUp(22, 22, 40, 140))
+    {
+        failed(failedN, "same level: MP spent in a fight is not refilled");
+    }
+    if (bots::filler::mpTopUp(22, 15, 40, 90))
+    {
+        failed(failedN, "level drop: the server clamp is enough");
+    }
+    if (bots::filler::mpTopUp(0, 0, 0, 0) || bots::filler::mpTopUp(10, 20, 0, 0))
+    {
+        failed(failedN, "no level or no pool: nothing");
+    }
+    if (bots::filler::cureSkipText(true, true) != std::string("MP reserve") || bots::filler::cureSkipText(true, false) != std::string("no MP") ||
+        bots::filler::cureSkipText(false, true) != std::string("no MP"))
+    {
+        failed(failedN, "skip text: reserve only with the fix on");
+    }
+    bots::filler::HealNums heal;
+    if (bots::filler::healLine(heal) != "filler heal: filler MP at camp n/a, no-MP skips filler 0 / other 0, MP-reserve skips filler 0 / other 0, top-ups 0")
+    {
+        failed(failedN, "heal line empty hour: " + bots::filler::healLine(heal));
+    }
+    heal.mpSum       = 150;
+    heal.mpSamples   = 2;
+    heal.noMp[0]     = 3;
+    heal.noMp[1]     = 41;
+    heal.reserve[0]  = 5;
+    heal.reserve[1]  = 60;
+    heal.topUps      = 4;
+    if (bots::filler::healLine(heal) != "filler heal: filler MP at camp avg 75% (2 looks), no-MP skips filler 3 / other 41, MP-reserve skips filler 5 / other 60, top-ups 4")
+    {
+        failed(failedN, "heal line: " + bots::filler::healLine(heal));
+    }
+
+    // FILLERMP. The logged filler MP at camp: .80 h2 avg 64%, .80 h1 79% hold the party buffs; .78 h1 91% buffs.
+    // Dunus at sync 22: 215 MP. Protect + Shell on six (9 + 18 MP each) is 162 MP, 75% of that pool.
+    if (bots::filler::buffMpOk(64) || bots::filler::buffMpOk(79) || !bots::filler::buffMpOk(91) || !bots::filler::buffMpOk(80))
+    {
+        failed(failedN, "filler buffs wait for 80% MP");
+    }
+    if (6 * (9 + 18) * 100 / 215 != 75)
+    {
+        failed(failedN, "a party's Protect and Shell is 75% of a lv22 filler's pool");
+    }
+
     if (failedN != 0)
     {
         std::cerr << failedN << " failed\n";

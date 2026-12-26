@@ -154,6 +154,8 @@ struct GateRow
     std::uint16_t fact{};
     int           level{};
     bool          free{}; // unpartied, no pending invite, no real-player company, not zoning, reachable on foot
+    std::uint32_t fight{}; // QUEST_GROUPS_FIX: fightKey. 0 is never a match
+    int           entry{}; // entry level. 0: none
 };
 
 // The group for `self` from `rows` (self included): free rows on the same nation and step, lowest ids first, at most
@@ -276,6 +278,167 @@ inline constexpr std::int64_t kGroupLookMs = 2LL * 60 * 1000;
 // Group size cap (the leader included). Three is enough for the early steps and leaves room for a real player.
 inline constexpr std::size_t kGroupCap = 3;
 
+// QUEST_GROUPS_FIX. A live gate holds on every mission tick. Off, only the unthrottled tick holds: a throttled
+// tick after the 5/10/20 backoff has expired falls through and the solo retry starts.
+inline auto gateTickHolds(const bool gateLive, const bool throttled, const bool fixOn) -> bool
+{
+    if (!gateLive)
+    {
+        return false;
+    }
+    if (fixOn)
+    {
+        return true;
+    }
+    return !throttled;
+}
+
+// Mission battlefields this module floors have no required level (the script levelCap is the server cap).
+// 0: the bot can enter. A positive value is an entry gate: below it, level first, do not group.
+inline auto battlefieldEntryLevel(const std::uint16_t bcnmId, const std::uint16_t zone) -> int
+{
+    (void)bcnmId;
+    (void)zone;
+    return 0;
+}
+
+inline auto belowEntry(const int level, const int entryLevel) -> bool
+{
+    return entryLevel > 0 && level < entryLevel;
+}
+
+// Same physical fight across nations. Bastok and Windurst Vatgit share the npc and the zone; their fact ids do not.
+// A gate whose zone was never stored (0) is not a fight: every such gate would otherwise share one key.
+inline auto fightKey(const std::uint8_t kind, const std::uint16_t zone, const std::uint32_t target) -> std::uint32_t
+{
+    if (zone == 0)
+    {
+        return 0;
+    }
+    return (static_cast<std::uint32_t>(kind) << 28) ^ (static_cast<std::uint32_t>(zone) << 16) ^ (target * 0x9E3779B1u);
+}
+
+// A party the server marked formed-by-trusts is this character plus trusts. The gate and the party wait
+// treat that as solo. Switch off: any party is a party.
+inline auto partyCountsAsSolo(const bool trustsOn, const bool inParty, const bool formedByTrusts) -> bool
+{
+    if (!inParty)
+    {
+        return true;
+    }
+    return trustsOn && formedByTrusts;
+}
+
+// Inside the group slack and not under a real entry level. The level ladder and the camp-leave use the same test.
+inline auto withinGroupSlack(const GateKind kind, const int level, const int entry, const int need) -> bool
+{
+    return !belowEntry(level, entry) && level + groupSlack(kind) >= need;
+}
+
+// Skip levelling only when another bot is already on this fight. A lone bot levels. Artifact gates do not call this.
+inline auto groupSkipsLevel(const bool fixOn, const bool fight, const bool withinSlack, const int peers) -> bool
+{
+    return fixOn && fight && withinSlack && peers > 0;
+}
+
+// QUEST_GROUPS_FIX group. `fight` is fightKey. Rows under an entry level are left out. Size and slack are groupCanTake.
+// Nation is not compared. The caller marks a stuck bot free even while it is still on the retry trip.
+inline auto pickStuck(const GateRow& self, const std::vector<GateRow>& rows, const GateKind kind, const int need, const std::size_t cap) -> std::vector<std::uint32_t>
+{
+    if (self.fight == 0 || belowEntry(self.level, self.entry) || self.level + groupSlack(kind) < need)
+    {
+        return {};
+    }
+    std::vector<GateRow> same;
+    for (const auto& row : rows)
+    {
+        if (!row.free || row.fight != self.fight || belowEntry(row.level, row.entry) || row.level + groupSlack(kind) < need)
+        {
+            continue;
+        }
+        same.push_back(row);
+    }
+    std::ranges::sort(same, [](const GateRow& a, const GateRow& b) { return a.id < b.id; });
+    if (same.empty() || same.front().id != self.id)
+    {
+        return {};
+    }
+    if (same.size() > cap)
+    {
+        same.resize(cap);
+    }
+    int minLevel = 99;
+    for (const auto& row : same)
+    {
+        minLevel = std::min(minLevel, row.level);
+    }
+    if (!groupCanTake(kind, static_cast<int>(same.size()), minLevel, need))
+    {
+        return {};
+    }
+    std::vector<std::uint32_t> ids;
+    for (const auto& row : same)
+    {
+        if (row.id != self.id)
+        {
+            ids.push_back(row.id);
+        }
+    }
+    return ids;
+}
+
+// Seats still open in a party that is already on this fight. No lowest-id test: the caller is that party's leader.
+inline auto pickFill(const GateRow& self, const std::vector<GateRow>& rows, const GateKind kind, const int need, const std::size_t seats) -> std::vector<std::uint32_t>
+{
+    if (seats == 0 || self.fight == 0)
+    {
+        return {};
+    }
+    std::vector<GateRow> same;
+    for (const auto& row : rows)
+    {
+        if (!row.free || row.id == self.id || row.fight != self.fight || belowEntry(row.level, row.entry) || row.level + groupSlack(kind) < need)
+        {
+            continue;
+        }
+        same.push_back(row);
+    }
+    std::ranges::sort(same, [](const GateRow& a, const GateRow& b) { return a.id < b.id; });
+    if (same.size() > seats)
+    {
+        same.resize(seats);
+    }
+    std::vector<std::uint32_t> ids;
+    for (const auto& row : same)
+    {
+        ids.push_back(row.id);
+    }
+    return ids;
+}
+
+enum class GroupEnd : std::uint8_t
+{
+    None = 0,
+    Won,
+    Lost,
+    GaveUp,
+};
+
+inline auto groupEndWord(const GroupEnd end) -> const char*
+{
+    switch (end)
+    {
+        case GroupEnd::Won:
+            return "won";
+        case GroupEnd::Lost:
+            return "lost";
+        case GroupEnd::GaveUp:
+            return "gave up";
+        default:
+            return "open";
+    }
+}
+
 // ---- (3b) notorious monsters: level, not con (owner rule, Dec 8) ----
 
 // Any NM (a mission or quest boss included) checks Incredibly Tough even for a party of the right level, so whether a bot
@@ -291,10 +454,10 @@ inline auto bossSlack(const int size, const bool healer) -> int
     return size >= 3 && healer ? 5 : 3;
 }
 
-inline auto bossFightRefused(const bool safe, const bool runner, const bool ordered, const int size, const bool healer, const int minLevel,
+inline auto bossFightRefused(const bool runner, const bool ordered, const int size, const bool healer, const int minLevel,
                              const int intended) -> bool
 {
-    return safe && !runner && !ordered && minLevel + bossSlack(size, healer) < intended;
+    return !runner && !ordered && minLevel + bossSlack(size, healer) < intended;
 }
 
 // ---- (4) Area steps ----
@@ -304,6 +467,18 @@ inline auto bossFightRefused(const bool safe, const bool runner, const bool orde
 // (x -133.5..-132.7, z 132.6..133.8: 0.8 x 1.2 yalms), so event 10 never started.
 inline constexpr float kAreaStand = 0.35f;
 inline constexpr float kAreaStep  = 0.2f;
+
+// GEYSER_STEP_FIX. The step is entered from a point kAreaBack north of the area, moved onto the mesh when it is within
+// kAreaSnap of it (the geyser's is in rock, 4.49 away: past the 4 yalms goTo has to come to). From kAreaWalk of the area's
+// point the bot walks to that point itself: guardWalk would swap it for a ring slot 1.5 or more from the unnamed NPC on the geyser.
+inline constexpr float kAreaBack = 12.0f;
+inline constexpr float kAreaSnap = 5.0f;
+inline constexpr float kAreaWalk = 16.0f;
+
+inline constexpr auto areaWalksIn(const bool fix, const bool inZone, const float away) -> bool
+{
+    return fix && inZone && away <= kAreaWalk;
+}
 
 // A cuboid trigger area's flat test (zone.cpp CheckTriggerAreas -> isPointInside), for the tests.
 inline auto insideBox(const float x, const float z, const float x0, const float z0, const float x1, const float z1) -> bool
@@ -315,15 +490,14 @@ inline auto insideBox(const float x, const float z, const float x0, const float 
 
 // A subjob, job or limit-break runner's farm mob is exempt from the tough-pick check (scriptedFight: tripRunner), and
 // the subjob farm takes "any living drop" (farmSpotPrefer) with no con check: a THF18 farmed its subjob item from a
-// lv23-26 Ghoul in Outer Horutoto. With SAFE_SOLO_PICKS an unpartied runner does not take a Very Tough or worse mob.
+// lv23-26 Ghoul in Outer Horutoto. An unpartied runner does not take a Very Tough or worse mob.
 // `con` is CheckMob's EMobDifficulty (EvenMatch 4, Tough 5, VeryTough 6, IncrediblyTough 7).
-// RUNNER_FARM_EVEN_ONLY (evenOnly): an unpartied runner also refuses Tough and worse. Off: Tough is kept.
-// allowTough (SUBJOB_LEVEL_FIRST at SUBJOB_SOLO_LEVEL): Tough is kept even when evenOnly is on. Very Tough and
-// worse stay on the old rule. It does not refuse a mob that rule already kept.
+// An unpartied runner refuses Tough and worse. allowTough (SUBJOB_LEVEL_FIRST at SUBJOB_SOLO_LEVEL)
+// keeps Tough. Very Tough and worse stay refused. A party is never refused.
 inline constexpr std::uint8_t kEvenMatch = 4;
 inline constexpr std::uint8_t kTough     = 5;
 inline constexpr std::uint8_t kVeryTough = 6;
-inline auto runnerFarmRefused(const bool safe, const bool party, const std::uint8_t con, const bool evenOnly = false, const bool allowTough = false) -> bool
+inline auto runnerFarmRefused(const bool party, const std::uint8_t con, const bool allowTough = false) -> bool
 {
     if (party)
     {
@@ -333,22 +507,22 @@ inline auto runnerFarmRefused(const bool safe, const bool party, const std::uint
     {
         return false;
     }
-    if (evenOnly && con >= kTough)
+    if (con >= kTough)
     {
         return true;
     }
-    return safe && con >= kVeryTough;
+    return con >= kVeryTough;
 }
 
 // Activity::Farm's pick window for a subjob runner. Not a subjob trip: the old window (always kept).
 // Otherwise the mob stays in the window only when runnerFarmRefused would keep it.
-inline auto subjobFarmWindowKeeps(const bool subjob, const bool safe, const bool party, const std::uint8_t con, const bool evenOnly = false, const bool allowTough = false) -> bool
+inline auto subjobFarmWindowKeeps(const bool subjob, const bool party, const std::uint8_t con, const bool allowTough = false) -> bool
 {
     if (!subjob)
     {
         return true;
     }
-    return !runnerFarmRefused(safe, party, con, evenOnly, allowTough);
+    return !runnerFarmRefused(party, con, allowTough);
 }
 
 // farmSpotPrefer's candidates. Rank is the old one (preferred zone and up, then here, then any up, then a down spawn
@@ -417,8 +591,8 @@ inline auto farmSpotIndex(const std::vector<FarmCandidate>& rows, const bool eve
     return best;
 }
 
-// ERRAND_DEATH_LEVEL_GATE: after the death guard fires, the step stays held until the bot's main level is above
-// levelThen, or the bot is in a party. Off is the caller's 2 h clock, not this function.
+// After the death guard fires, a solo hold stays until the bot's main level is above
+// levelThen, or the bot is in a party. In a party the caller keeps the 2 h clock.
 // waitLevel false: a limit-break step, or a bot already at its level cap. That wait is for a party only.
 // armedMs: when the gate started. Every gate lifts 24 h later, party and level aside. armedMs 0: no wall.
 inline constexpr std::int64_t kLevelGateMaxMs = 24LL * 60 * 60 * 1000;
@@ -459,10 +633,10 @@ inline constexpr int          kDeathLimit      = 3;
 inline constexpr std::int64_t kDeathWindowMs   = 60LL * 60 * 1000;
 inline constexpr std::int64_t kDeathBackoffMs  = 2LL * 60 * 60 * 1000;
 
-// Solo with the level gate: the 24 h wall. In a party, or with the gate off: the old 2 h backoff.
-inline auto errandBackoffMs(const bool levelGate, const bool inParty) -> std::int64_t
+// Solo: the 24 h wall. In a party: the 2 h backoff.
+inline auto errandBackoffMs(const bool inParty) -> std::int64_t
 {
-    if (levelGate && !inParty)
+    if (!inParty)
     {
         return kLevelGateMaxMs;
     }

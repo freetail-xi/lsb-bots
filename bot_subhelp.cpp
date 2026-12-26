@@ -8,6 +8,7 @@
 #include "bots.h"
 
 #include "bot_route.h"
+#include "bot_solo_prey.h"
 #include "bot_subhelp.h"
 #include "bot_subjob.h"
 
@@ -19,6 +20,7 @@
 #include "map/entities/mob_entity.h"
 #include "map/item_container.h"
 #include "map/items/item.h"
+#include "map/items/transactions/item_claim.h"
 #include "map/lua/luautils.h"
 #include "map/notoriety_container.h"
 #include "map/packets/c2s/0x041_trophy_entry.h"
@@ -98,6 +100,17 @@ struct Job
     bool                stop{};
     std::set<uint32>    told{};
     subhelp::GiveUp     why{ subhelp::GiveUp::None };
+    uint16              family{};
+    timer::time_point   liveLooked{};
+    uint32              liveId{};
+    position_t          livePos{};
+    bool                liveAny{};
+    bool                liveFree{};
+    int                 kills{};
+    int                 items{};
+    int                 warps{};
+    std::int64_t        farmMs{};   // SUBHELP_FIX: in the farm zone with the spawn up (subhelp::farmStep)
+    timer::time_point   farmSeen{}; // the last farmStep sample
 };
 
 std::unordered_map<uint32, Need>      gNeed;
@@ -105,6 +118,16 @@ std::unordered_map<uint32, uint32>    gNeedy; // needy char -> helper char
 std::unordered_map<uint32, uint32>    gYes;   // needy char -> real player who said yes
 std::unordered_map<uint16, ZoneShout> gZoneShout;
 std::unordered_map<uint32, Job>       gJobs;
+
+struct RetakeBlock
+{
+    uint32            helper{};
+    uint16            item{};
+    uint16            zone{};
+    timer::time_point at{};
+};
+
+std::vector<RetakeBlock> gRetake;
 
 constexpr auto kWarpGap   = std::chrono::seconds(10);
 constexpr auto kInviteGap = std::chrono::seconds(5);
@@ -395,6 +418,158 @@ auto playerHolds(CCharEntity* PChar, CMobEntity* PMob) -> bool
     return !isPoolChar(owner);
 }
 
+void rememberMob(Job& job, CMobEntity* PMob)
+{
+    if (PMob == nullptr)
+    {
+        return;
+    }
+    job.facts = factsOf(PMob);
+    if (PMob->m_Family != 0)
+    {
+        job.family = PMob->m_Family;
+    }
+}
+
+auto dropsItem(const CMobEntity* PMob, const uint16 item) -> bool
+{
+    if (PMob == nullptr || item == 0)
+    {
+        return false;
+    }
+    const auto* drops = PMob->dropList();
+    if (drops == nullptr)
+    {
+        return false;
+    }
+    const auto hit = [&](const DropItem_t& row)
+    {
+        return row.ItemID == item && row.DropRate != 0 && (row.DropType == DROP_NORMAL || row.DropType == DROP_GROUPED);
+    };
+    for (const auto& row : drops->Items)
+    {
+        if (hit(row))
+        {
+            return true;
+        }
+    }
+    for (const auto& group : drops->Groups)
+    {
+        if (group.GroupRate == 0)
+        {
+            continue;
+        }
+        for (const auto& row : group.Items)
+        {
+            if (hit(row))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct LivePick
+{
+    bool       any{};
+    bool       free{};
+    uint32     id{};
+    position_t pos{};
+};
+
+// Nearest spawned mob of this family that drops the item. Claimed mobs count as up, and are not a new target.
+auto nearestLive(CCharEntity* PChar, const uint16 item, const uint16 family, const xi::ZoneId zone) -> LivePick
+{
+    LivePick out;
+    if (PChar == nullptr || item == 0 || family == 0)
+    {
+        return out;
+    }
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return out;
+    }
+    auto best = 0.0f;
+    auto have = false;
+    snapshotMobs(PZone, [&](CMobEntity* PMob)
+                 {
+                     if (PMob == nullptr || PMob->m_Family != family || PMob->PMaster != nullptr)
+                     {
+                         return;
+                     }
+                     const auto kind = PMob->m_Type;
+                     if ((kind & (xi::MobType::Event | xi::MobType::Fished | xi::MobType::Battlefield)) != xi::MobType::Normal)
+                     {
+                         return;
+                     }
+                     if (PMob->loc.zone == nullptr || PMob->getZone() != zone)
+                     {
+                         return;
+                     }
+                     if (PMob->PAI == nullptr || PMob->isDead() || !PMob->PAI->IsSpawned())
+                     {
+                         return;
+                     }
+                     if (!dropsItem(PMob, item))
+                     {
+                         return;
+                     }
+                     out.any = true;
+                     if (playerHolds(PChar, PMob))
+                     {
+                         return;
+                     }
+                     const auto dx = PMob->loc.p.x - PChar->loc.p.x;
+                     const auto dz = PMob->loc.p.z - PChar->loc.p.z;
+                     const auto d2 = dx * dx + dz * dz;
+                     if (have && d2 >= best)
+                     {
+                         return;
+                     }
+                     have     = true;
+                     best     = d2;
+                     out.free = true;
+                     out.id   = PMob->id;
+                     out.pos  = PMob->loc.p;
+                 });
+    return out;
+}
+
+void noteRetake(const uint32 helper, const uint16 item, const uint16 zone, const timer::time_point now)
+{
+    std::erase_if(gRetake, [&](const RetakeBlock& row)
+                  {
+                      return row.helper == helper && row.item == item && row.zone == zone;
+                  });
+    RetakeBlock row;
+    row.helper = helper;
+    row.item   = item;
+    row.zone   = zone;
+    row.at     = now;
+    gRetake.push_back(row);
+}
+
+auto retakeOn(const uint32 helper, const uint16 item, const uint16 zone, const timer::time_point now, const bool playerAsked) -> bool
+{
+    std::erase_if(gRetake, [&](const RetakeBlock& row)
+                  {
+                      const auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(now - row.at).count();
+                      return !subhelp::retakeBlocked(elapsed, true, false);
+                  });
+    for (const auto& row : gRetake)
+    {
+        if (row.helper != helper || row.item != item || row.zone != zone)
+        {
+            continue;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::minutes>(now - row.at).count();
+        return subhelp::retakeBlocked(elapsed, true, playerAsked);
+    }
+    return false;
+}
+
 void yieldBot(Bot& bot, const uint16 item)
 {
     bot.subjobHelp  = false;
@@ -410,6 +585,32 @@ void yieldBot(Bot& bot, const uint16 item)
     gYes.erase(bot.charId);
 }
 
+// SUBHELP_FIX: the farm-grant rule (bot_ai.cpp grantFarmItem) for a needy bot whose helper's job dropped nothing.
+// Only with grants effectively on (unblockGrantsOn). One of the item, logged "review later". True: the bot holds it now.
+auto grantNeedy(Bot& bot, CCharEntity* PChar, const uint16 item, const std::string& label, const char* why) -> bool
+{
+    if (!unblockGrantsOn() || PChar == nullptr || item == 0)
+    {
+        return false;
+    }
+    if (!holding(PChar, item))
+    {
+        auto       claim = ItemClaimTransaction::start(PChar);
+        const auto given = claim != nullptr ? claim->give(xi::Container::Inventory, item, 1, Silence::Yes) : std::nullopt;
+        if (!given.has_value() || !claim->commit())
+        {
+            ShowInfoFmt("bots: {} grant of {} failed (unblock: subhelp {}; bag full?)", bot.name, label, why);
+            return false;
+        }
+        soloprey::census().addGrant();
+        ShowInfoFmt("{}", soloprey::grantText(bot.name, fmt::format("{} x1", label), fmt::format("subhelp {}", why)));
+    }
+    bot.subjobHelp  = false;
+    bot.subhelpHand = false;
+    bot.focusTarget = 0;
+    return true;
+}
+
 void endJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helperId, const subhelp::GiveUp why, const bool yieldMembers)
 {
     const auto it = gJobs.find(helperId);
@@ -419,10 +620,31 @@ void endJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helper
     }
     const auto job = it->second;
     gJobs.erase(it);
+    if (planArbiterA())
+    {
+        endOwnedWalk(helperId, arbiter::PlanKind::Subhelp);
+        for (const auto id : job.needy)
+        {
+            endOwnedWalk(id, arbiter::PlanKind::Subhelp);
+        }
+    }
     const auto* text = subhelp::giveUpText(why);
     if (why != subhelp::GiveUp::None && text[0] != '\0')
     {
         ShowInfoFmt("bots: {} gives up: {}", job.helperName, text);
+    }
+    const auto* ended = text;
+    if (why == subhelp::GiveUp::None || ended[0] == '\0')
+    {
+        ended = "done";
+    }
+    const auto mins = std::chrono::duration_cast<std::chrono::minutes>(timer::now() - job.started).count();
+    ShowInfoFmt("bots: {} subhelp job ended ({}): {} kills, {} items, {} warps, {} min", job.helperName, ended, job.kills, job.items, job.warps, mins);
+    const bool dryEnd = why == subhelp::GiveUp::NoItems || why == subhelp::GiveUp::LowYield;
+    if (why == subhelp::GiveUp::NoKill || why == subhelp::GiveUp::TwoHours || why == subhelp::GiveUp::NoJoin || why == subhelp::GiveUp::NoSource || why == subhelp::GiveUp::Left ||
+        dryEnd)
+    {
+        noteRetake(helperId, job.item, job.farmZone, timer::now());
     }
     for (const auto id : job.needy)
     {
@@ -440,6 +662,11 @@ void endJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helper
         if (!withReal && PChar != nullptr && PChar->PParty != nullptr)
         {
             leaveParty(*bot, packets);
+        }
+        // SUBHELP_FIX: a dry job's needy bots get the item by the farm-grant rule (unblock grants on, review later).
+        if (dryEnd && !withReal && grantNeedy(*bot, PChar, job.item, job.label, subhelp::giveUpText(why)))
+        {
+            continue;
         }
         if (yieldMembers && !withReal)
         {
@@ -463,7 +690,7 @@ void endJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helper
     }
 }
 
-auto warpTo(Bot& bot, CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* why) -> bool
+auto warpTo(Bot& bot, CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos, const char* why, const char* reason = nullptr) -> bool
 {
     if (deadChar(PChar) || charZoning(PChar))
     {
@@ -491,7 +718,14 @@ auto warpTo(Bot& bot, CCharEntity* PChar, const xi::ZoneId zone, const position_
         return false;
     }
     const auto name = zoneName(zone);
-    ShowInfoFmt("bots: {} warped to {} (unblock: {})", bot.name, name, why);
+    if (reason != nullptr && reason[0] != '\0')
+    {
+        ShowInfoFmt("bots: {} warped to {} (unblock: {}): {}", bot.name, name, why, reason);
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} warped to {} (unblock: {})", bot.name, name, why);
+    }
     return true;
 }
 
@@ -532,10 +766,7 @@ void refreshSpot(Job& job, CCharEntity* PChar, const timer::time_point now)
     }
     job.looked = now;
     auto* mob = mobEntity(job.mobId);
-    if (mob != nullptr)
-    {
-        job.facts = factsOf(mob);
-    }
+    rememberMob(job, mob);
     const bool engaged  = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
     const bool alive    = mobAlive(job.mobId);
     const bool reserved = playerHolds(PChar, mob);
@@ -551,17 +782,14 @@ void refreshSpot(Job& job, CCharEntity* PChar, const timer::time_point now)
     }
     if (spot->mobId != job.mobId)
     {
-        job.mobUp     = false;
+        // The caller already sampled the previous id. Clearing mobUp here would drop that kill.
         job.walkSince = {};
     }
     job.zone     = spot->zone;
     job.pos      = spot->pos;
     job.mobId    = spot->mobId;
     job.haveSpot = true;
-    if (auto* next = mobEntity(job.mobId); next != nullptr)
-    {
-        job.facts = factsOf(next);
-    }
+    rememberMob(job, mobEntity(job.mobId));
 }
 
 void runJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helperId, const timer::time_point now)
@@ -636,6 +864,7 @@ void runJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helper
             }
         }
     }
+    job.items += static_cast<int>(got.size());
     for (const auto id : got)
     {
         if (auto* bot = findBot(online, id); bot != nullptr)
@@ -675,22 +904,49 @@ void runJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helper
         job.logged = static_cast<int>(job.needy.size());
     }
 
+    // Sample the id we have before refreshSpot can replace it. One kill per transition, then the new id is watched as it is.
+    auto track = subhelp::MobTrack{ job.mobId, job.mobUp, job.kills, false };
+    track      = subhelp::sampleMob(track, mobAlive(job.mobId));
     refreshSpot(job, PHelper, now);
+    if (job.mobId != track.id)
+    {
+        track = subhelp::replaceMob(track, job.mobId, mobAlive(job.mobId));
+    }
+    job.kills = track.kills;
+    job.mobUp = track.up;
     const auto hour     = static_cast<int>(luautils::VanadielHour());
     const bool waiting  = !subhelp::spawnUp(job.item, job.facts, hour);
     const bool reserved = playerHolds(PHelper, mobEntity(job.mobId));
     const bool aliveNow = mobAlive(job.mobId);
     const bool up       = aliveNow && !waiting && !reserved;
     const bool dead     = deadChar(PHelper);
-    // A mob that is only alive, or a dead helper, does not restart the 30 min clock. A kill or a closed spawn window does.
-    if (subhelp::resetIdle(job.mobUp, aliveNow, waiting))
+    auto       walkSec  = std::int64_t{ 0 };
+    if (job.walkSince != timer::time_point{})
+    {
+        walkSec = std::chrono::duration_cast<std::chrono::seconds>(now - job.walkSince).count();
+    }
+    const bool justDied  = track.killed;
+    const bool cacheDead = job.liveFree && !mobAlive(job.liveId);
+    const bool lookDue   = job.liveLooked == timer::time_point{} || now >= job.liveLooked + kLookGap || cacheDead || justDied;
+    const bool needLive  = job.haveSpot && PHelper != nullptr && (!aliveNow || reserved || subhelp::walkStuck(walkSec));
+    if (needLive && lookDue)
+    {
+        const auto live = nearestLive(PHelper, job.item, job.family, job.zone);
+        job.liveLooked  = now;
+        job.liveAny     = live.any;
+        job.liveFree    = live.free;
+        job.liveId      = live.id;
+        job.livePos     = live.pos;
+    }
+    const bool respawnPending = job.haveSpot && !aliveNow && !job.liveAny && !waiting;
+    // The kill was sampled before the id changed. That transition restarts the clock, as does a window or a pending respawn.
+    if (subhelp::idleFrom(justDied, waiting, respawnPending))
     {
         job.idleSince = now;
     }
-    job.mobUp = aliveNow;
     const auto jobMin  = std::chrono::duration_cast<std::chrono::minutes>(now - job.started).count();
     const auto idleMin = std::chrono::duration_cast<std::chrono::minutes>(now - job.idleSince).count();
-    const auto clock   = subhelp::clockOf(jobMin, idleMin, waiting);
+    const auto clock   = subhelp::clockOf(jobMin, idleMin, waiting, respawnPending);
     if (clock == subhelp::Clock::TwoHours)
     {
         endJob(online, packets, helperId, subhelp::GiveUp::TwoHours, true);
@@ -706,20 +962,61 @@ void runJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helper
         endJob(online, packets, helperId, subhelp::GiveUp::NoJoin, true);
         return;
     }
+    // SUBHELP_FIX: a job that drops nothing ends (20 farm min no item, 30 farm min under 1 item per 10 kills). Farm minutes
+    // run from the first arrival in the farm zone and pause while the spawn window is closed or a respawn is pending.
+    {
+        const bool inFarm  = job.haveSpot && PHelper != nullptr && PHelper->loc.zone != nullptr && PHelper->getZone() == job.zone;
+        const auto deltaMs = job.farmSeen == timer::time_point{} ? std::int64_t{ 0 } : std::chrono::duration_cast<std::chrono::milliseconds>(now - job.farmSeen).count();
+        job.farmMs         = subhelp::farmStep(job.farmMs, deltaMs, inFarm, waiting, respawnPending);
+        job.farmSeen       = now;
+    }
+    if (const auto dry = subhelp::yieldEnd(subhelpFixOn(), job.farmMs / 60'000, job.kills, job.items); dry != subhelp::GiveUp::None)
+    {
+        endJob(online, packets, helperId, dry, true);
+        return;
+    }
 
     const bool inZone  = PHelper != nullptr && PHelper->loc.zone != nullptr && PHelper->getZone() == job.zone;
-    const bool close   = inZone && closeTo(PHelper->loc.p, job.pos);
     const bool engaged = PHelper != nullptr && PHelper->PAI != nullptr && PHelper->PAI->IsEngaged();
     const bool inPool  = poolHolds(PHelper, job.item);
-    auto       walkSec = std::int64_t{ 0 };
-    if (job.walkSince != timer::time_point{})
+    // A dead spawn is not "close". The walk clock has to reach the stuck time, so a live drop can be picked.
+    const bool close = inZone && closeTo(PHelper->loc.p, job.pos) && (aliveNow || inPool);
+    const auto how   = subhelp::approachOf(inZone, close, engaged, inPool, subhelp::walkStuck(walkSec), job.liveFree);
+    bool       tookLive = false;
+    if (how == subhelp::Approach::Retarget && job.liveFree)
     {
-        walkSec = std::chrono::duration_cast<std::chrono::seconds>(now - job.walkSince).count();
+        const bool cachedAlive = mobAlive(job.liveId);
+        const bool held        = playerHolds(PHelper, mobEntity(job.liveId));
+        if (subhelp::cachedMob(cachedAlive, held) == subhelp::CachedMob::Commit)
+        {
+            tookLive  = true;
+            track     = subhelp::sampleMob(track, mobAlive(job.mobId));
+            track     = subhelp::replaceMob(track, job.liveId, true);
+            job.kills = track.kills;
+            job.mobUp = track.up;
+            if (track.killed)
+            {
+                job.idleSince = now;
+            }
+            job.mobId     = job.liveId;
+            job.pos       = job.livePos;
+            job.haveSpot  = true;
+            job.walkSince = now;
+            rememberMob(job, mobEntity(job.mobId));
+            if (!dead && PHelper != nullptr && !charZoning(PHelper))
+            {
+                moveToward(PHelper, job.pos, 3.0f, now);
+            }
+        }
+        else
+        {
+            job.liveFree   = false;
+            job.liveLooked = {};
+        }
     }
-    const auto how = subhelp::approachOf(inZone, close, engaged, inPool, subhelp::walkStuck(walkSec));
-    if (how == subhelp::Approach::Walk && !reserved)
+    if (!tookLive && (how == subhelp::Approach::Walk || how == subhelp::Approach::Wait || how == subhelp::Approach::Retarget) && !reserved)
     {
-        if (job.walkSince == timer::time_point{})
+        if (how == subhelp::Approach::Walk && job.walkSince == timer::time_point{})
         {
             job.walkSince = now;
         }
@@ -728,13 +1025,16 @@ void runJob(std::vector<Bot>& online, PacketSystem& packets, const uint32 helper
             moveToward(PHelper, job.pos, 3.0f, now);
         }
     }
-    else
+    else if (!tookLive)
     {
         job.walkSince = {};
         if (how == subhelp::Approach::Warp && !dead && !reserved && PHelper != nullptr && !charZoning(PHelper) && job.haveSpot && now >= job.nextWarp)
         {
             job.nextWarp = now + kWarpGap;
-            warpTo(*helper, PHelper, job.zone, job.pos, "subhelp");
+            if (warpTo(*helper, PHelper, job.zone, job.pos, "subhelp", subhelp::warpWhy(false)))
+            {
+                ++job.warps;
+            }
         }
     }
 
@@ -834,13 +1134,13 @@ void takeGroup(std::vector<Bot>& online, PacketSystem& packets, const uint16 ite
         const auto existing = gJobs.find(wantHelper);
         if (existing != gJobs.end())
         {
-            if (!existing->second.stop && existing->second.item == item && existing->second.farmZone == zone &&
+            if (!huntHelpActive(wantHelper) && !existing->second.stop && existing->second.item == item && existing->second.farmZone == zone &&
                 existing->second.needy.size() < static_cast<std::size_t>(subhelp::kBatchCap))
             {
                 helperId = wantHelper;
             }
         }
-        else if (gChars.contains(wantHelper) && gReady.contains(wantHelper) && !gHome.contains(wantHelper))
+        else if (!huntHelpActive(wantHelper) && gChars.contains(wantHelper) && gReady.contains(wantHelper) && !gHome.contains(wantHelper))
         {
             helperId = wantHelper;
         }
@@ -849,7 +1149,7 @@ void takeGroup(std::vector<Bot>& online, PacketSystem& packets, const uint16 ite
     {
         for (const auto& [id, job] : gJobs)
         {
-            if (job.stop || job.item != item || job.farmZone != zone)
+            if (huntHelpActive(id) || job.stop || job.item != item || job.farmZone != zone)
             {
                 continue;
             }
@@ -876,7 +1176,7 @@ void takeGroup(std::vector<Bot>& online, PacketSystem& packets, const uint16 ite
             subhelp::Choice choice;
             choice.id        = id;
             choice.name      = bot->name;
-            choice.free      = !gJobs.contains(id) && !gHome.contains(id) && (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2);
+            choice.free      = !huntHelpActive(id) && !gJobs.contains(id) && !gHome.contains(id) && (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2) && !retakeOn(id, item, zone, now, false);
             choice.ready     = gReady.contains(id);
             choice.realParty = realParty(PChar);
             choice.dead      = deadChar(PChar);
@@ -897,6 +1197,11 @@ void takeGroup(std::vector<Bot>& online, PacketSystem& packets, const uint16 ite
         return;
     }
 
+    if (!gJobs.contains(helperId) && retakeOn(helperId, item, zone, now, false))
+    {
+        markFailed(ids);
+        return;
+    }
     auto& job = gJobs[helperId];
     if (job.helperName.empty())
     {
@@ -918,7 +1223,7 @@ void takeGroup(std::vector<Bot>& online, PacketSystem& packets, const uint16 ite
         job.pos      = spot->pos;
         job.mobId    = spot->mobId;
         job.haveSpot = true;
-        job.facts    = factsOf(mobEntity(job.mobId));
+        rememberMob(job, mobEntity(job.mobId));
     }
     for (const auto id : ids)
     {
@@ -926,7 +1231,7 @@ void takeGroup(std::vector<Bot>& online, PacketSystem& packets, const uint16 ite
         {
             break;
         }
-        if (std::ranges::find(job.needy, id) != job.needy.end())
+        if (std::ranges::find(job.needy, id) != job.needy.end() || huntHelpActive(id))
         {
             continue;
         }
@@ -1066,7 +1371,7 @@ void assignDue(std::vector<Bot>& online, PacketSystem& packets, const timer::tim
             subhelp::Seat   seat;
             seat.id    = id;
             seat.name  = bot->name;
-            seat.free  = !gHome.contains(id) && (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2) && !realParty(PChar) && !deadChar(PChar);
+            seat.free  = !gHome.contains(id) && !kazhamRideBusy(id) && (PChar == nullptr || PChar->PParty == nullptr || PChar->PParty->members.size() < 2) && !realParty(PChar) && !deadChar(PChar) && !retakeOn(id, key.first, key.second, now, false);
             seat.ready = gReady.contains(id);
             seats.push_back(std::move(seat));
         }
@@ -1230,6 +1535,17 @@ auto subhelpOnJob(const uint32 charId) -> bool
     return true;
 }
 
+// SMALLFIX: the live job's start stamp (ms), 0 with no live job. The idle line restarts its state minutes on a change.
+auto subhelpJobKey(const uint32 charId) -> std::int64_t
+{
+    if (!subhelpOnJob(charId))
+    {
+        return 0;
+    }
+    const auto& job = gJobs.find(charId)->second;
+    return std::max<std::int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(job.started.time_since_epoch()).count());
+}
+
 auto subhelpLoginPlace(const std::vector<Bot>& online) -> std::optional<Place>
 {
     if (!zoneLocal(xi::ZoneId::LowerJeuno) || zoneutils::GetZone(xi::ZoneId::LowerJeuno) == nullptr)
@@ -1356,6 +1672,7 @@ void subhelpMaintain(std::vector<Bot>& online, PacketSystem& packets, const time
         gHome.clear();
         gNeedy.clear();
         gLeaveNext.clear();
+        gRetake.clear();
         return;
     }
     for (auto it = gZoneShout.begin(); it != gZoneShout.end();)
@@ -1457,7 +1774,7 @@ void subhelpForget(const uint32 charId)
 
 void subhelpOpenWindow(const uint32 charId, const uint16 item, const uint16 farmZone, const uint16 shoutZone, const timer::time_point until)
 {
-    if (gNeedy.contains(charId) || item == 0)
+    if (gNeedy.contains(charId) || item == 0 || huntHelpActive(charId))
     {
         return;
     }
@@ -1512,7 +1829,23 @@ auto subhelpWindowOpen(const uint32 charId) -> bool
 
 auto subhelpTaken(const uint32 charId) -> bool
 {
-    return gNeedy.contains(charId);
+    // KAZHAM_RIDE: a bot on that trip is taken the same way. No recruiter, seeder, or call for help asks it.
+    return gNeedy.contains(charId) || kazhamRideBusy(charId);
+}
+
+// A party with a subjob helper on a live job in it (the helper's own farm party). A needy bot alone does not count:
+// it may sit in some other bot party.
+auto subhelpParty(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || !subjobHelpersOn())
+    {
+        return false;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return subhelpOnJob(PChar->id);
+    }
+    return std::ranges::any_of(PChar->PParty->members, [](const CBattleEntity* PMember) { return PMember != nullptr && subhelpOnJob(PMember->id); });
 }
 
 auto subhelpFailed(const uint32 charId) -> bool

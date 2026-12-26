@@ -620,7 +620,7 @@ auto canVisit(const CCharEntity* PChar, const xi::ZoneId home, const Town& town)
     {
         return true;
     }
-    if (moveShipsOn() && pass && !elshimoHome && elshimoDest)
+    if (moveShipsOn() && pass && !elshimoHome && elshimoDest && !seaRefused(PChar, from, town.zone, "citizen"))
     {
         return true;
     }

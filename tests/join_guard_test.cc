@@ -247,6 +247,67 @@ int main()
               "a second asker this tick is held; the first and a repeat are not");
     }
 
+    // PARTY_ZONE_INVITE_FIX: Rhuuna '361' and Werg '456'. The leader left its zone with its party pointer still set, the
+    // invitee thought before the leader's zone-in in the same bot tick, and the accept came back at the next IPC pump.
+    {
+        check(inviterOffMap(true, true, true, false), "bot leader mid zone change, not found: off map");
+        check(!inviterOffMap(false, true, true, false), "switch off: never off map");
+        check(!inviterOffMap(true, false, true, false), "a real player's invite is never held");
+        check(!inviterOffMap(true, true, true, true), "still on a zone list: the accept is handled at once");
+        check(!inviterOffMap(true, true, false, false), "zoned in again, old targid: not held");
+
+        const JoinSide left{ .inParty = true, .gap = true, .offMap = true };
+        const auto     c = joinGuard(clear, true, left, 0);
+        check(c.step == JoinGuard::Wait && c.inviterSide && c.why == JoinWhy::Zoning, "leader off map with a party: held");
+        check(joinGuard(clear, true, left, kJoinWaitMs).step == JoinGuard::Skip, "leader off map: declined after the wait");
+        check(joinGuard(clear, true, JoinSide{ .inParty = true, .gap = true }, 0).step == JoinGuard::Accept, "not off map: accepted as before");
+        check(joinGuard(inParty, true, left, 0).step == JoinGuard::Skip, "own party still first");
+
+        // The server's side of it, in the order of the log: bot tick (invitee, then the leader's zone-in), IPC pump, zone tick.
+        const auto run = [&](const bool fixOn, const bool bot, int& duplicates, int& joinTick)
+        {
+            const bool onList = false; // the zone tick took the leader off its zone list
+            bool pointer = true;  // the old character's party pointer
+            bool loaded  = false; // the new character is in
+            bool pending = true;
+            bool held    = false;
+            duplicates   = 0;
+            joinTick     = -1;
+            for (int tick = 0; tick < 5; ++tick)
+            {
+                bool message = false;
+                if (pending)
+                {
+                    const JoinSide leader{ .inParty = pointer, .row = !pointer, .gap = !pointer || !loaded,
+                                           .offMap = inviterOffMap(fixOn, bot, !loaded, onList) };
+                    const auto g = joinGuard(clear, true, leader, tick * 400, held);
+                    held         = held || g.step == JoinGuard::Wait;
+                    message      = g.step == JoinGuard::Accept; // never found by the invite's old targid: always the world server
+                    pending      = !message;
+                }
+                if (!loaded)
+                {
+                    loaded  = true;
+                    pointer = false;
+                }
+                if (message)
+                {
+                    duplicates += pointer ? 0 : 1; // new CParty(inviter) over the live row
+                    joinTick = tick;
+                }
+                pointer = true; // PostTick: ReloadParty
+            }
+        };
+        int duplicates = 0;
+        int joinTick   = 0;
+        run(false, true, duplicates, joinTick);
+        check(duplicates == 1 && joinTick == 0, "switch off: the leader's row is inserted twice");
+        run(true, true, duplicates, joinTick);
+        check(duplicates == 0 && joinTick == 1, "switch on: no second insert, joins one tick later");
+        run(true, false, duplicates, joinTick);
+        check(joinTick == 0, "a real player's invite: accepted at once");
+    }
+
     if (failed != 0)
     {
         std::cerr << failed << " failed\n";

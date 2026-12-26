@@ -8,6 +8,10 @@
 //
 
 #include "bots.h"
+#include "bot_sleep_fix.h"
+#include "bot_healer_goal.h"
+#include "bot_spell_fund.h"
+#include "bot_quest_items_data.h"
 
 #include "bot_meet.h"
 #include "bot_route.h"
@@ -15,6 +19,8 @@
 #include "bot_trip_time.h"
 #include "bot_unblock.h"
 #include "bot_food.h"
+#include "bot_bazaar_stuck.h"
+#include "bot_npc_reach.h"
 #include "bot_idle_party.h"
 #include "bot_shops_data.h"
 
@@ -280,6 +286,12 @@ auto regineQuestTurnin(CCharEntity* PChar) -> bool
     return (static_cast<uint32>(mask) & 0x7FFFu) == 0x7FFFu;
 }
 
+// NPC_REACH_FIX: a vendor in a room no walk gets into.
+auto vendorCutOff(const shops::Vendor& vendor) -> bool
+{
+    return npcReachFixOn() && vendor.name != nullptr && npcreach::vendorCutOff(vendor.zone, vendor.name);
+}
+
 auto vendorUnreached(CCharEntity* PChar, const shops::Vendor& vendor) -> bool
 {
     if (PChar == nullptr)
@@ -287,6 +299,10 @@ auto vendorUnreached(CCharEntity* PChar, const shops::Vendor& vendor) -> bool
         return true;
     }
     if (menuVendor(vendor) && regineQuestTurnin(PChar))
+    {
+        return true;
+    }
+    if (vendorCutOff(vendor))
     {
         return true;
     }
@@ -547,6 +563,73 @@ auto banishStocked(const shops::Vendor& vendor) -> bool
     return counter && nationRank(nation) <= 2;
 }
 
+// Poison has its own turns, or every low black mage would stand in Sleep's queue.
+auto sleepBuys(const bool sleep) -> sleepfix::BuyBook&
+{
+    static std::array<sleepfix::BuyBook, 2> books;
+    return books[sleep ? 0 : 1];
+}
+
+// Stock that depends on a conquest place, so the generated table does not have it: Banish, and with PARTY_SLEEP_FIX
+// the rows of bot_sleep_fix.h.
+auto placeItem(const uint16 itemId) -> bool
+{
+    return itemId == kBanishScroll || (partySleepFixOn() && sleepfix::rankedItem(itemId)) || healergoal::isGoal(healerSpellGoalsOn(), itemId);
+}
+
+// HEALER_SPELL_GOALS: Cure II at this counter today. Quelpia always has it, the cities by conquest place.
+auto cureIiOffer(const shops::Vendor& vendor) -> const shops::Offer*
+{
+    static constexpr shops::Offer kOffer{ healergoal::kScroll, healergoal::kPrice, 0, 0 };
+    const auto* row = vendor.name != nullptr ? healergoal::rowAt(vendor.zone, vendor.name) : nullptr;
+    if (row == nullptr)
+    {
+        return nullptr;
+    }
+    const uint8 rank = row->place == 3 ? uint8{ 0 } : nationRank(vendorNation(vendor.zone));
+    return sleepfix::onShelf(row->place, rank, false) ? &kOffer : nullptr;
+}
+
+// Its walks take turns of their own: about 230 bots want it on the first day.
+auto cureIiBuys() -> sleepfix::BuyBook&
+{
+    static sleepfix::BuyBook book;
+    return book;
+}
+
+// On this counter now, judged the way xi.shop.nation judges it. nullptr: this vendor does not sell it today.
+auto placeOffer(const shops::Vendor& vendor, const uint16 itemId) -> const shops::Offer*
+{
+    if (itemId == kBanishScroll)
+    {
+        return banishStocked(vendor) ? &kBanishOffer : nullptr;
+    }
+    if (healergoal::isGoal(healerSpellGoalsOn(), itemId))
+    {
+        return cureIiOffer(vendor);
+    }
+    if (!partySleepFixOn() || vendor.name == nullptr)
+    {
+        return nullptr;
+    }
+    static constexpr auto offers = []
+    {
+        std::array<shops::Offer, sleepfix::kRanked.size()> out{};
+        for (std::size_t i = 0; i < out.size(); ++i)
+        {
+            out[i] = shops::Offer{ sleepfix::kRanked[i].item, sleepfix::kRanked[i].price, 0, 0 };
+        }
+        return out;
+    }();
+    const auto* row = sleepfix::rankedAt(vendor.zone, vendor.name, itemId);
+    // Place 1 also asks the buyer's nation. No row here has it, so nobody counts as a citizen.
+    if (row == nullptr || !sleepfix::onShelf(row->place, nationRank(vendorNation(vendor.zone)), false))
+    {
+        return nullptr;
+    }
+    return &offers[static_cast<std::size_t>(row - sleepfix::kRanked.data())];
+}
+
 auto offerOn(const shops::Vendor& vendor, const uint16 itemId) -> const shops::Offer*
 {
     for (uint16 n = 0; n < vendor.count; ++n)
@@ -557,11 +640,7 @@ auto offerOn(const shops::Vendor& vendor, const uint16 itemId) -> const shops::O
             return &offer;
         }
     }
-    if (itemId == kBanishScroll && banishStocked(vendor))
-    {
-        return &kBanishOffer;
-    }
-    return nullptr;
+    return placeOffer(vendor, itemId);
 }
 
 auto fishingPiece(const uint16 id, const uint8 level, const bool rod) -> bool
@@ -620,8 +699,18 @@ auto cheapestFishing(CCharEntity* PChar, const bool rod) -> uint16
     return best;
 }
 
+// SELL_LOOT: this bot wanted something and could not pay. Its next look at the bag may walk to another zone's vendor.
+void noteBroke(Bot& bot)
+{
+    if (sellLootOn())
+    {
+        bot.brokeUntil = timer::now() + std::chrono::milliseconds(sellloot::kBrokeMs);
+    }
+}
+
 void noteNoGil(Bot& bot)
 {
+    noteBroke(bot);
     if (bot.shopGilNoted)
     {
         return;
@@ -672,11 +761,18 @@ auto findNpc(CCharEntity* PChar, const std::string& name) -> CNpcEntity*
     return found;
 }
 
+auto lootKeeps(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool; // SELL_LOOT, below
+
 // Medicines, ninja tools, and automaton oil. The restock puts these back by id; selling them would just buy the same trip again.
 // Rods, bait, and fish are tradeKept. A beastmaster's extra fish is the exception. Rare, Ex, and NoSale never go to a vendor.
 // An unlearned spell scroll stays until it is used, so a full bag does not sell the early buy.
 auto keepItem(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
 {
+    // SELL_LOOT: one rule for every sale, stricter about quest items, food and medicine, and it lets spare gear go.
+    if (sellLootOn())
+    {
+        return lootKeeps(bot, PChar, PItem);
+    }
     // An auction or bazaar claim always wins. NPC sell, including a beastmaster's extra fish, gets what that left behind.
     if (auctionProtects(bot, PChar, PItem) || bazaarProtects(bot, PChar, PItem))
     {
@@ -1078,6 +1174,12 @@ void dropStaleCoreFund(Bot& bot, CCharEntity* PChar)
     }
 }
 
+void noteNoVendor(uint32 charId, uint16 item); // below: an item no counter sells, for 6 hours
+
+auto gilHour() -> sellloot::Hour&;
+auto spendKind(CCharEntity* PChar, const CItem* PItem) -> sellloot::Spend;
+auto presellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool;
+
 auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
 {
     auto& trip = *bot.shop;
@@ -1126,6 +1228,10 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         return false;
     }
 
+    if (presellOne(bot, packets, PChar))
+    {
+        return true;
+    }
     const auto& line = trip.line[trip.next];
     const auto* PItem = xi::items::lookup(line.item);
     if (PItem == nullptr)
@@ -1206,6 +1312,11 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         }
         if (slot < 0)
         {
+            // PARTY_SLEEP_FIX: the nation lost its place during the walk. Not asked again for 6 hours, or until a place changes.
+            if (partySleepFixOn() && sleepfix::rankedItem(line.item))
+            {
+                noteNoVendor(bot.charId, line.item);
+            }
             ++trip.next;
             if (trip.next >= trip.count)
             {
@@ -1216,7 +1327,9 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         }
         const auto price = PChar->Container->getQuantity(static_cast<uint8>(slot));
         const auto left  = trip.budget > trip.spent ? trip.budget - trip.spent : 0;
-        if (price == 0 || price > left)
+        // The fare here may have come out of the same purse, so what must stay in it is asked again at the counter.
+        const bool keeps = !partySleepFixOn() || line.item != sleepfix::kSleepScroll || sleepfix::covers(gilOf(PChar), price);
+        if (price == 0 || price > left || !keeps)
         {
             ++trip.next;
             if (trip.next >= trip.count)
@@ -1264,6 +1377,10 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
     {
         const auto cost = before - gilOf(PChar);
         trip.spent += cost;
+        if (sellLootOn())
+        {
+            gilHour().spend(spendKind(PChar, xi::items::lookup(line.item)), cost);
+        }
         // Only a buy of the scroll the fund was raised for clears it. Another scroll leaves the earmark.
         if (!trip.selling && bot.coreFundItem != 0 && line.item == bot.coreFundItem)
         {
@@ -1297,6 +1414,12 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
                 bot.scrollOwedNpc   = trip.npcId;
                 break;
             default:
+                if ((partySleepFixOn() && sleepfix::rankedItem(line.item)) || healergoal::isGoal(healerSpellGoalsOn(), line.item))
+                {
+                    bot.scrollOwedItem  = line.item;
+                    bot.scrollOwedUntil = timer::now() + std::chrono::minutes(1);
+                    bot.scrollOwedNpc   = trip.npcId;
+                }
                 break;
         }
         if (trip.smallPurse)
@@ -1345,6 +1468,109 @@ auto buyOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         return false;
     }
     return true;
+}
+
+// SELL_LOOT's hour, and the walks started to each vendor.
+auto gilHour() -> sellloot::Hour&
+{
+    static sellloot::Hour hour;
+    return hour;
+}
+
+auto lootCrowd() -> sellloot::CrowdBook&
+{
+    static sellloot::CrowdBook book;
+    return book;
+}
+
+// The two packets a client sends for one stack. The gil it brought; 0: the server refused it.
+auto sellSlot(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uint8 slot, const uint16 id, const uint32 qty) -> uint32
+{
+    const auto before = gilOf(PChar);
+    auto       ask    = makePacket<GP_CLI_COMMAND_SHOP_SELL_REQ>();
+    auto*      req    = ask->as<GP_CLI_COMMAND_SHOP_SELL_REQ>();
+    req->ItemNum      = qty;
+    req->ItemNo       = id;
+    req->ItemIndex    = slot;
+    send(bot, packets, *ask);
+
+    auto  confirm = makePacket<GP_CLI_COMMAND_SHOP_SELL_SET>();
+    confirm->as<GP_CLI_COMMAND_SHOP_SELL_SET>()->SellFlag = 1;
+    send(bot, packets, *confirm);
+
+    const auto after = gilOf(PChar);
+    const auto got   = after > before ? after - before : 0u;
+    if (got > 0 && sellLootOn())
+    {
+        gilHour().earned += got;
+        ++gilHour().sales;
+    }
+    return got;
+}
+
+// SELL_LOOT: at the counter with something to buy, the surplus goes first, a stack a tick. True: one was offered.
+auto presellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    auto& trip = *bot.shop;
+    if (!sellLootOn() || trip.presold || trip.selling || trip.guild)
+    {
+        return false;
+    }
+    auto* PBag = PChar->getStorage(xi::Container::Inventory);
+    // Regine's page is an event, and the server takes no sale during one.
+    if (PBag == nullptr || PChar->isInEvent() || PChar->Container == nullptr || PChar->Container->getExSize() == 0)
+    {
+        return false;
+    }
+    for (uint8 at = trip.sellFrom; at <= PBag->GetSize(); ++at)
+    {
+        const auto* PItem = PBag->GetItem(at);
+        const auto* lines = trip.line;
+        if (PItem == nullptr || keepItem(bot, PChar, PItem) ||
+            std::any_of(lines, lines + trip.count, [&](const ShopBuy& want) { return want.item == PItem->getID(); }))
+        {
+            continue;
+        }
+        const auto qty = static_cast<uint32>(PItem->getQuantity());
+        trip.sellFrom  = static_cast<uint8>(at + 1);
+        if (const auto got = sellSlot(bot, packets, PChar, at, PItem->getID(), qty); got > 0)
+        {
+            trip.earned += got;
+            trip.sold = static_cast<uint16>(std::min<uint32>(static_cast<uint32>(trip.sold) + qty, 65535));
+        }
+        return true;
+    }
+    trip.presold = true;
+    return false;
+}
+
+auto spendKind(CCharEntity* PChar, const CItem* PItem) -> sellloot::Spend
+{
+    if (PItem == nullptr)
+    {
+        return sellloot::Spend::Other;
+    }
+    if (const auto category = PItem->getAHCat(); category >= 28 && category <= 32)
+    {
+        return sellloot::Spend::Scroll;
+    }
+    else if (category == 33)
+    {
+        return sellloot::Spend::Medicine;
+    }
+    else if (category >= 52 && category <= 58)
+    {
+        return sellloot::Spend::Food;
+    }
+    if (triptime::isGatherTool(PItem->getID()) || knownFishingRod(PItem->getID()) || knownFishingBait(PItem->getID()))
+    {
+        return sellloot::Spend::Tool;
+    }
+    if (foodReserve(PChar, PItem->getID()) != 0)
+    {
+        return sellloot::Spend::Food;
+    }
+    return PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON) ? sellloot::Spend::Gear : sellloot::Spend::Other;
 }
 
 // Pre-GIL1, and GIL_WAGE off: a sell that finishes logs this, then releaseShop logs "stops shopping: sold".
@@ -1396,7 +1622,7 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
             return false;
         }
     }
-    if (!trip.wage && trip.fundGil == 0 && freeRoom(PChar) >= kBagRoom)
+    if (!trip.wage && !trip.loot && !sellLootOn() && trip.fundGil == 0 && freeRoom(PChar) >= kBagRoom)
     {
         logPreWageSell(bot);
         releaseShop(bot);
@@ -1448,24 +1674,10 @@ auto sellOne(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
         return false;
     }
 
-    const auto before = gilOf(PChar);
-    const auto qty    = static_cast<uint32>(PSell->getQuantity());
-    const auto id     = PSell->getID();
-    auto       ask    = makePacket<GP_CLI_COMMAND_SHOP_SELL_REQ>();
-    auto*      req    = ask->as<GP_CLI_COMMAND_SHOP_SELL_REQ>();
-    req->ItemNum      = qty;
-    req->ItemNo       = id;
-    req->ItemIndex    = slot;
-    send(bot, packets, *ask);
-
-    auto  confirm = makePacket<GP_CLI_COMMAND_SHOP_SELL_SET>();
-    confirm->as<GP_CLI_COMMAND_SHOP_SELL_SET>()->SellFlag = 1;
-    send(bot, packets, *confirm);
-
-    const auto after = gilOf(PChar);
-    if (after > before)
+    const auto qty = static_cast<uint32>(PSell->getQuantity());
+    if (const auto got = sellSlot(bot, packets, PChar, slot, PSell->getID(), qty); got > 0)
     {
-        trip.earned += after - before;
+        trip.earned += got;
         trip.sold = static_cast<uint16>(std::min<uint32>(static_cast<uint32>(trip.sold) + qty, 65535));
     }
     else
@@ -1673,12 +1885,13 @@ void releaseShop(Bot& bot, const char* why)
             bot.shopSellScan = {};
         }
     }
+    const bool keepsFund = bot.shop && sellloot::keepsEarmark(sellLootOn(), bot.shop->selling, bot.shop->fundGil);
     bot.shop = std::nullopt;
     if (fundMet)
     {
         bot.coreFundWatch = true;
     }
-    else if (bot.coreFundWatch)
+    else if (bot.coreFundWatch && !keepsFund)
     {
         clearCoreFund(bot);
     }
@@ -1704,6 +1917,26 @@ void noteShopStop(Bot& bot, const char* why)
     // A trip that never walked still logs. The 90 minute cap and a party that moved before the first
     // step used to vanish here, then the same trip was built again on the next tick.
     // Off, this is "stops shopping: <why>" and releaseShop does not write a second line.
+    // "meet" is the one keep line. This stop is silent.
+    const bool held = why != nullptr && std::string_view(why) == "meet";
+    if (healerSpellGoalsOn() && bot.shop && !bot.shop->selling && bot.shop->spent == 0 && why != nullptr && healergoal::walkFailed(why) &&
+        std::any_of(bot.shop->line, bot.shop->line + bot.shop->count, [](const ShopBuy& want) { return want.item == healergoal::kScroll; }))
+    {
+        bot.goalRestUntil = timer::now() + std::chrono::milliseconds(healergoal::kRestMs);
+    }
+    if (why != nullptr && healergoal::walkFailed(why))
+    {
+        noteFreeRoadFailed(bot.charId);
+        if (spellFundOn() && bot.shop && !bot.shop->selling && bot.shop->spent == 0 &&
+            std::any_of(bot.shop->line, bot.shop->line + bot.shop->count, [](const ShopBuy& want) { return want.item == sleepfix::kSleepScroll; }))
+        {
+            bot.sleepRestUntil = timer::now() + std::chrono::milliseconds(healergoal::kRestMs);
+        }
+    }
+    if (held && bot.shop)
+    {
+        bot.shop->stopLogged = true;
+    }
     if (!gilWageOn())
     {
         if (bot.shop && !bot.shop->stopLogged)
@@ -2151,32 +2384,29 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
         return false;
     }
 
-    // An item with no shelf anywhere is not asked again for 6 hours, and only while MEET_FIX is on.
+    // An item with no shelf anywhere is not asked again for 6 hours.
     // A closed counter, and a shelf this bot cannot reach or pay for yet, is not this: that scan still runs.
     // A craft or nation rank change drops the note. The shelf that was closed may be open.
-    if (meetFixOn())
+    const auto sig     = vendorRankSig(PChar);
+    auto&      seen    = vendorRanks()[bot.charId];
+    const bool changed = seen.known && vendorRankChanged(seen.craft, seen.nation, sig.craft, sig.nation);
+    if (changed)
     {
-        const auto sig  = vendorRankSig(PChar);
-        auto&      seen = vendorRanks()[bot.charId];
-        const bool changed = seen.known && vendorRankChanged(seen.craft, seen.nation, sig.craft, sig.nation);
-        if (changed)
+        clearVendorRows(bot.charId);
+    }
+    seen        = sig;
+    bool anyAsk = false;
+    for (const auto& want : wants)
+    {
+        if (want.item != 0 && !vendorSkipOn(changed, wantBackedOff(bot.charId, want.item)))
         {
-            clearVendorRows(bot.charId);
+            anyAsk = true;
+            break;
         }
-        seen        = sig;
-        bool anyAsk = false;
-        for (const auto& want : wants)
-        {
-            if (want.item != 0 && !vendorSkipOn(true, changed, wantBackedOff(bot.charId, want.item)))
-            {
-                anyAsk = true;
-                break;
-            }
-        }
-        if (!anyAsk)
-        {
-            return false;
-        }
+    }
+    if (!anyAsk)
+    {
+        return false;
     }
 
     std::vector<uint16> nobody;
@@ -2251,12 +2481,12 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     for (const auto& want : wants)
     {
         // Banish is not in the generated table. Sororo and Kususu stock it while their nation is not third.
-        if (want.item == kBanishScroll)
+        if (placeItem(want.item))
         {
             bool stocked = false;
             for (const auto& vendor : shops::kVendors)
             {
-                if (!pastShop(vendor.zone) && banishStocked(vendor))
+                if (!pastShop(vendor.zone) && placeOffer(vendor, want.item) != nullptr)
                 {
                     stocked = true;
                     break;
@@ -2345,15 +2575,9 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             // nobody is an item with no rank-ok shelf. Back that off so it is not scanned again.
             // wants.front() still has a shelf that was unreached, closed out of this branch, or
             // too dear: log once, and let the next call buy it.
-            const bool gate  = meetFixOn();
-            uint16     id    = 0;
-            bool       shelf = false;
-            if (!gate)
-            {
-                // 225ec8d's line, every shop slot.
-                id = unsold != 0 ? unsold : wants.front().item;
-            }
-            else if (unsold != 0 && !wantBackedOff(bot.charId, unsold))
+            uint16 id    = 0;
+            bool   shelf = false;
+            if (unsold != 0 && !wantBackedOff(bot.charId, unsold))
             {
                 id    = unsold;
                 shelf = true;
@@ -2378,14 +2602,11 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
             {
                 return false;
             }
-            if (gate)
+            if (shelf)
             {
-                if (shelf)
-                {
-                    noteNoVendor(bot.charId, id);
-                }
-                noteLogged(bot.charId, id);
+                noteNoVendor(bot.charId, id);
             }
+            noteLogged(bot.charId, id);
             ShowInfoFmt("bots: {} skips shopping: no vendor for {}", bot.name, itemLabel(id));
         }
         return false;
@@ -2397,10 +2618,46 @@ auto shopForSupplies(Bot& bot, CCharEntity* PChar, const std::vector<ShopBuy>& w
     {
         return false;
     }
+    // PARTY_SLEEP_FIX: everyone wants the same scroll at once. One walk to each town starts every few minutes.
+    const auto sleepTrip = partySleepFixOn() && std::ranges::any_of(wants, [&](const ShopBuy& want)
+                                                                    { return sleepfix::rankedItem(want.item) && placeOffer(shops::kVendors[best], want.item) != nullptr; });
+    const bool sleepItem = std::ranges::any_of(wants, [](const ShopBuy& want) { return want.item == sleepfix::kSleepScroll; });
+    if (sleepTrip && sleepItem)
+    {
+        const auto* offer = placeOffer(shops::kVendors[best], sleepfix::kSleepScroll);
+        if (offer != nullptr && !sleepfix::covers(gilOf(PChar), nationBuyPrice(PChar, shops::kVendors[best], offer->price)))
+        {
+            return false;
+        }
+    }
+    // A full bag would only find out at the counter, and take the turn with it.
+    if (sleepTrip && freeRoom(PChar) <= 0)
+    {
+        return false;
+    }
+    if (sleepTrip && !sleepfix::buyTurn(sleepBuys(sleepItem), shops::kVendors[best].zone, partyLocalMs(timer::now())))
+    {
+        return false;
+    }
+    // HEALER_SPELL_GOALS: Cure II takes turns the same way, in a book of its own.
+    const bool goalTrip = std::ranges::any_of(wants, [](const ShopBuy& want) { return healergoal::isGoal(healerSpellGoalsOn(), want.item); }) &&
+                          cureIiOffer(shops::kVendors[best]) != nullptr;
+    if (goalTrip && (freeRoom(PChar) <= 0 || !sleepfix::buyTurn(cureIiBuys(), shops::kVendors[best].zone, partyLocalMs(timer::now()))))
+    {
+        return false;
+    }
     beginTrip(bot, PChar, static_cast<uint16>(best), false, timer::now());
     if (!bot.shop) // S415 R32: a leader's trip refused (leadHoldsShop)
     {
         return false;
+    }
+    if (sleepTrip)
+    {
+        sleepfix::noteBuy(sleepBuys(sleepItem), shops::kVendors[best].zone, partyLocalMs(timer::now()));
+    }
+    if (goalTrip)
+    {
+        sleepfix::noteBuy(cureIiBuys(), shops::kVendors[best].zone, partyLocalMs(timer::now()));
     }
     auto&       trip = *bot.shop;
     if (ownGil || early)
@@ -2495,17 +2752,21 @@ auto shopSells(const uint16 itemId) -> bool
 {
     const auto it = itemId != 0 ? gByItem.find(itemId) : gByItem.end();
     if (it != gByItem.end() &&
-        std::ranges::any_of(it->second, [](const Shelf& shelf) { return !pastShop(shops::kVendors[shelf.vendor].zone); }))
+        std::ranges::any_of(it->second, [](const Shelf& shelf)
+                            {
+                                const auto& vendor = shops::kVendors[shelf.vendor];
+                                return !pastShop(vendor.zone) && !vendorCutOff(vendor);
+                            }))
     {
         return true;
     }
-    if (itemId != kBanishScroll)
+    if (!placeItem(itemId))
     {
         return false;
     }
     for (const auto& vendor : shops::kVendors)
     {
-        if (!pastShop(vendor.zone) && banishStocked(vendor))
+        if (!pastShop(vendor.zone) && placeOffer(vendor, itemId) != nullptr)
         {
             return true;
         }
@@ -3008,13 +3269,13 @@ auto cheapestShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint1
     };
 
     // Banish is conquest place 2, so it is not in the generated table. Sororo and Kususu stock it while not third.
-    if (itemId == kBanishScroll)
+    if (placeItem(itemId))
     {
         for (const auto& vendor : shops::kVendors)
         {
-            if (banishStocked(vendor))
+            if (const auto* offer = placeOffer(vendor, itemId); offer != nullptr)
             {
-                take(vendor, kBanishOffer);
+                take(vendor, *offer);
             }
         }
         return found;
@@ -3047,11 +3308,12 @@ auto supplyShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16&
     int    bestScore = 0;
     uint32 bestPrice = 0;
     uint16 bestZone  = 0;
-    if (itemId == kBanishScroll)
+    if (placeItem(itemId))
     {
         for (const auto& row : shops::kVendors)
         {
-            if (pastShop(row.zone) || vendorUnreached(PChar, row) || !banishStocked(row) || !openNow(row))
+            const auto* offer = placeOffer(row, itemId);
+            if (offer == nullptr || pastShop(row.zone) || vendorUnreached(PChar, row) || !openNow(row))
             {
                 continue;
             }
@@ -3060,7 +3322,7 @@ auto supplyShelf(CCharEntity* PChar, const uint16 itemId, uint32& price, uint16&
                 continue;
             }
             const auto score = vendorScore(PChar, row);
-            const auto pay   = nationBuyPrice(PChar, row, kBanishOffer.price);
+            const auto pay   = nationBuyPrice(PChar, row, offer->price);
             if (!found || score < bestScore || (score == bestScore && pay < bestPrice))
             {
                 found     = true;
@@ -3117,7 +3379,7 @@ auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> 
     }
     // Banish is not in the generated table. The lookup miss must not skip Sororo and Kususu.
     const auto it = gByItem.find(itemId);
-    if (it == gByItem.end() && itemId != kBanishScroll)
+    if (it == gByItem.end() && !placeItem(itemId))
     {
         return 0;
     }
@@ -3143,11 +3405,12 @@ auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> 
             }
         }
     }
-    if (itemId == kBanishScroll)
+    if (placeItem(itemId))
     {
         for (const auto& vendor : shops::kVendors)
         {
-            if (pastShop(vendor.zone) || vendorUnreached(PChar, vendor) || !banishStocked(vendor) || !openNow(vendor))
+            const auto* offer = placeOffer(vendor, itemId);
+            if (offer == nullptr || pastShop(vendor.zone) || vendorUnreached(PChar, vendor) || !openNow(vendor))
             {
                 continue;
             }
@@ -3155,7 +3418,7 @@ auto openPrice(CCharEntity* PChar, const uint16 itemId, const bool hereOnly) -> 
             {
                 continue;
             }
-            const auto pay = nationBuyPrice(PChar, vendor, kBanishOffer.price);
+            const auto pay = nationBuyPrice(PChar, vendor, offer->price);
             if (best == 0 || pay < best)
             {
                 best = pay;
@@ -3417,7 +3680,7 @@ auto firstShopSpell(CCharEntity* PChar) -> uint16
         }
         const auto req = PSpell->getJob(job);
         // 0 is "this job cannot learn it". 255 is unused. Neither is worth a shop lookup.
-        if (req == 0 || req == 255 || !shopSells(static_cast<uint16>(id + kScrollBase)))
+        if (req == 0 || req == 255 || sleepfix::rankedItem(static_cast<uint16>(id + kScrollBase)) || !shopSells(static_cast<uint16>(id + kScrollBase)))
         {
             continue;
         }
@@ -3442,6 +3705,36 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         return {};
     }
     const auto job = PChar->GetMJob();
+    // PARTY_SLEEP_FIX: Sleep, when this job's level casts it and a counter sells it today. Spell 0: not owed, and nothing waits for it.
+    const auto sleepCore = [&]() -> CoreScroll
+    {
+        if (!partySleepFixOn() || !castReady(PChar, sleepfix::kSleep) || scrollHeld(bot, PChar, sleepfix::kSleep, tick) ||
+            wantBackedOff(bot.charId, sleepfix::kSleepScroll) || tick < bot.sleepRestUntil)
+        {
+            return {};
+        }
+        const auto priced = priceScroll(PChar, sleepfix::kSleep, hereOnly);
+        return priced.price != 0 && priced.zone != 0 ? priced : CoreScroll{};
+    };
+    if (partySleepFixOn() && (job == xi::Job::BLM || job == xi::Job::RDM) && coreReadOwed(bot, PChar, sleepfix::kSleep, tick))
+    {
+        return heldUnread(sleepfix::kSleep);
+    }
+    // HEALER_SPELL_GOALS: Cure II, right after Cure. Spell 0: not owed, or no counter sells it today.
+    const bool goalJob = healergoal::wants(healerSpellGoalsOn(), static_cast<uint8>(job));
+    const auto goalCore = [&]() -> CoreScroll
+    {
+        if (!goalJob || tick < bot.goalRestUntil || !castReady(PChar, healergoal::kCureIi) || scrollHeld(bot, PChar, healergoal::kCureIi, tick))
+        {
+            return {};
+        }
+        const auto priced = priceScroll(PChar, healergoal::kCureIi, hereOnly);
+        return priced.price != 0 && priced.zone != 0 ? priced : CoreScroll{};
+    };
+    if (goalJob && coreReadOwed(bot, PChar, healergoal::kCureIi, tick))
+    {
+        return heldUnread(healergoal::kCureIi);
+    }
     // A missing counter is not a price. The cheaper-of loops skip it and remember the spell.
     CoreScroll unshelved{};
     auto       take = [&](const uint16 spellId) -> CoreScroll
@@ -3479,6 +3772,10 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         {
             return priceScroll(PChar, kCure, hereOnly);
         }
+        if (const auto goal = goalCore(); goal.spell != 0)
+        {
+            return goal;
+        }
         CoreScroll best{};
         for (const auto spellId : { kDia, kBanish })
         {
@@ -3513,6 +3810,14 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         }
         for (const auto spellId : { kStone, kWater, kAero, kFire, kBliz, kThun })
         {
+            // After the first nuke, before the next one.
+            if (spellId == kWater)
+            {
+                if (const auto sleep = sleepCore(); sleep.spell != 0)
+                {
+                    return sleep;
+                }
+            }
             if (!castReady(PChar, spellId) || scrollHeld(bot, PChar, spellId, tick))
             {
                 continue;
@@ -3533,6 +3838,13 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
         {
             return {};
         }
+        if (!castReady(PChar, kCure) || scrollHeld(bot, PChar, kCure, tick))
+        {
+            if (const auto goal = goalCore(); goal.spell != 0)
+            {
+                return goal;
+            }
+        }
         CoreScroll best{};
         for (const auto spellId : { kCure, kDia })
         {
@@ -3545,6 +3857,10 @@ auto chooseCore(Bot& bot, CCharEntity* PChar, const bool hereOnly, const timer::
             {
                 best = pick;
             }
+        }
+        if (best.spell == 0 && unshelved.spell == 0)
+        {
+            return sleepCore();
         }
         return best.spell != 0 ? best : unshelved;
     }
@@ -3616,6 +3932,14 @@ auto coreSpellMissing(Bot& bot, CCharEntity* PChar, const timer::time_point tick
 // Any other casting job buys only its first shop spell. A closed counter does not remove a spell from this list.
 auto coreListSpell(const xi::Job job, const uint16 spellId) -> bool
 {
+    if (spellId == healergoal::kCureIi && healergoal::wants(healerSpellGoalsOn(), static_cast<uint8>(job)))
+    {
+        return true;
+    }
+    if (partySleepFixOn() && spellId == sleepfix::kSleep)
+    {
+        return job == xi::Job::BLM || job == xi::Job::RDM;
+    }
     switch (job)
     {
         case xi::Job::WHM:
@@ -3693,6 +4017,42 @@ void clearStaleCoreFund(Bot& bot, CCharEntity* PChar, const timer::time_point ti
     }
 }
 
+auto healerGoalOwed(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    healergoal::HoldFacts facts;
+    facts.wants = PChar != nullptr && healergoal::wants(healerSpellGoalsOn(), static_cast<uint8>(PChar->GetMJob())) && naturalMagicOn() && smallPurseOn() &&
+                  castReady(PChar, healergoal::kCureIi);
+    if (!facts.wants)
+    {
+        return false;
+    }
+    facts.known = charutils::hasSpell(PChar, healergoal::kCureIi) != 0;
+    if (facts.known)
+    {
+        return false;
+    }
+    // The same question goalCore asks: a counter with the scroll that this bot's road reaches. Nobody leaves a party for it.
+    const bool inParty = PChar->PParty != nullptr;
+    const auto zone    = static_cast<uint16>(PChar->getZone());
+    if (tick >= bot.goalCounterUntil || bot.goalZone != zone || bot.goalParty != inParty)
+    {
+        const auto priced    = priceScroll(PChar, healergoal::kCureIi, inParty);
+        bot.goalCounter      = priced.price != 0 && priced.zone != 0;
+        bot.goalZone         = zone;
+        bot.goalParty        = inParty;
+        bot.goalCounterUntil = tick + std::chrono::minutes(1);
+    }
+    facts.inBag   = coreReadOwed(bot, PChar, healergoal::kCureIi, tick);
+    facts.counter = bot.goalCounter;
+    facts.resting = tick < bot.goalRestUntil;
+    return healergoal::holds(facts);
+}
+
+auto coreFundHolds(const Bot& bot) -> bool
+{
+    return sleepfix::fundHolds(partySleepFixOn(), bot.coreFundItem);
+}
+
 auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!smallPurseOn() || PChar == nullptr)
@@ -3709,7 +4069,10 @@ auto scrollHoldsArmour(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     // Not a party: holdForWeapon already returned for one. hereOnly stays false.
     const bool poor   = gilOf(PChar) < kOldReserve;
     const auto budget = poor ? 0xFFFFFFFFu : earlySpend(PChar);
-    const bool hold   = budget != 0 && earlyScroll(bot, PChar, budget, false, tick) != 0;
+    const auto item   = budget != 0 ? earlyScroll(bot, PChar, budget, false, tick) : static_cast<uint16>(0);
+    // PARTY_SLEEP_FIX: a scroll in the bag still holds (charutils count); a dear one holds only from half its price.
+    const bool hold   = healerGoalOwed(bot, PChar, tick) || (item != 0 && (item != sleepfix::kSleepScroll || charutils::getItemCount(PChar, item) > 0 ||
+                                    sleepfix::holdsGear(gilOf(PChar), sleepfix::sleepNeed(sleepfix::kSleepPrice))));
     bot.scrollHold      = hold;
     bot.scrollHoldJob   = job;
     bot.scrollHoldLevel = level;
@@ -4036,7 +4399,19 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     // clearStaleCoreFund already dropped an earmark whose spell is known, uncastable, or no longer wanted.
     // A different cheaper pick does not. An unshelved scroll (price 0, zone 0) is not owed. A priced
     // counter, or an unread scroll in the bag, is. Natural magic off never reads, so that scroll is not.
-    const bool oweCore = (core.price > 0 && core.zone != 0) || (core.unread && naturalMagicOn());
+    // PARTY_SLEEP_FIX: Sleep holds the gear only once the purse is half way to it.
+    const bool sleepBuy = core.spell == sleepfix::kSleep && !core.unread;
+    const bool oweCore  = (core.price > 0 && core.zone != 0 && (!sleepBuy || sleepfix::holdsGear(gilOf(PChar), sleepfix::sleepNeed(core.price)))) || (core.unread && naturalMagicOn());
+    // Waiting for a turn: no earmark, and a weapon or armour may be bought below meanwhile.
+    const bool goalBuy  = healergoal::isGoal(healerSpellGoalsOn(), core.item) && !core.unread;
+    const bool queueing = sleepfix::queueing(sleepBuy, sleepfix::covers(gilOf(PChar), core.price),
+                                             sleepfix::buyTurn(sleepBuys(true), core.zone, partyLocalMs(tick)), freeRoom(PChar)) ||
+                          sleepfix::queueing(goalBuy, healergoal::canPay(gilAboveFloor(PChar), core.price),
+                                             sleepfix::buyTurn(cureIiBuys(), core.zone, partyLocalMs(tick)), freeRoom(PChar));
+    if (queueing && bot.coreFundItem == core.item)
+    {
+        clearCoreFund(bot);
+    }
     if (core.unread)
     {
         // In the bag, not learned. Read it before a weapon, armour, or the next scroll.
@@ -4047,7 +4422,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
             return false;
         }
     }
-    else if (core.spell != 0)
+    else if (core.spell != 0 && !queueing)
     {
         auto* PSpell = spell::GetSpell(static_cast<xi::Spell>(core.spell));
         // Under 1000 gil the share does not apply: spend gil above the floor.
@@ -4056,18 +4431,24 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         bool       fundBuy   = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price > 0 && core.price <= bot.coreFund;
         auto       cap       = (poorPurse || fundBuy) ? gilAboveFloor(PChar) : earlySpend(PChar);
         // Nothing left to sell, and gil above the floor covers the scroll the share will not. Buy it as if the fund sell had run.
-        if ((cap == 0 || core.price > cap) && core.price > 0 && sellableSlots(bot, PChar) < 1 && gilAboveFloor(PChar) >= core.price)
+        if ((cap == 0 || core.price > cap) && core.price > 0 &&
+            (sleepBuy ? sleepfix::covers(gilOf(PChar), core.price)
+                      : (healergoal::isGoal(healerSpellGoalsOn(), core.item) || sellableSlots(bot, PChar) < 1) && gilAboveFloor(PChar) >= core.price))
         {
             noteCoreFund(bot, PChar, core.item, core.price, true);
             cap = gilAboveFloor(PChar);
         }
-        const bool canPay = cap > 0 && core.price > 0 && core.price <= cap;
+        const bool canPay = cap > 0 && core.price > 0 && core.price <= cap && (!sleepBuy || sleepfix::covers(gilOf(PChar), core.price));
         if (canPay)
         {
             const std::vector<ShopBuy> wants{ ShopBuy{ core.item, 1 } };
             uint16                     unsold = 0;
             if (!shopForSupplies(bot, PChar, wants, unsold, true, false, here, true, core.price) || !bot.shop)
             {
+                if (sleepBuy || goalBuy)
+                {
+                    clearCoreFund(bot); // no walk started, so nothing is set aside
+                }
                 waitEarly(bot, tick, std::chrono::minutes(1));
                 return false;
             }
@@ -4096,7 +4477,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         {
             skippedSell = true;
         }
-        else if (core.price > 0 && fundCoreSell(bot, PChar, core.price, core.item, here, tick))
+        else if (core.price > 0 && fundCoreSell(bot, PChar, sleepBuy ? sleepfix::sleepNeed(core.price) : core.price, core.item, here, tick))
         {
             if (PSpell != nullptr)
             {
@@ -4108,6 +4489,10 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         if (budget == 0 && gilOf(PChar) == 0)
         {
             noteNoGil(bot);
+        }
+        if (core.price > 0)
+        {
+            noteBroke(bot);
         }
         // Nothing to sell and the purse does not cover the counter. Keep fighting. Say so once an hour.
         if (PSpell != nullptr && core.price > 0 && throttle(bot, 0xB2000u, static_cast<uint32>(core.spell), std::chrono::hours(1), tick))
@@ -4151,7 +4536,7 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         gWageSellers.insert(bot.charId);
         return true;
     }
-    if (bot.coreFundItem != 0)
+    if (coreFundHolds(bot))
     {
         if (!skippedSell)
         {
@@ -4161,7 +4546,8 @@ auto shopSmallPurse(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     }
 
     // The scroll is still owed. Armour would spend the gil the fund sell is waiting on.
-    if (oweCore && holdsMainWeapon(PChar))
+    // HEALER_SPELL_GOALS: also while no counter in this town sells Cure II.
+    if ((oweCore || healerGoalOwed(bot, PChar, tick)) && holdsMainWeapon(PChar))
     {
         if (!skippedSell)
         {
@@ -4969,6 +5355,18 @@ auto regineLive(CCharEntity* PChar) -> CNpcEntity*
     return npc;
 }
 
+auto savingGoals() -> healergoal::Goals
+{
+    return { partySleepFixOn(), healerSpellGoalsOn() };
+}
+
+// This trip buys, or sells to pay for, a scroll its mage saves for.
+auto savingTrip(const ShopTrip& trip) -> bool
+{
+    return healergoal::savingGoal(savingGoals(), trip.fundItem) ||
+           std::any_of(trip.line, trip.line + trip.count, [](const ShopBuy& want) { return healergoal::savingGoal(savingGoals(), want.item); });
+}
+
 auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (!bot.shop)
@@ -5015,7 +5413,8 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     // reason has to win here, or a withPlayer or help-role trip keeps walking.
     const char* wageWhy      = wageEndReason(end);
     const bool  wageRealParty = wageWhy != nullptr;
-    const bool  wageBotParty  = bot.shop->wage && !wageRealParty && PChar != nullptr && PChar->PParty != nullptr;
+    // A walk for a saving goal that began alone ends on joining, like any other solo trip.
+    const bool  wageBotParty  = bot.shop->wage && !wageRealParty && PChar != nullptr && PChar->PParty != nullptr && !savingTrip(*bot.shop);
     if (PChar == nullptr || bot.citizen || deadNow || wageRealParty ||
         (PChar != nullptr && PChar->PParty != nullptr && !partyTown && !partyErrand && !wageBotParty))
     {
@@ -5027,7 +5426,7 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
         {
             why = wageWhy;
         }
-        else if (dead && (PChar->PParty == nullptr || wageBotParty))
+        else if (dead && (!inParty || wageBotParty))
         {
             why = "died";
         }
@@ -5041,6 +5440,13 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     if (tick >= bot.shop->until)
     {
         noteShopStop(bot, "too long");
+        return false;
+    }
+    // Same zone or a zone change: a live meet owns this tick. The walk below used to
+    // return true before onPartyMeet whenever the vendor was already in this zone.
+    if (meetErrandWaits(bot, "shop"))
+    {
+        noteShopStop(bot, "meet");
         return false;
     }
     if (PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->requestedZoneChange)
@@ -5068,6 +5474,11 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             if (moveFreeOn())
             {
                 const auto step = routeFree(PChar, trip.zone, trip.spot, "shop", tick, &bot, &packets);
+                if (step == RouteMove::Kept)
+                {
+                    noteShopStop(bot, "meet");
+                    return false;
+                }
                 if (step == RouteMove::Failed)
                 {
                     noteShopStop(bot, "no path");
@@ -5085,6 +5496,11 @@ auto onShopTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
             }
             else
             {
+                if (meetErrandWaits(bot, "shop"))
+                {
+                    noteShopStop(bot, "meet");
+                    return false;
+                }
                 if (travel(PChar, trip.zone, trip.spot, "shop") == TravelResult::Moved)
                 {
                     noteShopStart(bot, tick);
@@ -5444,7 +5860,11 @@ void refreshWage(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         bot.wageLevel = level;
         bot.wageUntil = tick + std::chrono::minutes(1);
     };
-    if (bot.coreFundItem != 0 && bot.coreFund != 0 && gilAboveFloor(PChar) >= bot.coreFund && !learned(bot.coreFundItem) &&
+    // Saving goals (Sleep, Cure II): before the earmark and the cached answer, both of which a bot can bring along into a party.
+    const bool inParty = PChar->PParty != nullptr;
+    const auto mayWalk = [&](const uint16 item) { return healergoal::wageMayWalk(savingGoals(), inParty, item); };
+    const bool sleepShort = partySleepFixOn() && bot.coreFundItem == sleepfix::kSleepScroll && !sleepfix::covers(gil, sleepfix::kSleepPrice);
+    if (!sleepShort && mayWalk(bot.coreFundItem) && bot.coreFundItem != 0 && bot.coreFund != 0 && gilAboveFloor(PChar) >= bot.coreFund && !learned(bot.coreFundItem) &&
         (bronzePiece(bot.coreFundItem) || bot.coreFundItem > kScrollBase))
     {
         bot.wageItem   = bot.coreFundItem;
@@ -5453,7 +5873,7 @@ void refreshWage(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         remember();
         return;
     }
-    if (tick < bot.wageUntil && bot.wageGil == gil && bot.wageJob == job && bot.wageLevel == level && !learned(bot.wageItem))
+    if (mayWalk(bot.wageItem) && tick < bot.wageUntil && bot.wageGil == gil && bot.wageJob == job && bot.wageLevel == level && !learned(bot.wageItem))
     {
         return;
     }
@@ -5469,12 +5889,23 @@ void refreshWage(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     {
         return;
     }
+    const bool sleepBuy = core.spell == sleepfix::kSleep;
+    const bool goal     = healergoal::isGoal(healerSpellGoalsOn(), core.item);
+    if (!mayWalk(core.item))
+    {
+        return;
+    }
     if (core.price > 0 && core.item != 0 && core.zone != 0)
     {
         bot.wageItem  = core.item;
         bot.wagePrice = core.price;
         const bool fundBuy = bot.coreFundItem == core.item && bot.coreFund != 0 && core.price <= bot.coreFund && gilAboveFloor(PChar) >= core.price;
-        bot.wageAfford     = fundBuy || (cap > 0 && core.price <= cap);
+        bot.wageAfford     = fundBuy || (cap > 0 && core.price <= cap) || (goal && healergoal::canPay(gilAboveFloor(PChar), core.price));
+        if (sleepBuy)
+        {
+            bot.wagePrice  = sleepfix::sleepNeed(core.price);
+            bot.wageAfford = sleepfix::covers(gilOf(PChar), core.price);
+        }
         return;
     }
     if (const auto gap = unpaidBronze(PChar, false); gap.item != 0)
@@ -5704,6 +6135,10 @@ auto shopWageIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         uint16                     unsold = 0;
         if (!shopForSupplies(bot, PChar, wants, unsold, true, false, lead, true, bot.wagePrice) || !bot.shop)
         {
+            if (healergoal::isGoal(healerSpellGoalsOn(), bot.wageItem) && bot.coreFundItem == bot.wageItem)
+            {
+                clearCoreFund(bot); // no walk started, so nothing is set aside
+            }
             return false;
         }
         bot.shop->wage = true;
@@ -5787,6 +6222,439 @@ void dropWageSeller(const uint32 charId)
     gWageSellers.erase(charId);
 }
 
+namespace
+{
+
+// Bots lent to real players: a crafter holds a customer's materials. They sell nothing.
+auto lentBot(const Bot& bot) -> bool
+{
+    return crafterBot(bot) || sageBot(bot) || isSageChar(bot.charId) || fillerBot(bot) || (haremOn() && bot.haremBot);
+}
+
+auto pieceOf(const CItemEquipment* PItem) -> sellloot::Piece
+{
+    sellloot::Piece out;
+    out.slots   = PItem->getEquipSlotId();
+    out.level   = PItem->getReqLvl();
+    out.defense = PItem->getModifier(xi::Mod::DEF);
+    // Latent effects, pet bonuses and a use of its own count as a bonus too.
+    out.plain = PItem->latentList.empty() && PItem->petModList.empty() && !PItem->isType(ITEM_USABLE) &&
+                std::ranges::all_of(PItem->modList, [](const auto& mod) { return mod.getModID() == xi::Mod::DEF; });
+    if (const auto* PWeapon = dynamic_cast<const CItemWeapon*>(PItem); PWeapon != nullptr && !PItem->IsShield())
+    {
+        out.skill  = static_cast<int>(PWeapon->getSkillType());
+        out.damage = PWeapon->getDamage();
+        out.delay  = PWeapon->getBaseDelay();
+        // A grip or an instrument is not judged by damage.
+        out.plain = out.plain && out.skill != 0 && out.damage > 0;
+    }
+    return out;
+}
+
+// SELL_LOOT 3: no job this bot uses wears the piece, or it holds a better one for each that does.
+auto spareGear(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    const auto* PEquip = dynamic_cast<const CItemEquipment*>(PItem);
+    auto*       PBag   = PChar->getStorage(xi::Container::Inventory);
+    if (PEquip == nullptr || PBag == nullptr)
+    {
+        return false;
+    }
+    const auto race = PChar->look.race;
+    const auto mine = pieceOf(PEquip);
+
+    sellloot::GearFacts gear;
+    gear.odd    = PEquip->getILvl() != 0 || PEquip->getRemoveSlotId() != 0 || PEquip->hasFlag(xi::ItemFlag::GmOnly);
+    gear.stacks = PEquip->getStackSize() > 1;
+    constexpr uint16 kPairs = (1u << SLOT_EAR1) | (1u << SLOT_EAR2) | (1u << SLOT_RING1) | (1u << SLOT_RING2);
+    gear.useful = PItem->isType(ITEM_WEAPON) || (mine.slots & kPairs) != 0 ? 2 : 1;
+
+    std::vector<std::pair<const CItemEquipment*, sellloot::Piece>> held;
+    for (uint8 slot = 1; slot <= PBag->GetSize(); ++slot)
+    {
+        const auto* PHave = PBag->GetItem(slot);
+        if (PHave == nullptr || PHave == PItem)
+        {
+            continue;
+        }
+        const auto* POther = dynamic_cast<const CItemEquipment*>(PHave);
+        if (POther == nullptr)
+        {
+            continue;
+        }
+        bool worn = false;
+        for (uint8 eq = 0; eq < EquipSlotCount; ++eq)
+        {
+            worn = worn || PChar->getEquip(static_cast<SLOTTYPE>(eq)) == PHave;
+        }
+        if (PHave->getID() == PItem->getID())
+        {
+            gear.copies = static_cast<uint8>(gear.copies + (worn || slot < PItem->getSlotID() ? 1 : 0));
+            continue;
+        }
+        held.emplace_back(POther, pieceOf(POther));
+    }
+
+    // Every job with a level past 1, the current pair, the card's and the plan's.
+    std::vector<sellloot::Wear> jobs;
+    for (uint8 id = 1; id < MAX_JOBTYPE; ++id)
+    {
+        if (static_cast<xi::Job>(id) == xi::Job::MON)
+        {
+            continue;
+        }
+        const bool current = id == static_cast<uint8>(PChar->GetMJob()) || id == static_cast<uint8>(PChar->GetSJob());
+        const bool wanted  = id == cardJobOf(bot) || id == bot.goalJob || id == bot.plan.home || id == bot.plan.support || id == bot.plan.start ||
+                            id == bot.plan.extra[0] || id == bot.plan.extra[1];
+        const auto level   = std::max<uint8>(PChar->jobs.job[id], current ? 1 : 0);
+        if (!current && !wanted && level <= 1)
+        {
+            continue;
+        }
+        sellloot::Wear wear;
+        wear.now   = wearHere(PEquip, id, level, race);
+        wear.later = !wear.now && wearHere(PEquip, id, 99, race);
+        wear.better = wear.now && std::ranges::any_of(held, [&](const auto& row)
+                                                      { return wearHere(row.first, id, level, race) && sellloot::beats(row.second, mine); });
+        jobs.push_back(wear);
+    }
+    if (!sellloot::gearSpare(gear, jobs))
+    {
+        return false;
+    }
+    // The plan is the dear question, so it is asked last.
+    uint16 plan[16]{};
+    playerPlan(bot, PChar, plan);
+    gear.planned = std::ranges::find(plan, PItem->getID()) != std::end(plan);
+    return sellloot::gearSpare(gear, jobs);
+}
+
+// One stack of what a quest or a mission asks for, or a trade's worth of what does not stack. The rest is loot.
+auto questKeeps(CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    const auto stack = PItem->getStackSize();
+    return questitems::wanted(PItem->getID()) && !triptime::isGatherTool(PItem->getID()) && keepsFirst(PChar, PItem, sellloot::questNeed(stack), stack);
+}
+
+// Why a stack stays. Every sale and the purge go through this while SELL_LOOT is on.
+// drop: the item is in the treasure pool, not in the bag. A craft that already holds its stack does not need one more.
+auto lootKeepWhy(const Bot& bot, CCharEntity* PChar, const CItem* PItem, const bool drop = false) -> sellloot::Keep
+{
+    if (lentBot(bot))
+    {
+        return sellloot::Keep::Claimed;
+    }
+    const auto      id = PItem->getID();
+    sellloot::Facts f;
+    f.busy = PItem->isBusy();
+    for (uint8 slot = 0; slot < EquipSlotCount; ++slot)
+    {
+        f.worn = f.worn || PChar->getEquip(static_cast<SLOTTYPE>(slot)) == PItem;
+    }
+    f.claimed   = PItem->getCharPrice() != 0 || auctionProtects(bot, PChar, PItem) || bazaarClaimed(bot, PChar, PItem);
+    f.noSale    = PItem->hasFlag(xi::ItemFlag::NoSale);
+    f.rare      = PItem->hasFlag(xi::ItemFlag::Rare);
+    f.exclusive = PItem->hasFlag(xi::ItemFlag::Exclusive);
+    f.linkshell = PItem->hasFlag(xi::ItemFlag::Linkshell) || PItem->isType(ITEM_LINKSHELL);
+    f.quest     = questKeeps(PChar, PItem);
+    f.wanted    = planKeeps(bot, PChar, PItem, timer::now()) || id == bot.wantedItem || id == bot.farmItem || id == bot.wantItem || id == bot.wantTool || id == bot.learnItem || id == bot.scrollOwedItem;
+    f.isSigned  = !PItem->getSignature().empty();
+    f.equipment = PItem->isType(ITEM_EQUIPMENT) || PItem->isType(ITEM_WEAPON);
+    f.newScroll = keptScroll(PChar, PItem);
+    f.category  = PItem->getAHCat();
+    f.price     = PItem->getBasePrice();
+    f.use       = id == 18731 || foodKept(PChar, PItem) || keepsGatherTool(PChar, PItem) || (tradeKept(id) && !bstFishToVendor(bot, PChar, PItem));
+    // After rank 2 a mission bot trades crystals to its guard: the first stack of each waits for that.
+    const bool rankCrystal = f.category == 35 && missionRankOn() && PChar->profile.rank[static_cast<uint8>(PChar->profile.nation)] >= 2 && keepsCrystalStack(PChar, PItem);
+    f.craft                = rankCrystal || wageKeepsCraft(bot, PChar, PItem);
+    if (drop && f.craft && charutils::getItemCount(PChar, id) >= std::max<uint32>(1, PItem->getStackSize()))
+    {
+        f.craft = false;
+    }
+    if (f.equipment && sellloot::keepWhy(f) == sellloot::Keep::Gear)
+    {
+        if (const auto* PEquip = dynamic_cast<const CItemEquipment*>(PItem); PEquip != nullptr)
+        {
+            f.augmented = PEquip->getAugment(0) != 0;
+        }
+        f.gearSpare = !f.augmented && spareGear(bot, PChar, PItem);
+    }
+    return sellloot::keepWhy(f);
+}
+
+auto lootKeeps(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    return PChar == nullptr || PItem == nullptr || lootKeepWhy(bot, PChar, PItem) != sellloot::Keep::Sell;
+}
+
+// The vendor for the surplus: in this zone, or the nearest one that may be walked to. Regine and the guilds buy nothing here.
+auto lootVendor(CCharEntity* PChar, const bool hereOnly, const timer::time_point tick) -> int
+{
+    const auto now   = partyLocalMs(tick);
+    int        best  = -1;
+    int        score = 0;
+    for (uint16 vendor = 0; vendor < std::size(shops::kVendors); ++vendor)
+    {
+        const auto& row = shops::kVendors[vendor];
+        if (row.guild != 0 || row.count == 0 || menuVendor(row) || pastShop(row.zone) || (hereOnly && static_cast<uint16>(PChar->getZone()) != row.zone))
+        {
+            continue;
+        }
+        const auto crowd = sellloot::crowdAt(lootCrowd(), vendor, now);
+        if (crowd >= sellloot::kCrowdMax || vendorUnreached(PChar, row))
+        {
+            continue;
+        }
+        const auto sc = vendorScore(PChar, row) + crowd * sellloot::kCrowdYalms;
+        if (best < 0 || sc < score)
+        {
+            best  = vendor;
+            score = sc;
+        }
+    }
+    return best;
+}
+
+} // namespace
+
+auto shopLootIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!sellLootOn() || !shoppingOn() || PChar == nullptr || PChar->loc.zone == nullptr || bot.shop || bot.citizen || tick < bot.lootSellAt)
+    {
+        return false;
+    }
+    // One look per bot in 30 seconds, each in its own second.
+    if (!wageWindow(bot, tick))
+    {
+        return false;
+    }
+    if (bot.withPlayer || lentBot(bot) || playerHelpRole(bot) || bot.fishing || bot.crafting || bot.gather || bot.bazaar || auctionBusy(bot) || bot.mission ||
+        bot.hourglass)
+    {
+        return false;
+    }
+    const bool inParty = PChar->PParty != nullptr;
+    // A bot party only where it idles in a town. A camp is never left for this (PARTY_COHESION).
+    if (inParty && (partyHasRealPlayer(PChar->PParty) || !inCity(PChar) || bot.headingOut || bot.returnUntil != timer::time_point{}))
+    {
+        return false;
+    }
+    if (PChar->PAI == nullptr || PChar->PAI->IsEngaged() || PChar->isDead() || PChar->isInEvent() || PChar->status != xi::Status::Normal)
+    {
+        return false;
+    }
+    const auto wait = [&](const std::int64_t ms) { bot.lootSellAt = tick + std::chrono::milliseconds(ms); };
+
+    sellloot::GoFacts facts;
+    facts.party       = inParty;
+    facts.broke       = tick < bot.brokeUntil;
+    const bool field  = bot.activitySpot.has_value() && (bot.activity == Activity::Solo || bot.activity == Activity::Seeking ||
+                                                        bot.activity == Activity::Farm || bot.activity == Activity::Gather);
+    facts.tied        = field || bot.toStarter || bot.partyMeet.has_value() || (moveFreeOn() && tick < bot.shopCrossAfter);
+    auto best         = lootVendor(PChar, true, tick);
+    facts.near        = best >= 0;
+    if (!facts.near && (inParty || !facts.broke || facts.tied))
+    {
+        return false;
+    }
+    facts.slots = sellableSlots(bot, PChar);
+    facts.value = facts.slots > 0 ? surplusValue(bot, PChar) : 0;
+    const auto plan = sellloot::go(facts);
+    if (plan == sellloot::Go::No)
+    {
+        wait(2LL * 60 * 1000);
+        return false;
+    }
+    if (plan == sellloot::Go::Far)
+    {
+        best = lootVendor(PChar, false, tick);
+        if (best < 0)
+        {
+            wait(2LL * 60 * 1000);
+            return false;
+        }
+    }
+    beginTrip(bot, PChar, static_cast<uint16>(best), true, tick);
+    wait(plan == sellloot::Go::Far ? sellloot::kFarWaitMs : sellloot::kNearWaitMs);
+    bot.lootRetryAt = tick + std::chrono::milliseconds(sellloot::kNearWaitMs);
+    if (!bot.shop)
+    {
+        return false;
+    }
+    bot.shop->loot      = true;
+    bot.shop->partyTown = inParty;
+    bot.brokeUntil      = {};
+    sellloot::noteCrowd(lootCrowd(), static_cast<uint16>(best), partyLocalMs(tick));
+    return true;
+}
+
+auto lootForSale(const Bot& bot, CCharEntity* PChar) -> int
+{
+    return PChar != nullptr ? sellableSlots(bot, PChar) : 0;
+}
+
+auto lootDropSpare(const Bot& bot, CCharEntity* PChar, const uint16 itemId) -> bool
+{
+    const auto* PItem = xi::items::lookup(itemId);
+    if (PChar == nullptr || PItem == nullptr || questitems::wanted(itemId))
+    {
+        return false;
+    }
+    // What it saves for, what its craft is short of, and the crystals of a rank mission it is on.
+    const bool supply = bot.supply.item == itemId && bot.supply.source != 0 && bot.supply.source != kSupplyNone && timer::now() < bot.supply.until;
+    const bool rank   = PItem->getAHCat() == 35 && (bot.rankHold || (bot.mission && bot.mission->rank));
+    // An unlearned scroll is kept by lootKeepWhy (keptScroll needs SMALL_PURSE, and so does this switch). What the auction house
+    // or the storehouse has a price for would be held back in the bag and count for nothing there, so it is not spare here.
+    if (itemId == bot.coreFundItem || itemId == bot.wageItem || supply || rank || auctionHoldsReplaced(bot, PItem))
+    {
+        return false;
+    }
+    return lootKeepWhy(bot, PChar, PItem, true) == sellloot::Keep::Sell;
+}
+
+auto lootHeldValue(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> uint32
+{
+    if (PChar == nullptr || (bot.lootHeldAt == tick && tick != timer::time_point{}))
+    {
+        return PChar != nullptr ? bot.lootHeld : 0;
+    }
+    // Judging a whole bag is dear, so it is done when the bag changed, and once a minute for what the print does not see.
+    const auto print = sellFingerprint(bot, PChar, freeRoom(PChar));
+    if (print == bot.lootHeldBag && bot.lootHeldAt != timer::time_point{} && tick - bot.lootHeldAt < std::chrono::minutes(1))
+    {
+        return bot.lootHeld;
+    }
+    bot.lootHeld    = surplusValue(bot, PChar);
+    bot.lootHeldBag = print;
+    bot.lootHeldAt  = tick;
+    return bot.lootHeld;
+}
+
+auto bazaarClaimed(const Bot& bot, CCharEntity* PChar, const CItem* PItem) -> bool
+{
+    if (sellLootOn() && PItem != nullptr && PItem->getCharPrice() == 0)
+    {
+        sellloot::ClaimFacts facts;
+        facts.sitting = bot.egFarm || bot.townBazaar || bot.bazaar.has_value() || bot.activity == Activity::Bazaar;
+        facts.offered = bot.bazaarOffer;
+        facts.sat     = bot.bazaarSat;
+        facts.expired = timer::now() >= bot.bazaarClaimUntil;
+        facts.counter = bot.shop.has_value();
+        if (!sellloot::bazaarClaims(facts))
+        {
+            return false;
+        }
+    }
+    return bazaarProtects(bot, PChar, PItem);
+}
+
+auto lootSpared(const Bot& bot, CCharEntity* PChar, const CItem* PItem, uint32& value, bool& useful) -> bool
+{
+    value  = 0;
+    useful = false;
+    if (!sellLootOn() || PChar == nullptr || PItem == nullptr || lentBot(bot))
+    {
+        return false;
+    }
+    if (questKeeps(PChar, PItem))
+    {
+        return true;
+    }
+    const auto why = lootKeepWhy(bot, PChar, PItem);
+    if (why == sellloot::Keep::Wanted)
+    {
+        return true;
+    }
+    // Seals and the like: no vendor takes them, so the purge does, as before.
+    if (PItem->getBasePrice() == 0 || PItem->hasFlag(xi::ItemFlag::NoSale))
+    {
+        return false;
+    }
+    useful = why != sellloot::Keep::Sell;
+    value = PItem->getBasePrice() * PItem->getQuantity();
+    return true;
+}
+
+void noteLootDeleted(const uint32 value)
+{
+    if (sellLootOn())
+    {
+        ++gilHour().deleted;
+        gilHour().deletedGil += value;
+    }
+}
+
+void noteTravelGil(const sellloot::Hop kind, const uint32 gil, const bool partyTrip)
+{
+    if (sellLootOn())
+    {
+        gilHour().hop(kind, gil, partyTrip);
+    }
+}
+
+void noteKeptGil(const uint32 gil, const bool forSpell)
+{
+    if (sellLootOn())
+    {
+        auto& kept = forSpell ? gilHour().keptSpell : gilHour().keptCap;
+        ++kept.walks;
+        kept.gil += gil;
+    }
+}
+
+auto spellSavings(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> SpellSavings
+{
+    SpellSavings out;
+    if (PChar == nullptr || bot.citizen || lentBot(bot) || !naturalMagicOn() || !smallPurseOn())
+    {
+        return out;
+    }
+    // No counter is asked for: which nation is third, a closed shop or a ferry fare changes by the hour, and the gil is still for the spell.
+    const auto job = PChar->GetMJob();
+    spellfund::Goals goals;
+    goals.sleep     = partySleepFixOn() && (job == xi::Job::BLM || job == xi::Job::RDM) && castReady(PChar, sleepfix::kSleep) &&
+                      !scrollHeld(bot, PChar, sleepfix::kSleep, tick);
+    goals.cureIi    = healergoal::wants(healerSpellGoalsOn(), static_cast<uint8>(job)) && castReady(PChar, healergoal::kCureIi) &&
+                      !scrollHeld(bot, PChar, healergoal::kCureIi, tick);
+    goals.floor     = shopGilFloor();
+    goals.shopPrice = static_cast<double>(settingOr<float>("main.SHOP_PRICE", 1.0f));
+    out.need        = spellfund::need(goals);
+    out.goal        = spellfund::goalName(goals);
+    if (bot.shop && !bot.shop->selling)
+    {
+        const auto& trip = *bot.shop;
+        const auto  lists = [&](const uint16 item) { return std::any_of(trip.line, trip.line + trip.count, [item](const ShopBuy& want) { return want.item == item; }); };
+        auto        buys  = goals;
+        buys.sleep        = goals.sleep && lists(sleepfix::kSleepScroll);
+        buys.cureIi       = goals.cureIi && lists(healergoal::kScroll);
+        out.buying        = spellfund::need(buys);
+    }
+    return out;
+}
+
+void noteGilHour(const Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (!sellLootOn())
+    {
+        return;
+    }
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+    }
+    if (tick >= next)
+    {
+        ShowInfoFmt("{}", sellloot::hourLine(gilHour()));
+        gilHour().clear();
+        next = tick + std::chrono::hours(1);
+    }
+    if (PChar != nullptr && !bot.citizen && !lentBot(bot) && wageWindow(bot, tick))
+    {
+        gilHour().purse[bot.charId] = { sellloot::band(PChar->GetMLevel()), gilOf(PChar) };
+    }
+}
+
 auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     tickprof::Span errand(tickprof::Part::Errand);
@@ -5798,6 +6666,10 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
         auctionBusy(bot))
     {
         return false;
+    }
+    if (shopLootIfNeeded(bot, PChar, tick))
+    {
+        return true;
     }
     // The wage may leave a starter camp. The focus still blocks the ordinary full-bag sell below.
     // An unpaid price does not. The full-bag path is skipped only once the bag is full and a wage
@@ -5838,7 +6710,9 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     }
     // The same stacks price higher on a bazaar. Leave them for that sit; do not walk them to an NPC.
     // After the sit, still do not vendor them. Vendoring is only the fallback when Jeuno is not loaded yet.
-    if (bazaarOn() && bot.bazaarOffer && bot.bazaarRicher && (bot.bazaarSat || bazaarCanReach(bot, PChar)))
+    // SELL_LOOT: only while the claim lasts.
+    const bool claimOver = sellLootOn() && (bot.bazaarSat || tick >= bot.bazaarClaimUntil);
+    if (!claimOver && bazaarOn() && bot.bazaarOffer && bot.bazaarRicher && (bot.bazaarSat || bazaarCanReach(bot, PChar)))
     {
         return false;
     }
@@ -5869,7 +6743,8 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
-    const bool worth = freeing >= kSellSlots || (room == 0 && freeing >= 1);
+    // SELL_LOOT: under five free slots one stack is worth it, or the bag stays just too full to farm with.
+    const bool worth = freeing >= kSellSlots || ((room == 0 || sellLootOn()) && freeing >= 1);
     if (!worth)
     {
         if (!backoff)
@@ -5960,6 +6835,15 @@ auto shopSellIfNeeded(Bot& bot, CCharEntity* PChar, const timer::time_point tick
     {
         return false;
     }
+    // SELL_LOOT: a walk to another zone has to pay. The bag is looked at again when it changes, as after "not worth it".
+    if (sellLootOn() && static_cast<uint16>(PChar->getZone()) != shops::kVendors[static_cast<uint16>(best)].zone &&
+        !sellloot::farWorth(surplusValue(bot, PChar)))
+    {
+        bot.shopSellAfter = tick + kSellWait;
+        bot.shopSellSeen  = sellFingerprint(bot, PChar, room);
+        bot.shopSellScan  = tick;
+        return false;
+    }
     beginTrip(bot, PChar, static_cast<uint16>(best), true, tick);
     if (!bot.shop)
     {
@@ -6037,7 +6921,8 @@ auto shopHoldsLoot(const Bot& bot, CCharEntity* PChar) -> bool
         }
         return false;
     }
-    return true;
+    // SELL_LOOT: with nothing for sale there is nothing to wait for, and the purge makes the room.
+    return !sellLootOn() || sellableSlots(bot, PChar) > 0;
 }
 
 namespace
@@ -6139,9 +7024,64 @@ auto bazaarZoneId(const Bot& bot) -> xi::ZoneId
     return static_cast<xi::ZoneId>(kUpperJeuno);
 }
 
+// NPC_REACH_FIX: the row this zone uses, put on the mesh the first time the zone is asked for on this map. A spot with no
+// ground under it is left out, with one line. A zone with no mesh keeps its points.
+struct GroundSpot
+{
+    position_t pos{};
+    bool       ok{};
+};
+
+auto groundRow(const xi::ZoneId zone) -> const std::array<GroundSpot, 6>&
+{
+    static std::map<uint16, std::array<GroundSpot, 6>> rows;
+    static const std::array<GroundSpot, 6>             none{};
+    const auto                                         id = static_cast<uint16>(zone);
+    if (const auto it = rows.find(id); it != rows.end())
+    {
+        return it->second;
+    }
+    auto* PZone = zoneutils::GetZone(zone);
+    if (PZone == nullptr)
+    {
+        return none;
+    }
+    auto&       out  = rows[id];
+    auto*       mesh = PZone->navMesh();
+    const auto& from = npcreach::bazaarRow(id);
+    for (std::size_t i = 0; i < from.size(); ++i)
+    {
+        const auto& row = from[i];
+        out[i].pos      = position_t{ row.x, row.y, row.z, 0, row.rot };
+        if (mesh == nullptr)
+        {
+            out[i].ok = true;
+            continue;
+        }
+        const auto near = navClosest(mesh, out[i].pos, true);
+        out[i].ok       = near.point && distance(*near.point, out[i].pos, true) <= npcreach::kGroundFlat &&
+                    std::fabs(near.point->y - out[i].pos.y) <= npcreach::kGroundDrop;
+        if (out[i].ok)
+        {
+            // The mesh's x and z. The height stays the floor's own: the mesh runs a little above it.
+            out[i].pos.x = near.point->x;
+            out[i].pos.z = near.point->z;
+        }
+        else
+        {
+            ShowInfoFmt("bots: bazaar spot {} in {} skipped: no ground at {:.1f},{:.1f},{:.1f}", i, zoneLabel(zone), row.x, row.y, row.z);
+        }
+    }
+    return out;
+}
+
 auto spotCount(const xi::ZoneId zone) -> uint8
 {
     const auto id = static_cast<uint16>(zone);
+    if (npcReachFixOn())
+    {
+        return static_cast<uint8>(npcreach::bazaarRow(id).size());
+    }
     if (id == kPortJeuno)
     {
         return static_cast<uint8>(std::size(kPortRow));
@@ -6156,6 +7096,10 @@ auto spotCount(const xi::ZoneId zone) -> uint8
 auto spotPos(const xi::ZoneId zone, const uint8 index) -> position_t
 {
     const auto id = static_cast<uint16>(zone);
+    if (npcReachFixOn())
+    {
+        return groundRow(zone)[index].pos;
+    }
     if (id == kPortJeuno)
     {
         return rowPos(kPortRow[index]);
@@ -6524,9 +7468,25 @@ auto nearSeller(CZone* PZone, const position_t& pos, const uint32 self) -> bool
     return hit;
 }
 
+// BAZAAR_STUCK_FIX: spots a bazaar walk gave up on, and the per-bot cooldown. Bounded (bot_bazaar_stuck.h).
+auto stuckBook() -> bazaarstuck::Book&
+{
+    static bazaarstuck::Book book;
+    return book;
+}
+
+auto stuckFixOn() -> bool
+{
+    return settingOr<bool>("bots.BAZAAR_STUCK_FIX", false);
+}
+
 auto spotOk(CCharEntity* PChar, const xi::ZoneId zone, const uint8 index) -> bool
 {
     if (holdTaken(zone, index, PChar->id))
+    {
+        return false;
+    }
+    if (stuckFixOn() && bazaarstuck::spotBanned(stuckBook(), PChar->id, static_cast<uint16>(zone), index, timer::now()))
     {
         return false;
     }
@@ -6535,17 +7495,17 @@ auto spotOk(CCharEntity* PChar, const xi::ZoneId zone, const uint8 index) -> boo
     {
         return true;
     }
+    if (npcReachFixOn() && !groundRow(zone)[index].ok)
+    {
+        return false;
+    }
     const auto pos = spotPos(zone, index);
     if (nearLine(zone, pos) || nearNpc(PZone, pos) || nearSeller(PZone, pos, PChar->id))
     {
         return false;
     }
-    // PATH_GUARD: a doorway or the front of an NPC. The 12-yalm line check and the 2.5-yalm seller gap above
+    // A doorway or the front of an NPC. The 12-yalm line check and the 2.5-yalm seller gap above
     // already cover "3 yalms from a zone line" and "2 yalms apart".
-    if (!pathGuard())
-    {
-        return true;
-    }
     bool bad = false;
     PZone->ForEachNpc(
         [&](CNpcEntity* PNpc)
@@ -6789,6 +7749,61 @@ auto bazaarOn() -> bool
     return settingOr<bool>("bots.BAZAAR", false);
 }
 
+auto bazaarStuckFixOn() -> bool
+{
+    return stuckFixOn();
+}
+
+void noteBazaarStuck(const Bot& bot, const bool offMesh, const timer::time_point tick)
+{
+    if (!stuckFixOn() || !bot.bazaar || !bot.activitySpot || bot.townBazaar)
+    {
+        return;
+    }
+    // Only the walk to the spot itself bans it. A give-up at a line, a door or in another zone is not this spot's fault.
+    auto*      PChar   = bot.entity();
+    const bool atSpot  = PChar != nullptr && PChar->getZone() == bot.activitySpot->zone && walkBlocked(bot.charId, bot.activitySpot->pos);
+    const auto zone    = static_cast<uint16>(bot.activitySpot->zone);
+    const auto index   = bot.bazaar->spot;
+    const auto verdict = bazaarstuck::noteStuck(stuckBook(), bot.charId, zone, index, atSpot, atSpot && offMesh, tick);
+    if (verdict.banned)
+    {
+        ShowInfoFmt("bots: {} bans bazaar spot {} in {} for 30 min ({}){}", bot.name, index, zoneLabel(bot.activitySpot->zone),
+                    verdict.serverWide ? "off mesh, every bot" : "this bot", verdict.cooldown ? "; bazaar cools down 10 min" : "");
+    }
+    else if (verdict.cooldown)
+    {
+        ShowInfoFmt("bots: {} bazaar cools down 10 min (stuck on the way to {})", bot.name, zoneLabel(bot.activitySpot->zone));
+    }
+}
+
+void forgetBazaarStuck(const uint32 charId)
+{
+    bazaarstuck::forget(stuckBook(), charId);
+}
+
+void bazaarStuckCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (!stuckFixOn())
+    {
+        return;
+    }
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::hours(1);
+    auto& book = stuckBook();
+    ShowInfoFmt("{}", bazaarstuck::censusLine(book.count));
+    book.count = {};
+}
+
 auto townHasSellable(Bot& bot, CCharEntity* PChar) -> bool
 {
     if (PChar == nullptr)
@@ -6887,6 +7902,7 @@ void noteBazaarStock(Bot& bot, const Activity which, const char* reason)
     {
         bot.bazaarSat  = false;
         bot.bazaarRest = {};
+        bot.bazaarClaimUntil = timer::now() + std::chrono::milliseconds(sellloot::kClaimMs);
     }
 }
 
@@ -6933,6 +7949,10 @@ auto bazaarPreferSell(const Bot& bot, CCharEntity* PChar, const timer::time_poin
     {
         return false;
     }
+    if (stuckFixOn() && bazaarstuck::coolingDown(stuckBook(), bot.charId, tick))
+    {
+        return false;
+    }
     const auto room = freeRoom(PChar);
     return room >= 0 && room < kBagRoom && bazaarCanReach(bot, PChar);
 }
@@ -6942,6 +7962,14 @@ auto startBazaar(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> 
     // A town-life sit shares bot.bazaar. townBazaarYield closes it before this is called.
     if (!bazaarOn() || PChar == nullptr || PChar->isDead() || bot.citizen || PChar->PParty != nullptr || !bot.bazaarOffer || tick < bot.bazaarRest ||
         bot.townBazaar)
+    {
+        return false;
+    }
+    if (stuckFixOn() && bazaarstuck::coolingDown(stuckBook(), bot.charId, tick))
+    {
+        return false;
+    }
+    if (meetErrandWaits(bot, "bazaar"))
     {
         return false;
     }
@@ -7020,6 +8048,24 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     {
         return endSit(bot, packets, bazaarOn() || bot.egSit || bot.townBazaar ? "no spot" : "turned off");
     }
+    // Same spot or another zone. Walking up to the mat used to take the tick.
+    // A town-life or farm sit that has begun stays: those callers treat false as "the sit ended".
+    if (meetErrandWaits(bot, "bazaar"))
+    {
+        const bool begunSit = (bot.townBazaar && bot.bazaar->fixed) || bot.egSit;
+        if (bot.activity == Activity::Bazaar)
+        {
+            stopActivity(bot, tick, "meet");
+            return false;
+        }
+        if (!begunSit)
+        {
+            endSit(bot, packets, "meet");
+            bot.bazaar.reset();
+            return false;
+        }
+        return true;
+    }
     if (PChar->isDead())
     {
         return endSit(bot, packets, "died");
@@ -7048,6 +8094,10 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             if (moveFreeOn())
             {
                 const auto step = routeFree(PChar, bot.activitySpot->zone, bot.activitySpot->pos, "bazaar", tick, &bot, &packets);
+                if (step == RouteMove::Kept)
+                {
+                    return endSit(bot, packets, "meet");
+                }
                 if (step == RouteMove::Failed)
                 {
                     return endSit(bot, packets, "no path");
@@ -7059,6 +8109,10 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
             }
             else
             {
+                if (meetErrandWaits(bot, "bazaar"))
+                {
+                    return endSit(bot, packets, "meet");
+                }
                 travel(PChar, bot.activitySpot->zone, bot.activitySpot->pos, "bazaar");
                 return true;
             }
@@ -7103,6 +8157,12 @@ auto onBazaarSit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
         if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
         {
             PChar->PAI->PathFind->Clear();
+        }
+        // NPC_REACH_FIX: a row spot has a way to face. A town-life sit has none.
+        if (npcReachFixOn() && !trip.fixed)
+        {
+            PChar->loc.p.rotation = bot.activitySpot->pos.rotation;
+            PChar->updatemask |= UPDATE_POS;
         }
         trip.phase = kPhaseComment;
         return true;

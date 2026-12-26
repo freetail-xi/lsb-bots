@@ -72,70 +72,69 @@ int main()
     // The new one camps only when a healer is among the three. Three damage dealers wait.
     const std::vector<Close> yelika = { { true, true, 100 }, { true, true, 100 }, { true, true, 90 }, { false, false, 100 }, { false, false, 100 }, { false, false, 80 } };
     check(!everyMemberClose(yelika), "old gate refuses 3 of 6");
-    check(!pullWithPresent(false, true, false, 6, 3, true), "off: 3 of 6 does not open a pull");
-    check(pullWithPresent(true, true, false, 6, 3, true), "on: 3 of 6 with a healer opens a pull");
-    check(!pullWithPresent(true, true, false, 6, 3, false), "on: 3 of 6 with no healer waits");
-    check(!pullWithPresent(true, true, false, 6, 2, true), "on: 2 of 6 waits");
-    check(pullWithPresent(true, true, false, 6, 4, true), "on: 4 of 6 with a healer opens a pull");
-    check(!pullWithPresent(true, true, false, 6, 5, false), "on: 5 of 6 with the healer away waits");
-    check(!pullWithPresent(true, false, false, 6, 6, true), "not arrived: no pull from this rule");
-    check(!pullWithPresent(true, true, true, 6, 6, true), "real player party does not open a pull");
+    // The switch-off assertion (3 of 6 does not open a pull) was removed with ARRIVED_CAMP_CAP.
+    check(pullWithPresent(true, false, 6, 3, true), "3 of 6 with a healer opens a pull");
+    check(!pullWithPresent(true, false, 6, 3, false), "3 of 6 with no healer waits");
+    check(!pullWithPresent(true, false, 6, 2, true), "2 of 6 waits");
+    check(pullWithPresent(true, false, 6, 4, true), "4 of 6 with a healer opens a pull");
+    check(!pullWithPresent(true, false, 6, 5, false), "5 of 6 with the healer away waits");
+    check(!pullWithPresent(false, false, 6, 6, true), "not arrived: no pull from this rule");
+    check(!pullWithPresent(true, true, 6, 6, true), "real player party does not open a pull");
 
-    check(!pullWithPresent(true, true, false, 2, 1, true) && pullWithPresent(true, true, false, 2, 2, true), "duo needs both, and a healer");
-    check(!pullWithPresent(true, true, false, 2, 2, false), "duo with no healer waits");
-    check(pullWithPresent(true, true, false, 1, 1, true), "solo healer needs itself");
-    check(!pullWithPresent(true, true, false, 1, 1, false), "solo with no healer waits");
-    check(!pullWithPresent(true, true, false, 0, 0, true), "empty party");
+    check(!pullWithPresent(true, false, 2, 1, true) && pullWithPresent(true, false, 2, 2, true), "duo needs both, and a healer");
+    check(!pullWithPresent(true, false, 2, 2, false), "duo with no healer waits");
+    check(pullWithPresent(true, false, 1, 1, true), "solo healer needs itself");
+    check(!pullWithPresent(true, false, 1, 1, false), "solo with no healer waits");
+    check(!pullWithPresent(true, false, 0, 0, true), "empty party");
 
     check(presentBar(6, 4, true) && presentBar(6, 3, true) && !presentBar(6, 3, false) && !presentBar(6, 2, true), "healer bar");
 
     // Scope: the skip runs only for the post-arrival pull. An established camp keeps today's hold.
-    check(postArrival(true, true, false, true, false, false, false), "post-arrival");
-    check(!postArrival(true, true, false, true, true, false, false), "ordered camp is not this arrival");
-    check(!postArrival(true, true, false, true, false, true, false), "mission pull is not this arrival");
-    check(!postArrival(true, true, true, true, false, false, false), "a farm is not this arrival");
-    check(!postArrival(true, true, false, false, false, false, false), "alliance refill (no camp average) is not this arrival");
-    check(!postArrival(true, true, false, true, false, false, true), "real player party is not this arrival");
-    check(!postArrival(false, true, false, true, false, false, false), "off: not this arrival");
+    check(postArrival(true, false, true, false, false, false), "post-arrival");
+    check(!postArrival(true, false, true, true, false, false), "ordered camp is not this arrival");
+    check(!postArrival(true, false, true, false, true, false), "mission pull is not this arrival");
+    check(!postArrival(true, true, true, false, false, false), "a farm is not this arrival");
+    check(!postArrival(true, false, false, false, false, false), "alliance refill (no camp average) is not this arrival");
+    check(!postArrival(true, false, true, false, false, true), "real player party is not this arrival");
+    // "off: not this arrival" was removed with ARRIVED_CAMP_CAP.
 
     // Far members do not hold the pull once the healer bar is met. A real player's party still waits.
     // An established camp (arrived state false) does not take this skip, healer or not.
-    check(skipFarHold(true, true, false, true, 6, 3, true), "away bot skipped at 3 with a healer");
-    check(!skipFarHold(true, true, false, true, 6, 3, false), "away bot holds when no healer is here");
-    check(!skipFarHold(true, true, false, true, 6, 5, false), "healer walking back: the party waits");
-    check(!skipFarHold(true, true, false, true, 6, 2, true), "away bot holds at 2");
-    check(!skipFarHold(true, true, true, true, 6, 6, true), "real player party waits");
-    check(!skipFarHold(true, true, false, false, 6, 6, true), "same zone is not a far hold");
-    check(!skipFarHold(false, true, false, true, 6, 6, true), "off: far hold stays");
-    check(!skipFarHold(true, false, false, true, 6, 5, true), "established camp does not skip");
+    check(skipFarHold(true, false, true, 6, 3, true), "away bot skipped at 3 with a healer");
+    check(!skipFarHold(true, false, true, 6, 3, false), "away bot holds when no healer is here");
+    check(!skipFarHold(true, false, true, 6, 5, false), "healer walking back: the party waits");
+    check(!skipFarHold(true, false, true, 6, 2, true), "away bot holds at 2");
+    check(!skipFarHold(true, true, true, 6, 6, true), "real player party waits");
+    check(!skipFarHold(true, false, false, 6, 6, true), "same zone is not a far hold");
+    // "off: far hold stays" was removed with ARRIVED_CAMP_CAP.
+    check(!skipFarHold(false, false, true, 6, 5, true), "established camp does not skip");
 
     // Invites after arrival: same zone, or a walk inside the hop cap when parties walk.
-    // MOVE_PARTY off warps, so a far invite is not refused here. Off and not-yet-arrived stay on today's path.
-    check(inviteOk(false, true, false, true, false), "off: a far invite is not refused here");
-    check(inviteOk(true, false, false, true, false), "not arrived: today's invites");
-    check(inviteOk(true, true, true, true, false), "arrived: same zone");
-    check(inviteOk(true, true, false, true, true), "arrived, walking: inside the hop cap");
-    check(!inviteOk(true, true, false, true, false), "arrived, walking: over the hop cap");
-    check(inviteOk(true, true, false, false, false), "arrived, MOVE_PARTY off: a far invite is not refused here");
+    // MOVE_PARTY off warps, so a far invite is not refused here. Not-yet-arrived stays on the old path.
+    // "off: a far invite is not refused here" was removed with ARRIVED_CAMP_CAP.
+    check(inviteOk(false, false, true, false), "not arrived: today's invites");
+    check(inviteOk(true, true, true, false), "arrived: same zone");
+    check(inviteOk(true, false, true, true), "arrived, walking: inside the hop cap");
+    check(!inviteOk(true, false, true, false), "arrived, walking: over the hop cap");
+    check(inviteOk(true, false, false, false), "arrived, MOVE_PARTY off: a far invite is not refused here");
 
-    check(!noPullDropDue(true, true, false, kNoPullMs - 1, true), "19:59.999 no drop");
-    check(noPullDropDue(true, true, false, kNoPullMs, true), "20:00 drops");
-    check(noPullDropDue(true, true, false, kNoPullMs + 60'000, true), "past 20 min drops");
-    check(!noPullDropDue(false, true, false, kNoPullMs, true), "off: no drop");
-    check(!noPullDropDue(true, false, false, kNoPullMs, true), "not arrived: no drop");
-    check(!noPullDropDue(true, true, true, kNoPullMs * 2, true), "a Pull: no drop");
-    check(!noPullDropDue(true, true, false, kNoPullMs, false), "fighting, resting or raising: no drop");
+    check(!noPullDropDue(true, false, kNoPullMs - 1, true), "19:59.999 no drop");
+    check(noPullDropDue(true, false, kNoPullMs, true), "20:00 drops");
+    check(noPullDropDue(true, false, kNoPullMs + 60'000, true), "past 20 min drops");
+    // "off: no drop" was removed with ARRIVED_CAMP_CAP.
+    check(!noPullDropDue(false, false, kNoPullMs, true), "not arrived: no drop");
+    check(!noPullDropDue(true, true, kNoPullMs * 2, true), "a Pull: no drop");
+    check(!noPullDropDue(true, false, kNoPullMs, false), "fighting, resting or raising: no drop");
 
     // The rank winner may be a far or dead bot. Naming them opens a Pull that never runs and clears the drop clock.
-    check(pullerOk(false, false, false, false), "off: today's puller");
-    check(pullerOk(true, true, true, true), "on: alive at the spot");
-    check(!pullerOk(true, false, true, true), "on: another zone cannot pull");
-    check(!pullerOk(true, true, false, true), "on: a dead bot cannot pull");
-    check(!pullerOk(true, true, true, false), "on: in the zone but not at the spot");
-    check(!unnamedPuller(false, false, false), "off: a puller is still named");
-    check(unnamedPuller(true, false, false), "on: far winner and nobody at the spot");
-    check(!unnamedPuller(true, false, true), "on: someone at the spot is named instead");
-    check(!unnamedPuller(true, true, false), "on: the winner is already here");
+    // "off: today's puller" and "off: a puller is still named" were removed with ARRIVED_CAMP_CAP.
+    check(pullerOk(true, true, true), "alive at the spot");
+    check(!pullerOk(false, true, true), "another zone cannot pull");
+    check(!pullerOk(true, false, true), "a dead bot cannot pull");
+    check(!pullerOk(true, true, false), "in the zone but not at the spot");
+    check(unnamedPuller(false, false), "far winner and nobody at the spot");
+    check(!unnamedPuller(false, true), "someone at the spot is named instead");
+    check(!unnamedPuller(true, false), "the winner is already here");
 
     // An unwalkable table center leaves the leader outside the drift. That must not become a Pull.
     check(!spotNearEnough(true, kSpotDrift + 1.0f), "table spot past the drift");
@@ -150,9 +149,10 @@ int main()
     check(whole.level == 24 && whole.toughest == 2, "off: sized from the whole party");
     check(here.level == 20 && here.toughest == 0 && here.shortCapped, "on: sized from who is present");
     check(here.level + here.toughest <= local.level + local.toughest, "present sizing does not raise the local-first window");
-    check(!sizeByPresent(false, true) && !sizeByPresent(true, false) && sizeByPresent(true, true), "sizing only for this arrival");
+    // The switch-off arm (!sizeByPresent(false, true)) was removed with ARRIVED_CAMP_CAP.
+    check(!sizeByPresent(false) && sizeByPresent(true), "sizing only for this arrival");
 
-    // The 20-minute row. A gap, another party, or another zone starts it over. Switch off, not leader, or no party drops it.
+    // The 20-minute row. A gap, another party, or another zone starts it over. Not the leader, or no party, drops it.
     auto stamp = stepNoPull({}, true, 7, 104, 1'000);
     check(stamp.sinceMs == 1'000 && noPullAgeMs(stamp, 1'000 + kNoPullMs) == kNoPullMs, "clock runs");
     stamp = stepNoPull(stamp, true, 7, 104, 1'000 + kStampGapMs);
@@ -166,10 +166,10 @@ int main()
     check(stamp.sinceMs == gapAt + 2'000, "another zone restarts the clock");
     stamp = stepNoPull(stamp, false, 8, 109, gapAt + 3'000);
     check(stamp.sinceMs == 0 && stamp.seenMs == 0, "not active clears the clock");
-    check(dropNoPullRow(false, true, true), "switch off drops the row");
-    check(dropNoPullRow(true, false, true), "not the leader drops the row");
-    check(dropNoPullRow(true, true, false), "no party drops the row");
-    check(!dropNoPullRow(true, true, true), "the leader keeps the row");
+    // "switch off drops the row" was removed with ARRIVED_CAMP_CAP.
+    check(dropNoPullRow(false, true), "not the leader drops the row");
+    check(dropNoPullRow(true, false), "no party drops the row");
+    check(!dropNoPullRow(true, true), "the leader keeps the row");
 
     if (failed != 0)
     {

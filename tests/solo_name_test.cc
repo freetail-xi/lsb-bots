@@ -39,7 +39,6 @@ int main()
     check(soloDeathName("Onyx") == "onyx" && soloDeathName("Onyx") != "onyx quadav", "the species alone is not the whole name");
     check(soloDeathName("").empty() && soloDeathName("___").empty() && soloDeathName("A") == "a", "empty, only breaks, and one letter");
 
-    check(std::string(engageKeptLabel(EngageKept::Off)) == "switch off", "switch off");
     check(std::string(engageKeptLabel(EngageKept::Party)) == "party", "party");
     check(std::string(engageKeptLabel(EngageKept::Ordered)) == "ordered", "ordered");
     check(std::string(engageKeptLabel(EngageKept::NotChosen)) == "not chosen", "not chosen");

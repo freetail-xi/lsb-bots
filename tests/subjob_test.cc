@@ -54,11 +54,12 @@ int main()
     check(sj::take(true, 30, 30, 0, false, false) == sj::Take::Now, "lv 30 no walk: tries the step");
 
     // allowTough relaxes the even-only farm refusal. It does not refuse a mob the old rule kept.
-    check(!qg::runnerFarmRefused(true, false, qg::kTough, true, true), "allow tough: Tough, even-only, kept");
-    check(qg::runnerFarmRefused(true, false, qg::kVeryTough, true, true), "allow tough: Very Tough, even-only, still refused");
-    check(!qg::runnerFarmRefused(false, false, qg::kVeryTough, false, true), "allow tough: Very Tough with both farm switches off stays kept");
-    check(!qg::runnerFarmRefused(true, true, qg::kVeryTough, true, true), "allow tough: a party is never refused");
-    check(qg::runnerFarmRefused(true, false, qg::kTough, true, false), "allow tough off: Tough, even-only, refused");
+    // The old "both farm switches off keeps Very Tough" case was the retired even-only switch.
+    check(!qg::runnerFarmRefused(false, qg::kTough, true), "allow tough: Tough, even-only, kept");
+    check(qg::runnerFarmRefused(false, qg::kVeryTough, true), "allow tough: Very Tough, even-only, still refused");
+    // The old "Very Tough is still refused with SAFE_SOLO_PICKS off" case was the retired switch.
+    check(!qg::runnerFarmRefused(true, qg::kVeryTough, true), "allow tough: a party is never refused");
+    check(qg::runnerFarmRefused(false, qg::kTough, false), "allow tough off: Tough, even-only, refused");
 
     qg::FarmCandidate tough;
     tough.up       = true;
@@ -110,22 +111,19 @@ int main()
     check(sj::askOutcome(sj::HeardReply::Wait, true, true, true) == sj::HeardReply::Yes, "outcome: they joined");
     check(sj::askOutcome(sj::HeardReply::Wait, false, false, false) == sj::HeardReply::Wait, "outcome: still waiting");
 
-    // Switch off: the old rank, including a walk over the hop cap.
-    check(sj::farmKept(false, false, false, true, false), "route fix off: a far drop stays");
-    check(sj::farmKept(false, true, false, true, false), "route fix off: the quest zone stays");
-
-    // Switch on. Inside the hop cap stays whether or not the quest zone has a spawn. Over the cap is dropped.
-    check(sj::farmKept(true, true, false, true, false), "route fix: the quest zone is kept, down or over the cap");
-    check(sj::farmKept(true, false, true, true, false), "route fix: a drop where the bot stands is kept");
-    check(sj::farmKept(true, false, false, true, true), "route fix: inside the hop cap stays even when the quest zone has a spawn");
-    check(sj::farmKept(true, false, false, false, true), "route fix: inside the hop cap stays when the quest zone has no spawn");
-    check(!sj::farmKept(true, false, false, true, false), "route fix: over the hop cap is dropped when the quest zone has a spawn");
-    check(!sj::farmKept(true, false, false, false, false), "route fix: over the hop cap is dropped with no quest-zone spawn");
+    // The old "route fix off: a far drop stays" cases were the retired switch.
+    // Inside the hop cap stays whether or not the quest zone has a spawn. Over the cap is dropped.
+    check(sj::farmKept(true, false, true, false), "route fix: the quest zone is kept, down or over the cap");
+    check(sj::farmKept(false, true, true, false), "route fix: a drop where the bot stands is kept");
+    check(sj::farmKept(false, false, true, true), "route fix: inside the hop cap stays even when the quest zone has a spawn");
+    check(sj::farmKept(false, false, false, true), "route fix: inside the hop cap stays when the quest zone has no spawn");
+    check(!sj::farmKept(false, false, true, false), "route fix: over the hop cap is dropped when the quest zone has a spawn");
+    check(!sj::farmKept(false, false, false, false), "route fix: over the hop cap is dropped with no quest-zone spawn");
 
     check(sj::preferCandidate(true, true, qg::kEvenMatch, true, false), "prefer: Even Match counts");
     check(!sj::preferCandidate(true, true, qg::kTough, true, false), "prefer: Tough does not count while even-only");
     check(sj::preferCandidate(true, true, qg::kTough, true, true), "prefer: Tough counts when allow-tough");
-    check(sj::preferCandidate(true, true, qg::kTough, false, false), "prefer: Tough counts when even-only is off");
+    check(sj::preferCandidate(true, true, qg::kTough, false, false), "prefer: Tough counts when the filter is off (a party)");
     check(!sj::preferCandidate(true, true, qg::kVeryTough, true, true), "prefer: Very Tough does not count");
     check(!sj::preferCandidate(false, true, qg::kEvenMatch, false, false), "prefer: another zone does not set it");
 

@@ -354,7 +354,8 @@ auto parse(const std::string& text, const std::vector<std::string>* names = null
     // did not take ("don't attack, I'll get it").
     // "nice kill", "we're killing it", "kill time", and "don't kill" are chat. "stop" is still a stop, above.
     const auto killed = attackLine(t, names);
-    const bool helpMe = says(t, "help me") && !says(t, "help with") && !orderHelpRequest(t);
+    // HUNTHELP_FIX: "help me hunt" is a request too ("invite me if you're going to help me hunt" is not an attack).
+    const bool helpMe = says(t, "help me") && !says(t, "help with") && !orderHelpRequest(t, huntHelpFixOn());
     const bool engage = saysAny(t, { "engage", "get it" });
     if (killed.hit)
     {
@@ -394,7 +395,7 @@ auto canCastAny(CCharEntity* PChar, const std::vector<xi::Spell>& spells) -> boo
     return std::ranges::any_of(spells,
                                [&](const xi::Spell id)
                                {
-                                   return spell::CanUseSpell(PChar, id);
+                                   return raiseCastable(PChar, id);
                                });
 }
 
@@ -455,6 +456,10 @@ auto cantNote(CCharEntity* PChar, const Request& request) -> std::string
     {
         return fmt::format("You were just asked to {}, but you can't yet: {}s get it at level {} and you're level {}.", request.what, name, learned,
                            PChar->GetMLevel());
+    }
+    if (!request.spells.empty() && raiseUnlearned(PChar, request.spells.back()))
+    {
+        return fmt::format("You were just asked to {}, but you can't: you never learned that spell, and nobody else here can either.", request.what);
     }
     return fmt::format("You were just asked to {}, but you can't right now (not enough MP, or it's still recharging).", request.what);
 }

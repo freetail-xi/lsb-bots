@@ -78,13 +78,19 @@ struct PullLevels
     // (releaseBoundOver). boundCapped: the bound lowered toughest; beforeBound: toughest without it (the skip window).
     bool boundCapped{};
     int  beforeBound{};
-    // S415 R37b/c (PULL_CLOCK_V2): 6+ at camp with a real healer and no family mark here (pullclock::linkFree, exempt and
-    // set_camp parties too): the link rule is off. Always false with the switch off.
+    // S415 R37b/c: 6+ at camp with a real healer and no family mark here (pullclock::linkFree, exempt and
+    // set_camp parties too): the link rule is off. Always false when party-local is off.
     bool linkFree{};
     // R38 final audit: a Full party whose healer is low (lv<=12 with a melee tank): no linking pack at all (LinkRule::Short).
     bool linksNone{};
     // S415 R47c: the short cap's lowHealerOnly made it lower (4 here: avg + 0, not + 1); the skip line says "low healer".
     bool lowHealerShort{};
+    // PULLSAFE (bot_pull_safe.h): the top without the healer ceiling when that ceiling lowered the con top and the con top
+    // is what limits the pull (0: it did not). Census only.
+    int healerSafeFrom{};
+    // LINKSAFE (PULL_SAFE): the main healer's level the con top was sized with (0: none or the rule is off), for the
+    // Full window line's note (pullsafe::sizedNote).
+    int healerAt{};
 };
 
 // ---- S415 R32 (PARTY_LOCAL_FIRST): the bound on a released window ----
@@ -117,7 +123,7 @@ inline auto releaseBoundOver(const int present, const bool healerOk) -> int
 // real player's party, a farm): the con top only lowers the old window (band and size gap stay), it never raises it.
 inline constexpr int kConGapAny = 99; // with conTop, the size gap does not limit (the ceiling does)
 
-// sizeByPresent: ARRIVED_CAMP_CAP's arrival pull. The gap and the short cap use `present` even when localFirst
+// sizeByPresent: an arrival pull. The gap and the short cap use `present` even when localFirst
 // is off, so a far member's level does not size the pull. An established camp passes false.
 inline auto pullLevelsBase(const int level, const int size, const int avgAll, const bool localFirst, const int present, const int presentAvg,
                            const bool notch, const bool lifted, const std::optional<int> conTop = std::nullopt, const bool conRaise = true,
@@ -555,9 +561,16 @@ inline constexpr std::int64_t kDryRowMs = 30 * 60 * 1000;
 
 using DryRows = std::map<std::uint32_t, std::map<std::uint16_t, std::int64_t>>; // current leader -> camp row -> until (ms)
 
+// QUFIM: a longer mark already on the row (a dry row ban, noteDryRowFor) is kept. Without one this is now + kDryRowMs, as before.
+inline void noteDryRowFor(DryRows& rows, const std::uint32_t leader, const std::uint16_t row, const std::int64_t now, const std::int64_t ms)
+{
+    auto& until = rows[leader][row];
+    until       = std::max(until, now + ms);
+}
+
 inline void noteDryRow(DryRows& rows, const std::uint32_t leader, const std::uint16_t row, const std::int64_t now)
 {
-    rows[leader][row] = now + kDryRowMs;
+    noteDryRowFor(rows, leader, row, now, kDryRowMs);
 }
 
 // The lead changed. The party's dry camps move to the new leader. A row both keys have keeps the later expiry.
@@ -729,7 +742,7 @@ inline void markUnsafe(std::vector<UnsafeCamp>& rows, const std::uint32_t party,
     rows.push_back(UnsafeCamp{ party, zone, level, until });
 }
 
-// ---- S415 R53 (WIPE_GUARD): a repeat wipe at one camp ----
+// ---- S415 R53: a repeat wipe at one camp ----
 // 41.5.32: Kaffokiffa's party wiped 6 times in ~2.5 h in West Sarutabaruta [S] (Crawler lv18-19 aggro, avg 14-15). The
 // 30-min mark expired between wipes (12:17 -> 12:47 -> 12:57). kRepeatWipes wipes of one party in one zone within
 // kRepeatWindowMs mark that zone for kRepeatGuardMs at the party's level + kRepeatGuardLevelOver and below (it keeps

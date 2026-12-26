@@ -196,8 +196,9 @@ int main()
               "R49c 3: an unrecorded campWalks deadline is not adopted");
     }
     {
-        // R49c finding 1 / R49e (PULL_CLOCK_V2 off): aggroOnly freezes stalls; aggroDryRuns keeps BoundDry running for
+        // R49c finding 1 / R49e: aggroOnly freezes stalls; aggroDryRuns keeps BoundDry running for
         // kAggroLatchMs after the last aggro refusal (and while an earned dry mark stands).
+        // The production dry clock that called these was the retired PULL_CLOCK_V2 off path. The helpers stay.
         using preywin::aggroDryRuns;
         using preywin::aggroOnly;
         using preywin::dryClockRuns;

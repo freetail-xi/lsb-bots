@@ -10,6 +10,8 @@
 
 #include "bots.h"
 
+#include "bot_lvl18.h"
+#include "bot_meet_keep.h"
 #include "bot_route.h"
 
 #include "common/logging.h"
@@ -208,6 +210,63 @@ auto holdsAll(CCharEntity* PChar, const BagQuest& quest) -> bool
     return true;
 }
 
+// An open shelf the bot can pay. A closed guild, a rank the bot lacks, or an item no vendor sells is not a price.
+auto openShelfPrice(CCharEntity* PChar, const uint16 itemId, uint32& price) -> bool
+{
+    uint16 zone = 0;
+    bool   open = false;
+    price       = 0;
+    if (!cheapestShelf(PChar, itemId, price, zone, open))
+    {
+        return false;
+    }
+    return open;
+}
+
+// The four pieces are in the bag, or the stew is, or the gil covers an open shelf for whichever is missing.
+// A piece no vendor sells fails that path. The stew shelf is the other way to finish the same step.
+auto bagCanFinish(CCharEntity* PChar, const BagQuest& quest) -> bool
+{
+    if (holdsAll(PChar, quest) || inventoryCount(PChar, kStew) >= 1)
+    {
+        return true;
+    }
+    const int slots = freeSlots(PChar);
+    if (slots < 1)
+    {
+        return false;
+    }
+    const auto gil      = errand::gilOf(PChar);
+    uint64     pieceGil = 0;
+    int        missing  = 0;
+    bool       pieces   = true;
+    for (const auto id : quest.item)
+    {
+        if (id == 0 || inventoryCount(PChar, id) >= 1)
+        {
+            continue;
+        }
+        uint32 price = 0;
+        if (!openShelfPrice(PChar, id, price))
+        {
+            pieces = false;
+            break;
+        }
+        pieceGil += price;
+        ++missing;
+    }
+    if (pieces && missing > 0 && missing <= slots && pieceGil <= gil)
+    {
+        return true;
+    }
+    uint32 stewPrice = 0;
+    if (openShelfPrice(PChar, kStew, stewPrice) && stewPrice <= gil)
+    {
+        return true;
+    }
+    return false;
+}
+
 auto firstMissing(CCharEntity* PChar, const BagQuest& quest) -> uint16
 {
     for (const auto id : quest.item)
@@ -227,7 +286,7 @@ auto seeking(const Bot& bot) -> bool
 
 void release(Bot& bot)
 {
-    endRoute(bot.charId);
+    endRoute(bot.charId, arbiter::PlanKind::Bag);
     bot.bag.reset();
 }
 
@@ -433,6 +492,14 @@ auto seekTurnIn(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const BagQu
 
 auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
+    // The party-meet walk stays. release() would end that route, so the bag is only forgotten.
+    if (meetErrandWaits(bot, "bag"))
+    {
+        bot.bag.reset();
+        bot.bagSeek = 0;
+        bot.bagNext = tick + kCheckGap;
+        return false;
+    }
     auto& trip = *bot.bag;
     if (trip.index >= std::size(kQuests))
     {
@@ -494,6 +561,13 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         if (moveMissionsOn())
         {
             const auto step = routeToZone(PChar, trip.zone, tick, "bag", &bot, &packets, trip.at);
+            if (step == RouteMove::Kept)
+            {
+                bot.bag.reset();
+                bot.bagSeek = 0;
+                bot.bagNext = tick + kCheckGap;
+                return false;
+            }
             if (step == RouteMove::Failed)
             {
                 stopTrip(bot, tick, "no path");
@@ -514,6 +588,13 @@ auto runTrip(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
         }
         if (trip.leftAt == timer::time_point{})
         {
+            if (meetErrandWaits(bot, "bag"))
+            {
+                bot.bag.reset();
+                bot.bagSeek = 0;
+                bot.bagNext = tick + kCheckGap;
+                return false;
+            }
             travel(PChar, trip.zone, trip.at, "bag");
             trip.leftAt  = tick;
             trip.actedAt = {};
@@ -863,6 +944,37 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
     const auto& quest = kQuests[need->index];
     const auto  fame  = jeunoFame(PChar);
 
+    // MEET_KEEPS_TRIP. Accepting, and working toward a missing piece, needs fame and is
+    // refused while a level goal under 18 still has a meet town. The walk to Lower Jeuno
+    // to turn the quest in is checked later, and also needs a finishable turn-in.
+    // Off: the fame checks below are the only gate, as before.
+    meetkeep::BagWork work;
+    work.switchOn = meetKeepsTripOn();
+    if (work.switchOn)
+    {
+        const int  level  = static_cast<int>(PChar->GetMLevel());
+        const auto lv     = static_cast<uint8>(std::min(75, level));
+        const auto nation = static_cast<uint8>(static_cast<std::size_t>(PChar->profile.nation));
+        const auto meet   = partyMeetFor(lv, nation, PChar->getZone());
+        work.fameMet       = fame >= quest.fame;
+        work.level18OrMore = !(bot.goalLeveling && level < kLvl18Level);
+        work.meetInReach   = static_cast<uint16>(meet.town) != 0;
+        if (!meetkeep::bagMayWork(work))
+        {
+            if (!work.fameMet)
+            {
+                noteWait(bot, 0, "Jeuno fame", fmt::format("level {}, needs {}", fame, quest.fame), tick);
+                bot.bagNext = tick + kWaitHour;
+            }
+            else
+            {
+                bot.bagNext = tick + kCheckGap;
+            }
+            (void)meetErrandWaits(bot, "bag");
+            return false;
+        }
+    }
+
     if (need->trade)
     {
         if (!holdsAll(PChar, quest) && inventoryCount(PChar, kStew) < 1 && PChar->PParty != nullptr)
@@ -878,6 +990,12 @@ auto onBags(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool with
         {
             noteWait(bot, 0, "Jeuno fame", fmt::format("level {}, needs {}", fame, quest.fame), tick);
             bot.bagNext = tick + kWaitHour;
+            return false;
+        }
+        // The turn-in walk. Pieces still missing stay on seekTurnIn above. Switch off skips this.
+        if (work.switchOn && !meetkeep::bagMayTurnIn(work, bagCanFinish(PChar, quest)))
+        {
+            bot.bagNext = tick + kCheckGap;
             return false;
         }
         const bool stew = !holdsAll(PChar, quest);

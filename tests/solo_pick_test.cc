@@ -127,8 +127,8 @@ int main()
         ++failed;
     }
 
-    // SAFE_SOLO_PICKS off. One row per function the switch changes, and the result is the
-    // answer from before the gate (f7026fb). A Tough avoided mob is still allowed.
+    // The old off-path rows (switch false keeps the wide window, a booked name, and the focus)
+    // were SAFE_SOLO_PICKS. The on answers are the rows below.
     const auto tough = static_cast<std::uint8_t>(SoloCon::Tough);
     const auto even  = static_cast<std::uint8_t>(SoloCon::EvenMatch);
     struct Row
@@ -137,25 +137,6 @@ int main()
         int         got;
         int         want;
     };
-    const Row off[] = {
-        { "crowdPickHi", crowdPickHi(false, false), 1 },
-        { "huntToughest", huntToughest(false, false, false), 1 },
-        { "pickingHi", pickingHi(2, true, false), 2 },
-        { "charmedHi", charmedHi(true, false), 2 },
-        { "preyPickOk", preyPickOk(false, false, false, tough, true, false) ? 1 : 0, 1 },
-        { "campPreyCounts", campPreyCounts(false, true) ? 1 : 0, 1 },
-        { "clearHuntFocus", clearHuntFocus(false, false, false, false, false, false, false) ? 1 : 0, 0 },
-        { "rememberDeath", rememberDeath(false, false) ? 1 : 0, 0 },
-        { "orderedThisMob", preyPickOk(false, false, orderedThisMob(5, 9), tough, true, false) ? 1 : 0, 1 },
-    };
-    for (const auto& row : off)
-    {
-        if (row.got != row.want)
-        {
-            fail(std::string(row.fn) + " off path");
-            ++failed;
-        }
-    }
 
     bots::DeathLook closed;
     bots::soloDeathBook().remember(7, 108, "Onyx Quadav", t0);
@@ -180,30 +161,28 @@ int main()
     }
 
     const Row on[] = {
-        { "crowdPickHi on", crowdPickHi(false, true), 0 },
-        { "crowdPickHi weak", crowdPickHi(true, false), 0 },
-        { "huntToughest on", huntToughest(false, false, true), 0 },
-        { "huntToughest party", huntToughest(true, false, true), 1 },
-        { "huntToughest big", huntToughest(true, true, true), 3 },
-        { "huntToughest big off", huntToughest(true, true, false), 3 },
-        { "pickingHi on", pickingHi(2, true, true), 0 },
-        { "pickingHi party", pickingHi(2, false, true), 2 },
-        { "pickingHi low mage", pickingHi(-1, true, true), -1 },
-        { "charmedHi on", charmedHi(true, true), 0 },
-        { "charmedHi party", charmedHi(false, true), 2 },
-        { "preyPickOk tough", preyPickOk(true, false, false, tough, false, false) ? 1 : 0, 0 },
-        { "preyPickOk even", preyPickOk(true, false, false, even, false, false) ? 1 : 0, 1 },
-        { "preyPickOk ordered", preyPickOk(true, false, true, tough, true, false) ? 1 : 0, 1 },
-        { "preyPickOk other order", preyPickOk(true, false, orderedThisMob(5, 9), tough, false, false) ? 1 : 0, 0 },
-        { "preyPickOk party", preyPickOk(true, true, false, tough, true, false) ? 1 : 0, 1 },
-        { "preyPickOk nm", preyPickOk(true, false, false, tough, false, true) ? 1 : 0, 1 },
-        { "preyPickOk nm death", preyPickOk(true, false, false, even, true, true) ? 1 : 0, 0 },
-        { "campPreyCounts on", campPreyCounts(true, true) ? 1 : 0, 0 },
-        { "campPreyCounts live", campPreyCounts(true, false) ? 1 : 0, 1 },
-        { "clearHuntFocus on", clearHuntFocus(true, false, false, false, false, false, false) ? 1 : 0, 1 },
-        { "clearHuntFocus order", clearHuntFocus(true, false, true, false, false, false, false) ? 1 : 0, 0 },
-        { "rememberDeath on", rememberDeath(true, false) ? 1 : 0, 1 },
-        { "rememberDeath party", rememberDeath(true, true) ? 1 : 0, 0 },
+        { "crowdPickHi on", crowdPickHi(), 0 },
+        { "huntToughest on", huntToughest(false, false), 0 },
+        { "huntToughest party", huntToughest(true, false), 1 },
+        { "huntToughest big", huntToughest(true, true), 3 },
+        { "pickingHi on", pickingHi(2, true), 0 },
+        { "pickingHi party", pickingHi(2, false), 2 },
+        { "pickingHi low mage", pickingHi(-1, true), -1 },
+        { "charmedHi on", charmedHi(true), 0 },
+        { "charmedHi party", charmedHi(false), 2 },
+        { "preyPickOk tough", preyPickOk(false, false, tough, false, false) ? 1 : 0, 0 },
+        { "preyPickOk even", preyPickOk(false, false, even, false, false) ? 1 : 0, 1 },
+        { "preyPickOk ordered", preyPickOk(false, true, tough, true, false) ? 1 : 0, 1 },
+        { "preyPickOk other order", preyPickOk(false, orderedThisMob(5, 9), tough, false, false) ? 1 : 0, 0 },
+        { "preyPickOk party", preyPickOk(true, false, tough, true, false) ? 1 : 0, 1 },
+        { "preyPickOk nm", preyPickOk(false, false, tough, false, true) ? 1 : 0, 1 },
+        { "preyPickOk nm death", preyPickOk(false, false, even, true, true) ? 1 : 0, 0 },
+        { "campPreyCounts on", campPreyCounts(true) ? 1 : 0, 0 },
+        { "campPreyCounts live", campPreyCounts(false) ? 1 : 0, 1 },
+        { "clearHuntFocus on", clearHuntFocus(false, false, false, false, false, false) ? 1 : 0, 1 },
+        { "clearHuntFocus order", clearHuntFocus(false, true, false, false, false, false) ? 1 : 0, 0 },
+        { "rememberDeath on", rememberDeath(false) ? 1 : 0, 1 },
+        { "rememberDeath party", rememberDeath(true) ? 1 : 0, 0 },
         { "orderedThisMob hit", orderedThisMob(5, 5) ? 1 : 0, 1 },
         { "orderedThisMob miss", orderedThisMob(5, 9) ? 1 : 0, 0 },
         { "orderedThisMob zero", orderedThisMob(0, 0) ? 1 : 0, 0 },
@@ -220,17 +199,17 @@ int main()
     // Item 1. 16ad477 left the den, startSolo, and seeking on the wide soloGaps high side
     // (+2 for BLU). The hunt caps that at Even Match, so a den of levels 21-22 was chosen
     // and then never fought. The chooser has to use the capped side. Weights, supply,
-    // auction, grass, and the farm window stay wide. Switch off stays wide too.
+    // auction, grass, and the farm window stay wide. A party stays wide too.
     using bots::GapCaller;
     const int level = 20;
     const int wide  = 2;
-    const int cap   = pickingHi(wide, true, true);
+    const int cap   = pickingHi(wide, true);
     const auto hiOf = [cap, wide](const GapCaller caller) { return usesPickCap(caller) ? cap : wide; };
     const auto overlaps = [](const int lo, const int hi, const int wantLo, const int wantHi) { return hi >= wantLo && lo <= wantHi; };
     const int  wantLo   = level - 1;
-    if (cap != 0 || pickingHi(wide, true, false) != wide || pickingHi(wide, false, true) != wide)
+    if (cap != 0 || pickingHi(wide, false) != wide)
     {
-        fail("pick cap was not Even Match for an unpartied bot with the switch on");
+        fail("pick cap was not Even Match for an unpartied bot");
         ++failed;
     }
     if (overlaps(21, 22, wantLo, level + hiOf(GapCaller::Den)))
@@ -477,7 +456,6 @@ int main()
     {
         const auto con = [](const SoloCon c) { return static_cast<std::uint8_t>(c); };
         bots::ToughPickFacts pick;
-        pick.safe  = true;
         pick.focus = true;
         bool ok    = true;
         for (const auto c : { SoloCon::TooWeak, SoloCon::IncrediblyEasyPrey, SoloCon::EasyPrey, SoloCon::DecentChallenge, SoloCon::EvenMatch })
@@ -498,23 +476,16 @@ int main()
             f.*field = value;
             return !bots::refuseToughPick(f);
         };
-        ok = ok && off(&bots::ToughPickFacts::safe, false) && off(&bots::ToughPickFacts::party, true) && off(&bots::ToughPickFacts::ordered, true) &&
+        // The old "switch off keeps every con" case was SAFE_SOLO_PICKS.
+        ok = ok && off(&bots::ToughPickFacts::party, true) && off(&bots::ToughPickFacts::ordered, true) &&
              off(&bots::ToughPickFacts::focus, false) && off(&bots::ToughPickFacts::onBot, true) && off(&bots::ToughPickFacts::helping, true) &&
              off(&bots::ToughPickFacts::scripted, true) && off(&bots::ToughPickFacts::company, true) && off(&bots::ToughPickFacts::farm, true);
-        // The switch off refuses nothing, at any con, with any facts: a2a7dc7 had no guard.
-        auto offAll = pick;
-        offAll.safe = false;
-        for (std::uint8_t c = 0; c <= con(SoloCon::IncrediblyTough); ++c)
-        {
-            offAll.con = c;
-            ok         = ok && !bots::refuseToughPick(offAll);
-        }
         // The guard and the pick gate agree on the line: what preyPickOk lets an unpartied hunt take,
         // the guard keeps, and what it refuses, the guard refuses.
         for (std::uint8_t c = 0; c <= con(SoloCon::IncrediblyTough); ++c)
         {
             pick.con = c;
-            ok       = ok && (bots::refuseToughPick(pick) == !preyPickOk(true, false, false, c, false, false));
+            ok       = ok && (bots::refuseToughPick(pick) == !preyPickOk(false, false, c, false, false));
         }
         if (!ok)
         {
@@ -537,7 +508,6 @@ int main()
         // A fresh unpartied pick (focus, not on the bot) at every con: Tough, Very Tough and
         // Incredibly Tough are refused at the engage point, so no "engages ... pick" line is printed.
         bots::ToughPickFacts fresh;
-        fresh.safe  = true;
         fresh.focus = true;
         for (std::uint8_t c = 0; c <= con(SoloCon::IncrediblyTough); ++c)
         {
@@ -564,8 +534,8 @@ int main()
         ok = ok && keptAs(&bots::ToughPickFacts::scripted, true, EngageKept::Scripted, "mission");
         ok = ok && keptAs(&bots::ToughPickFacts::company, true, EngageKept::Company, "company");
         ok = ok && keptAs(&bots::ToughPickFacts::farm, true, EngageKept::Farm, "farm");
-        // Switch off and a party: kept, and the line has no note (54082621's line, a party is not this line).
-        ok = ok && keptAs(&bots::ToughPickFacts::safe, false, EngageKept::Off, "");
+        // A party is kept, and the line has no note (a party is not this line).
+        // The old "switch off" keep was SAFE_SOLO_PICKS.
         ok = ok && keptAs(&bots::ToughPickFacts::party, true, EngageKept::Party, "");
         // An aggro line has no note.
         {
@@ -641,11 +611,11 @@ int main()
         // The farm leg's picker cap and what it does with the lookup.
         {
             using bots::MissionFarmPick;
-            // Capped: switch on, unpartied, not a runner. Off, a party, or a runner: no cap.
-            ok = ok && bots::missionFarmCapped(true, false, false);
-            ok = ok && !bots::missionFarmCapped(false, false, false);
-            ok = ok && !bots::missionFarmCapped(true, true, false);
-            ok = ok && !bots::missionFarmCapped(true, false, true);
+            // Capped: unpartied, not a runner. A party, or a runner: no cap.
+            // The old "switch off: no cap" case was SAFE_SOLO_PICKS.
+            ok = ok && bots::missionFarmCapped(false, false);
+            ok = ok && !bots::missionFarmCapped(true, false);
+            ok = ok && !bots::missionFarmCapped(false, true);
             // Capped: Even Match and easier only. Not capped: every con (the pick before the cap).
             for (std::uint8_t c = 0; c <= static_cast<std::uint8_t>(SoloCon::IncrediblyTough); ++c)
             {
@@ -671,12 +641,12 @@ int main()
     // S415 R1: the NM gate and the NM danger book.
     {
         using bots::notoriousRefused;
-        bool ok = notoriousRefused(true, false, false, false, true);
-        ok = ok && !notoriousRefused(false, false, false, false, true); // switch off: as before
-        ok = ok && !notoriousRefused(true, true, false, false, true);  // a party
-        ok = ok && !notoriousRefused(true, false, true, false, true);  // an attack order for this mob
-        ok = ok && !notoriousRefused(true, false, false, true, true);  // a farm that named the NM
-        ok = ok && !notoriousRefused(true, false, false, false, false); // a normal mob
+        // The old "switch off: not refused" case was SAFE_SOLO_PICKS.
+        bool ok = notoriousRefused(false, false, false, true);
+        ok = ok && !notoriousRefused(true, false, false, true);  // a party
+        ok = ok && !notoriousRefused(false, true, false, true);  // an attack order for this mob
+        ok = ok && !notoriousRefused(false, false, true, true);  // a farm that named the NM
+        ok = ok && !notoriousRefused(false, false, false, false); // a normal mob
         if (!ok)
         {
             fail("notoriousRefused");
@@ -727,31 +697,31 @@ int main()
         // S415 R4 B: the live solo pick asks linkBeside of every unpartied bot (switch on, not an ordered mob);
         // the item farm passes over an NM's beat, a linking camp, or a higher aggressive mob beside the dropper.
         using bots::soloLinkRefused;
-        ok = ok && soloLinkRefused(false, false, true, false, false);  // a WAR alone in Palborough
-        ok = ok && !soloLinkRefused(false, false, false, false, false); // switch off: the old rule
-        ok = ok && !soloLinkRefused(false, false, true, true, false);   // a party
-        ok = ok && !soloLinkRefused(false, false, true, false, true);   // an ordered mob
-        ok = ok && soloLinkRefused(true, false, false, true, true) && soloLinkRefused(false, true, false, false, false); // the old rule stays
+        // The old "switch off: only weak and low mage" case was SAFE_SOLO_PICKS.
+        ok = ok && soloLinkRefused(false, false, false, false);  // a WAR alone in Palborough
+        ok = ok && !soloLinkRefused(false, false, true, false);   // a party
+        ok = ok && !soloLinkRefused(false, false, false, true);   // an ordered mob
+        ok = ok && soloLinkRefused(true, false, true, true) && soloLinkRefused(false, true, false, false); // the old rule stays
         using bots::soloFarmRisk;
-        ok = ok && soloFarmRisk(true, false, false, false, true, false) == FarmSpotRisk::Links;  // Amber in its camp
-        ok = ok && soloFarmRisk(true, false, false, true, true, true) == FarmSpotRisk::NmNear;   // Qu'Vho's beat first
-        ok = ok && soloFarmRisk(true, false, false, false, false, true) == FarmSpotRisk::AggroNear;
-        ok = ok && soloFarmRisk(true, false, false, false, false, false) == FarmSpotRisk::Ok;
-        ok = ok && soloFarmRisk(false, false, false, true, true, true) == FarmSpotRisk::Ok;      // switch off
-        ok = ok && soloFarmRisk(true, true, false, true, true, true) == FarmSpotRisk::Ok;       // a party
-        ok = ok && soloFarmRisk(true, false, true, true, true, true) == FarmSpotRisk::Ok;       // an NM camp row: its own rules
+        ok = ok && soloFarmRisk(false, false, false, true, false) == FarmSpotRisk::Links;  // Amber in its camp
+        ok = ok && soloFarmRisk(false, false, true, true, true) == FarmSpotRisk::NmNear;   // Qu'Vho's beat first
+        ok = ok && soloFarmRisk(false, false, false, false, true) == FarmSpotRisk::AggroNear;
+        ok = ok && soloFarmRisk(false, false, false, false, false) == FarmSpotRisk::Ok;
+        // The old "switch off: Ok" case was SAFE_SOLO_PICKS.
+        ok = ok && soloFarmRisk(true, false, true, true, true) == FarmSpotRisk::Ok;       // a party
+        ok = ok && soloFarmRisk(false, true, true, true, true) == FarmSpotRisk::Ok;       // an NM camp row: its own rules
         using bots::soloBattlefieldFloor;
         using bots::soloBattlefieldRefused;
         ok = ok && soloBattlefieldFloor(32, 140) == 15; // save the children
         ok = ok && soloBattlefieldFloor(64, 144) == 40 && soloBattlefieldFloor(0, 139) == 40 && soloBattlefieldFloor(96, 146) == 40;
         ok = ok && soloBattlefieldFloor(160, 165) == 75 && soloBattlefieldFloor(512, 206) == 75;
         ok = ok && soloBattlefieldFloor(32, 139) == 0; // another arena's id 32 is not Ghelsba's
-        ok = ok && soloBattlefieldRefused(true, false, false, 9, 15);
-        ok = ok && !soloBattlefieldRefused(true, false, false, 15, 15); // at the floor
-        ok = ok && !soloBattlefieldRefused(false, false, false, 9, 15); // switch off
-        ok = ok && !soloBattlefieldRefused(true, true, false, 9, 15);   // a party
-        ok = ok && !soloBattlefieldRefused(true, false, true, 9, 15);   // a job, subjob or limit-break runner
-        ok = ok && !soloBattlefieldRefused(true, false, false, 9, 0);   // no floor
+        ok = ok && soloBattlefieldRefused(false, false, 9, 15);
+        ok = ok && !soloBattlefieldRefused(false, false, 15, 15); // at the floor
+        // The old "switch off: not refused" case was SAFE_SOLO_PICKS.
+        ok = ok && !soloBattlefieldRefused(true, false, 9, 15);   // a party
+        ok = ok && !soloBattlefieldRefused(false, true, 9, 15);   // a job, subjob or limit-break runner
+        ok = ok && !soloBattlefieldRefused(false, false, 9, 0);   // no floor
         if (!ok)
         {
             fail("mission farm risk / battlefield floor");
@@ -761,21 +731,20 @@ int main()
 
     // S415 R10: Warchief Vatgit lv16 (a nation mission's NM leg) killed three unpartied bots, kept as "(kept: mission)".
     // An unpartied, unordered nation-mission fight at Incredibly Tough is refused (walkHunt and the engage check);
-    // Tough / Very Tough mission fights, a battlefield, an hourglass, a runner, an order, a party and the switch off keep it.
+    // Tough / Very Tough mission fights, a battlefield, an hourglass, a runner, an order, and a party keep it.
     {
         using bots::EngageKept;
         using bots::missionFightRefused;
         const auto con = [](const SoloCon c) { return static_cast<std::uint8_t>(c); };
         bool       ok  = true;
-        ok = ok && missionFightRefused(true, false, false, false, con(SoloCon::IncrediblyTough));
-        ok = ok && !missionFightRefused(true, false, false, false, con(SoloCon::VeryTough));
-        ok = ok && !missionFightRefused(true, false, false, false, con(SoloCon::Tough));
-        ok = ok && !missionFightRefused(false, false, false, false, con(SoloCon::IncrediblyTough)); // switch off
-        ok = ok && !missionFightRefused(true, true, false, false, con(SoloCon::IncrediblyTough));  // a party
-        ok = ok && !missionFightRefused(true, false, true, false, con(SoloCon::IncrediblyTough));  // a runner
-        ok = ok && !missionFightRefused(true, false, false, true, con(SoloCon::IncrediblyTough));  // ordered at it
+        ok = ok && missionFightRefused(false, false, false, con(SoloCon::IncrediblyTough));
+        ok = ok && !missionFightRefused(false, false, false, con(SoloCon::VeryTough));
+        ok = ok && !missionFightRefused(false, false, false, con(SoloCon::Tough));
+        // The old "switch off: kept" case was SAFE_SOLO_PICKS.
+        ok = ok && !missionFightRefused(true, false, false, con(SoloCon::IncrediblyTough));  // a party
+        ok = ok && !missionFightRefused(false, true, false, con(SoloCon::IncrediblyTough));  // a runner
+        ok = ok && !missionFightRefused(false, false, true, con(SoloCon::IncrediblyTough));  // ordered at it
         bots::ToughPickFacts trip;
-        trip.safe      = true;
         trip.focus     = true;
         trip.scripted  = true;
         trip.tripOwned = true;
@@ -800,10 +769,7 @@ int main()
         ordered.con     = con(SoloCon::IncrediblyTough);
         ordered.ordered = true;
         ok = ok && bots::toughPickKept(ordered) == EngageKept::Ordered;
-        auto off = trip;
-        off.con  = con(SoloCon::IncrediblyTough);
-        off.safe = false;
-        ok = ok && bots::toughPickKept(off) == EngageKept::Off;
+        // The old "switch off keeps the mission IT fight" case was SAFE_SOLO_PICKS.
         if (!ok)
         {
             fail("mission IT fight refusal");

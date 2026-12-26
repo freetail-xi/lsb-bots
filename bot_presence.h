@@ -3,6 +3,8 @@
 // The switch stays off unless the caller sets PlanIn::enabled. An off plan is empty.
 #pragma once
 
+#include "bot_no_jugner.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -381,10 +383,22 @@ inline auto applySoloOverride(std::vector<Floor>& floors, const std::string_view
     }
 }
 
-inline auto floorTable(const std::string_view overrideText = {}) -> std::vector<Floor>
+// NO_JUGNER_PARTY_CAMPS: noJugnerParty clears Jugner Forest's party floor (no party seed is sent there); its solo
+// floor stays. False: the table as before.
+inline auto floorTable(const std::string_view overrideText = {}, const bool noJugnerParty = false) -> std::vector<Floor>
 {
     std::vector<Floor> floors(kFloors.begin(), kFloors.end());
     applySoloOverride(floors, overrideText);
+    if (noJugnerParty)
+    {
+        for (auto& floor : floors)
+        {
+            if (floor.zone == nojugner::kJugnerForest)
+            {
+                floor.party = 0;
+            }
+        }
+    }
     return floors;
 }
 
@@ -639,6 +653,7 @@ struct PlanIn
     int               hopMinutes{ 30 };
     int               cap{ kAssignCap };
     std::string_view  floorOverride{};
+    bool              noJugnerParty{ false }; // NO_JUGNER_PARTY_CAMPS
     const ZoneHave*   have{ nullptr };
     std::size_t       haveN{ 0 };
     const BotFact*    bots{ nullptr };
@@ -677,7 +692,7 @@ inline auto eligible(const BotFact& bot, const Floor& floor) -> bool
     {
         return false;
     }
-    // A party meet is never taken, whatever MEET_FIX says and wherever the bot stands.
+    // A party meet is never taken, wherever the bot stands.
     if (bot.onMeet)
     {
         return false;
@@ -743,7 +758,7 @@ inline auto plan(const PlanIn& in) -> std::vector<Assign>
     {
         return out;
     }
-    const auto floors = floorTable(in.floorOverride);
+    const auto floors = floorTable(in.floorOverride, in.noJugnerParty);
     struct Need
     {
         std::size_t index{};

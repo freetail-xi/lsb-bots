@@ -11,6 +11,7 @@
 #include "bot_order_help.h"
 #include "bot_route.h"
 
+#include "common/database.h"
 #include "common/logging.h"
 #include "common/utils.h"
 #include "common/xirand.h"
@@ -83,7 +84,38 @@ struct Help
     timer::time_point askedAt{};
     timer::time_point routeAfter{};
     uint32            brought[2]{};
+    timer::time_point broughtAt[2]{}; // HUNTHELP_FIX: when that slot was filled. A re-invite waits 30s.
     timer::time_point leftAt{};
+    timer::time_point until{};
+    // HUNTHELP_FIX. Unused while the switch is off.
+    std::string       asked;
+    std::string       where;
+    uint8             replyKind{};
+    bool              inviteNow{};
+    bool              inviteSent{};
+    bool              inviteWhySaid{};
+    timer::time_point offeredAt{};
+    timer::time_point goneAt{};
+    timer::time_point lookAt{};
+    timer::time_point sessionLook{};
+    timer::time_point statusAt{};
+    timer::time_point cannotLog{};
+    timer::time_point backAt{}; // seen again after a zone gap; the party list reloads a few seconds later
+    bool              inviteLive{}; // InvitePending was ours, so a later clear is a decline
+    std::string       heldWhy;      // last "hunt help held" reason, so the log happens once
+    bool              heldTold{};   // the player heard that reason; a miss is retried when they are back
+    bool              phCamp{};     // HUNTHELP_FIX: at the placeholder camp, the NM is not up
+    bool              nmLive{};     // HUNTHELP_FIX: at the camp, and the NM itself is up
+};
+
+struct RecentHelp
+{
+    uint32            playerId{};
+    std::string       player;
+    std::string       nm;
+    std::string       asked;
+    std::string       where;
+    std::string       why;
     timer::time_point until{};
 };
 
@@ -98,6 +130,7 @@ struct Pending
 };
 
 std::unordered_map<uint32, Help>             gHelp;
+std::unordered_map<uint32, RecentHelp>       gRecent;
 std::unordered_map<uint32, Pending>          gPending;
 std::unordered_map<std::string, timer::time_point> gSorry;
 std::unordered_map<std::string, timer::time_point> gAskedModel;
@@ -159,13 +192,38 @@ auto containsPhrase(const std::string& line, const std::string_view phrase) -> b
 
 auto helpIntent(const std::string& line) -> bool
 {
-    static constexpr std::array<std::string_view, 16> keys = {
-        "help farm",     "help me farm",      "help with",       "help me with",
-        "help killing",  "help kill",         "help me kill",    "need help",
-        "lf help",       "lfh",               "looking for help", "anyone help",
-        "somebody help", "someone help",      "anybody help",    "help on",
+    // Switch off keeps the old classic list, including a refusal that happens to contain one.
+    if (!huntHelpFixOn())
+    {
+        return huntClassicAsk(line);
+    }
+    // "ty for helping me kill JeJ" is not a classic phrase, but "kill" would still be intent.
+    // "wasn't able to help me kill JeJ" contains "help me kill". Thanks and a real refusal are not asks.
+    // "can't someone help" stays an ask.
+    if (huntLineDeclined(line))
+    {
+        return false;
+    }
+    if (huntClassicAsk(line))
+    {
+        return true;
+    }
+    static constexpr std::array<std::string_view, 4> hunt = {
+        "help me hunt", "help hunt", "help me camp", "help camp",
     };
-    return std::ranges::any_of(keys, [&](const std::string_view key) { return containsPhrase(line, key); });
+    if (std::ranges::any_of(hunt, [&](const std::string_view key) { return containsPhrase(line, key); }))
+    {
+        return true;
+    }
+    // "anyone up for helping me hunt", "able to help", "can someone help", "lf help", and the gerund.
+    if (huntExtraAsk(line))
+    {
+        return true;
+    }
+    // The loose words: slay, kill, defeat, beat, take down, lfm, lfg, looking for. They are intent here and
+    // need an NM at every gate, and both read one list, so none of them can open a follow row by itself
+    // ("we need to defeat the timer").
+    return huntNeedsNm(line);
 }
 
 // "help me find the guild" is not a camp. A kill or a farm in the same line still is.
@@ -624,7 +682,8 @@ auto freeHelper(const Bot& bot, const CCharEntity* PChar, const Target& target, 
     {
         return false;
     }
-    if (eventPlace(PChar->getZone()) || bot.mission || bot.hourglass)
+    // KAZHAM_RIDE: a bot on that trip does not steer. It would say "inviting you" and never come.
+    if (eventPlace(PChar->getZone()) || bot.mission || bot.hourglass || kazhamRideBusy(bot.charId))
     {
         return false;
     }
@@ -708,6 +767,37 @@ auto huntFollowFor(const uint32 playerId) -> uint32
     return any;
 }
 
+auto rememberHelp(const uint32 botId, const Help& help, const char* why) -> void
+{
+    if (!huntHelpFixOn())
+    {
+        return;
+    }
+    RecentHelp recent;
+    recent.playerId = help.playerId;
+    recent.player   = help.playerName;
+    recent.nm       = help.nmName;
+    if (help.follow || help.nmName.empty() || help.nmName == "that")
+    {
+        recent.nm = "whatever they were doing";
+    }
+    recent.asked = help.asked;
+    if (recent.asked.empty())
+    {
+        recent.asked = recent.nm;
+    }
+    recent.where = help.where;
+    if (recent.where.empty())
+    {
+        recent.where = "the linkshell";
+    }
+    recent.why          = why;
+    recent.until        = timer::now() + std::chrono::minutes(30);
+    gRecent[botId]      = std::move(recent);
+    const auto now      = timer::now();
+    std::erase_if(gRecent, [&](const auto& row) { return now >= row.second.until; });
+}
+
 auto endHelp(Bot& bot, PacketSystem* packets, CCharEntity* PChar, const char* why) -> void
 {
     const auto it = gHelp.find(bot.charId);
@@ -716,8 +806,10 @@ auto endHelp(Bot& bot, PacketSystem* packets, CCharEntity* PChar, const char* wh
         return;
     }
     const auto help = it->second;
+    rememberHelp(bot.charId, help, why);
     gHelp.erase(it);
     ShowInfoFmt("bots: {} stops helping {} ({})", bot.name, help.playerName, why);
+    endOwnedWalk(bot.charId, arbiter::PlanKind::HuntHelp);
     // The switch may already be off. A follow camp this bot leads or pulls still has to go.
     endFollowCamp(PChar != nullptr ? PChar->id : bot.charId);
     if (PChar != nullptr && packets != nullptr && PChar->PParty != nullptr && partyWith(PChar, help.playerId))
@@ -804,7 +896,13 @@ auto startHelp(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, 
             help.bandHi   = target.bandHi;
             help.lottery  = target.lottery;
             help.follow   = false;
-            help.until    = timer::now() + (help.sage ? kSageFor : kHelpFor);
+            // The old camp is not this NM. The next steer sets the flags once the helper is there.
+            if (huntHelpFixOn())
+            {
+                help.phCamp = false;
+                help.nmLive = false;
+            }
+            // A retarget keeps the original deadline. It does not start the clock over.
             if (wasFollow && huntHelpFixOn())
             {
                 const auto who = std::ranges::find(online, id, &Bot::charId);
@@ -900,9 +998,19 @@ auto startHelp(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, 
         cands.resize(3);
     }
 
-    const bool invite = player->PParty == nullptr && !invitesRefused(player->id);
-    const auto line   = invite ? fmt::format("I can help with {}, inviting you", target.name)
-                               : fmt::format("I can help with {}, on my way", target.name);
+    const bool refused = invitesRefused(player->id);
+    const bool inParty = player->PParty != nullptr;
+    bool       held    = false;
+    if (cands.front().bot != nullptr && cands.front().bot->entity() != nullptr)
+    {
+        held = invitesHeld(*cands.front().bot);
+    }
+    const bool willInvite = !refused && !inParty && !held;
+    // HUNTHELP_FIX off: the old two lines exactly.
+    const bool oldInvite  = !inParty && !refused;
+    const auto line       = huntHelpFixOn() ? huntOfferLine(target.name, willInvite, inParty, refused, false)
+                                            : (oldInvite ? fmt::format("I can help with {}, inviting you", target.name)
+                                                         : fmt::format("I can help with {}, on my way", target.name));
     bool       first  = true;
     for (const auto& cand : cands)
     {
@@ -1019,6 +1127,7 @@ struct Camp
     bool       have{};
     bool       blocked{};
     bool       nm{};       // camp.fight is the NM itself
+    bool       nmHere{};   // a live NM, including one another player is already on
     float      fightAway{}; // camp.fight's distance from the player
 };
 
@@ -1098,6 +1207,10 @@ auto survey(const Help& help, const CCharEntity* self, const CCharEntity* caller
             return;
         }
         const bool isNm = fold(mob->packetName.empty() ? mob->getName() : mob->packetName) == folded || fold(mob->getName()) == folded;
+        if (isNm)
+        {
+            camp.nmHere = true;
+        }
         if (isNm && spotReal(mob->loc.p))
         {
             camp.pos  = mob->loc.p;
@@ -1187,7 +1300,7 @@ auto followHelp(Bot& bot, PacketSystem& packets, CCharEntity* PChar, CCharEntity
 }
 
 // SG: HH's free test without the zone and level parts. A Sage answers the shell from anywhere.
-auto sageFree(const Bot& bot, const CCharEntity* PChar) -> bool
+auto sageFree(const Bot& bot, const CCharEntity* PChar, const CCharEntity* asker) -> bool
 {
     if (bot.leaving || PChar == nullptr || PChar->PAI == nullptr || PChar->isDead() || charZoning(PChar) || PChar->loc.zone == nullptr)
     {
@@ -1197,7 +1310,13 @@ auto sageFree(const Bot& bot, const CCharEntity* PChar) -> bool
     {
         return false;
     }
-    if (eventPlace(PChar->getZone()) || bot.mission || bot.hourglass || realInParty(PChar))
+    if (eventPlace(PChar->getZone()) || bot.mission || bot.hourglass)
+    {
+        return false;
+    }
+    // A sage already in this player's party can take a new hunt from them. Any other real party still refuses.
+    const bool askerHere = asker != nullptr && partyWith(PChar, asker->id);
+    if (realInParty(PChar) && !askerHere)
     {
         return false;
     }
@@ -1208,10 +1327,408 @@ auto sageFree(const Bot& bot, const CCharEntity* PChar) -> bool
             return false;
         }
     }
+    // The steer never runs for these. An offer from one of them would say "inviting you" and then sit.
+    if (!huntSteerFree(fillerBot(bot), subhelpBot(bot), subhelpTaken(bot.charId), subhelpWindowOpen(bot.charId)))
+    {
+        return false;
+    }
     return true;
 }
 
+auto huntWherePhrase(const uint8 kind) -> std::string
+{
+    if (kind == MESSAGE_LINKSHELL || kind == MESSAGE_NS_LINKSHELL || kind == MESSAGE_LINKSHELL2 || kind == MESSAGE_NS_LINKSHELL2)
+    {
+        return "the linkshell";
+    }
+    if (kind == MESSAGE_TELL)
+    {
+        return "a tell";
+    }
+    if (kind == MESSAGE_PARTY || kind == MESSAGE_NS_PARTY)
+    {
+        return "party chat";
+    }
+    return "say";
+}
+
+auto zoneLabel(const CCharEntity* who) -> std::string
+{
+    if (who == nullptr || who->loc.zone == nullptr)
+    {
+        return "somewhere";
+    }
+    return prettyName(who->loc.zone->getName());
+}
+
+auto nmZoneLabel(const uint16 zone) -> std::string
+{
+    if (auto* PZone = zoneutils::GetZone(static_cast<xi::ZoneId>(zone)))
+    {
+        return prettyName(PZone->getName());
+    }
+    return "somewhere";
+}
+
+// Logout deletes the row. A zone change updates it and leaves it in place (map_session_container::destroySession,
+// shuttingDown == 1, versus map_networking's zone UPDATE). A failed query is not a logout.
+auto sessionLive(const uint32 charId) -> bool
+{
+    const auto rset = db::preparedStmt("SELECT 1 FROM accounts_sessions WHERE charid = ? LIMIT 1", charId);
+    if (!rset)
+    {
+        return true;
+    }
+    return rset->rowsCount() != 0;
+}
+
+auto leadIdFor(const uint32 playerId) -> uint32
+{
+    uint32 any = 0;
+    for (const auto& [id, help] : gHelp)
+    {
+        if (help.playerId != playerId || !helpOn(help))
+        {
+            continue;
+        }
+        if (help.lead)
+        {
+            return id;
+        }
+        if (any == 0)
+        {
+            any = id;
+        }
+    }
+    return any;
+}
+
+// A helper who is actually at the camp. The lead, when the lead is there; otherwise a co-helper who is.
+// Zero when the flags are stale or the helper is still walking in.
+auto campSpeakerFor(const uint32 playerId) -> uint32
+{
+    uint32 other = 0;
+    for (const auto& [id, help] : gHelp)
+    {
+        if (help.playerId != playerId || !helpOn(help) || help.follow)
+        {
+            continue;
+        }
+        if (!help.phCamp && !help.nmLive)
+        {
+            continue;
+        }
+        if (help.lead)
+        {
+            return id;
+        }
+        if (other == 0)
+        {
+            other = id;
+        }
+    }
+    return other;
+}
+
+// The player's live row(s) against a target that is already parsed: switch (after the level check), say the
+// state, or stay quiet. folded is the player's own line, for the word they typed ("JEJ").
+auto retargetTo(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, const Parsed& parsed, const std::string& folded) -> SageOffer
+{
+    SageOffer offer;
+    if (player == nullptr)
+    {
+        return offer;
+    }
+    if (!parsed.ask.empty())
+    {
+        offer.ask = parsed.ask;
+        return offer;
+    }
+    if (!parsed.target.has_value())
+    {
+        offer.already = true;
+        return offer;
+    }
+    const auto nm          = parsed.target->name;
+    bool       followThat  = false;
+    bool       same        = true;
+    bool       any         = false;
+    uint32     leadId      = 0;
+    bool       inviteSent  = false;
+    uint16     nmZone      = 0;
+    bool       follow      = false;
+    auto       statusAt    = timer::time_point{};
+    for (const auto& [id, help] : gHelp)
+    {
+        if (help.playerId != player->id || !helpOn(help))
+        {
+            continue;
+        }
+        any = true;
+        if (help.nmName != nm)
+        {
+            same = false;
+        }
+        if (help.follow && (help.nmName == "that" || help.nmName.empty()))
+        {
+            followThat = true;
+        }
+        if (help.lead || leadId == 0)
+        {
+            leadId     = id;
+            inviteSent = help.inviteSent;
+            nmZone     = help.zone;
+            follow     = help.follow;
+            statusAt   = help.statusAt;
+        }
+    }
+    if (!any)
+    {
+        return offer;
+    }
+    Bot*       lead   = nullptr;
+    const auto who    = std::ranges::find(online, leadId, &Bot::charId);
+    if (who != online.end())
+    {
+        lead = &*who;
+    }
+    auto travel = HuntTravel::OnMyWay;
+    if (inviteSent && player->PParty == nullptr)
+    {
+        travel = HuntTravel::InviteSent;
+    }
+    if (!follow && lead != nullptr && lead->entity() != nullptr && lead->entity()->loc.zone != nullptr && player->loc.zone != nullptr &&
+        lead->entity()->getZone() != player->getZone() && lead->entity()->getZone() == static_cast<xi::ZoneId>(nmZone))
+    {
+        travel = HuntTravel::WaitingZone;
+    }
+    const auto answer = huntRetargetAnswer(followThat, same && !followThat, true, nm, travel);
+    offer.lead        = lead;
+    offer.what        = nm;
+    if (answer.kind == HuntRetargetKind::Silence)
+    {
+        offer.already = true;
+        return offer;
+    }
+    if (answer.kind == HuntRetargetKind::Switch)
+    {
+        int best = static_cast<int>(player->GetMLevel());
+        for (const auto& [id, help] : gHelp)
+        {
+            if (help.playerId != player->id || !helpOn(help))
+            {
+                continue;
+            }
+            const auto who = std::ranges::find(online, id, &Bot::charId);
+            if (who == online.end() || who->entity() == nullptr)
+            {
+                continue;
+            }
+            const int level = static_cast<int>(who->entity()->GetMLevel());
+            if (level > best)
+            {
+                best = level;
+            }
+        }
+        if (!huntRetargetFits(best, static_cast<int>(parsed.target->minLevel)) && !usefulLevel(best, *parsed.target))
+        {
+            offer.status = true;
+            offer.say    = std::string(huntTooStrongLine());
+            return offer;
+        }
+        const auto asked = huntAskedWord(folded);
+        startHelp(online, player, kind, *parsed.target, {});
+        for (auto& [id, help] : gHelp)
+        {
+            (void)id;
+            if (help.playerId != player->id)
+            {
+                continue;
+            }
+            if (!asked.empty())
+            {
+                help.asked = asked;
+            }
+            else if (help.asked.empty() || help.asked == "that")
+            {
+                help.asked = nm;
+            }
+            help.statusAt = {};
+            if (help.where.empty())
+            {
+                help.where = huntWherePhrase(kind);
+            }
+        }
+        if (lead != nullptr)
+        {
+            ShowInfoFmt("bots: sage {} retargets {} to {}", lead->name, player->getName(), nm);
+        }
+        offer.retarget = true;
+        offer.say      = answer.line;
+        return offer;
+    }
+    if (statusAt != timer::time_point{} && timer::now() < statusAt + std::chrono::minutes(2))
+    {
+        offer.already = true;
+        return offer;
+    }
+    if (const auto row = gHelp.find(leadId); row != gHelp.end())
+    {
+        row->second.statusAt = timer::now();
+    }
+    offer.status = true;
+    offer.say    = answer.line;
+    return offer;
+}
+
+auto retargetPlayer(std::vector<Bot>& online, CCharEntity* player, const uint8 kind, const std::string& folded) -> SageOffer
+{
+    if (player == nullptr)
+    {
+        return {};
+    }
+    return retargetTo(online, player, kind, parseTarget(std::string("help with ") + folded, player), folded);
+}
+
+auto huntZoneNames() -> std::span<const std::string_view>
+{
+    static const auto names = []() -> std::vector<std::string_view>
+    {
+        std::vector<std::string_view> out;
+        out.reserve(harem::kNms.size());
+        for (const auto& nm : harem::kNms)
+        {
+            if (nm.zoneName != nullptr)
+            {
+                out.emplace_back(nm.zoneName);
+            }
+        }
+        return out;
+    }();
+    return names;
+}
+
+auto placeholderName(const std::string& nmName) -> std::string
+{
+    if (nmName.empty() || nmName == "that")
+    {
+        return {};
+    }
+    const auto folded = fold(nmName);
+    for (const auto& row : nmRows())
+    {
+        if (row.name != folded || row.nm == nullptr || row.nm->placeholders == nullptr)
+        {
+            continue;
+        }
+        return std::string(row.nm->placeholders);
+    }
+    return {};
+}
+
+// The battle target is one of this NM's placeholders, not the NM. Survey can point camp.fight
+// at the NM while a helper is still on a placeholder somewhere else on the camp.
+auto placeholderFight(const std::string& nmName, const CBattleEntity* target) -> bool
+{
+    const auto* mob = dynamic_cast<const CMobEntity*>(target);
+    if (mob == nullptr || nmName.empty())
+    {
+        return false;
+    }
+    const auto shown  = fold(mob->packetName.empty() ? mob->getName() : mob->packetName);
+    const auto script = fold(mob->getName());
+    const auto nm     = fold(nmName);
+    if ((shown.empty() && script.empty()) || shown == nm || (!script.empty() && script == nm))
+    {
+        return false;
+    }
+    const auto holders = placeholderName(nmName);
+    std::string token;
+    const auto matches = [&]() -> bool
+    {
+        const auto name = fold(token);
+        token.clear();
+        return !name.empty() && (name == shown || name == script);
+    };
+    for (const char c : holders)
+    {
+        if (c == ',')
+        {
+            if (matches())
+            {
+                return true;
+            }
+            continue;
+        }
+        token.push_back(c);
+    }
+    return matches();
+}
+
+struct CampFacts
+{
+    bool        onPh{};
+    bool        nmUp{};
+    std::string placeholder;
+    std::string nm;
+};
+
+auto campFacts(const uint32 playerId) -> CampFacts
+{
+    CampFacts facts;
+    for (const auto& row : gHelp)
+    {
+        const auto& help = row.second;
+        if (help.playerId != playerId || !helpOn(help) || help.follow)
+        {
+            continue;
+        }
+        if (facts.nm.empty() && !help.nmName.empty() && help.nmName != "that")
+        {
+            facts.nm = help.nmName;
+        }
+        if (facts.placeholder.empty())
+        {
+            facts.placeholder = placeholderName(help.nmName);
+        }
+        if (help.phCamp)
+        {
+            facts.onPh = true;
+        }
+        if (help.nmLive)
+        {
+            facts.nmUp = true;
+        }
+    }
+    return facts;
+}
+
+// Empty unless this player is being helped, the helper is on the camp (or the NM is up), and the line asks.
+auto campAnswerLine(const uint32 playerId, const std::string& folded) -> std::string
+{
+    if (!huntHelpFixOn())
+    {
+        return {};
+    }
+    const auto asked = huntCampQuestion(folded);
+    if (asked == HuntCampQ::None)
+    {
+        return {};
+    }
+    const auto camp = campFacts(playerId);
+    if (!camp.onPh && !camp.nmUp)
+    {
+        return {};
+    }
+    return huntCampAnswer(asked, camp.placeholder, camp.nm, camp.nmUp);
+}
+
 } // namespace
+
+auto huntDescribedPlace(const std::string& line) -> bool
+{
+    return huntDescribedAsk(line, huntZoneNames());
+}
 
 auto huntFold(const std::string_view text) -> std::string
 {
@@ -1229,7 +1746,7 @@ auto huntThanks(const std::string& folded) -> bool
 }
 
 auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string& folded, const std::vector<uint32>& sages, const bool follow,
-               const std::string& what) -> SageOffer
+               const std::string& what, const uint8 channel) -> SageOffer
 {
     SageOffer offer;
     if (player == nullptr || isPoolChar(player->id) || player->loc.zone == nullptr)
@@ -1238,7 +1755,16 @@ auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string&
     }
     if (helpingPlayer(player->id) > 0)
     {
-        offer.already = true;
+        if (!huntHelpFixOn())
+        {
+            offer.already = true;
+            return offer;
+        }
+        return retargetPlayer(online, player, channel, folded);
+    }
+    // "JEJ? ??" on its own is a follow-up, not a new request, unless they are answering "which NM?".
+    if (huntHelpFixOn() && !huntBareAlias(folded).empty() && !helpIntent(folded) && !huntWhichNmOpen(player->id))
+    {
         return offer;
     }
 
@@ -1261,6 +1787,15 @@ auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string&
     }
     if (!nm)
     {
+        // lfm / lfg / looking for / kill / beat with no NM do not become a follow row.
+        if (huntHelpFixOn() && !follow && !huntLooseFollow(huntNeedsNm(folded), false))
+        {
+            return offer;
+        }
+        if (huntHelpFixOn() && !follow && !huntBareFollow(folded, player).empty())
+        {
+            return offer;
+        }
         target      = Target{};
         target.name = what;
         target.zone = static_cast<uint16>(player->getZone());
@@ -1285,7 +1820,7 @@ auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string&
             continue;
         }
         auto* PChar = bot.entity();
-        if (!sageFree(bot, PChar))
+        if (!sageFree(bot, PChar, player))
         {
             continue;
         }
@@ -1344,6 +1879,19 @@ auto sageOffer(std::vector<Bot>& online, CCharEntity* player, const std::string&
         help.sage       = true;
         help.follow     = !nm;
         help.until      = timer::now() + kSageFor;
+        if (huntHelpFixOn())
+        {
+            auto asked = huntAskedWord(folded);
+            if (asked.empty() && target.name != "that")
+            {
+                asked = target.name;
+            }
+            help.asked     = std::move(asked);
+            help.where     = huntWherePhrase(channel);
+            help.replyKind = channel;
+            help.inviteNow = true;
+            help.offeredAt = timer::now();
+        }
         if (first)
         {
             offer.lead = cand.bot;
@@ -1375,7 +1923,12 @@ auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, const uint8 kin
         const auto bot = std::ranges::find(online, id, &Bot::charId);
         if (bot == online.end())
         {
+            if (const auto row = gHelp.find(id); row != gHelp.end())
+            {
+                rememberHelp(id, row->second, "thanks");
+            }
             endFollowCamp(id);
+            ShowInfoFmt("bots: helper {} stops helping {} (thanks)", id, player->getName());
             gHelp.erase(id);
             continue;
         }
@@ -1397,6 +1950,10 @@ auto thankHelpers(std::vector<Bot>& online, CCharEntity* player, const uint8 kin
                 speak(*bot, player, kind, "goodbye");
             }
             ShowInfoFmt("bots: {} stops helping {} (thanks)", bot->name, player->getName());
+            if (const auto row = gHelp.find(id); row != gHelp.end())
+            {
+                rememberHelp(id, row->second, "thanks");
+            }
             endFollowCamp(id);
             gHelp.erase(id);
         }
@@ -1417,6 +1974,11 @@ void forgetOfflineHelpers(const std::vector<Bot>& online)
     }
     for (const auto id : gone)
     {
+        if (const auto row = gHelp.find(id); row != gHelp.end())
+        {
+            rememberHelp(id, row->second, "helper offline");
+            ShowInfoFmt("bots: {} stops helping {} (helper offline)", id, row->second.playerName);
+        }
         endFollowCamp(id);
         gHelp.erase(id);
     }
@@ -1428,6 +1990,7 @@ void askWhichNm(std::vector<Bot>& online, CCharEntity* player, const uint8 kind,
     {
         return;
     }
+    huntNoteWhichNm(player->id);
     Bot* who = nullptr;
     for (const auto id : heard)
     {
@@ -1461,45 +2024,53 @@ void askWhichNm(std::vector<Bot>& online, CCharEntity* player, const uint8 kind,
     ShowInfoFmt("bots: {} asks {} which nm ({})", who->name, player->getName(), ask);
 }
 
-// Help or a camp, and not a guild errand. Ordinary party chat does not switch a follow helper onto an NM.
-auto followNmIntent(const std::string& line) -> bool
+// Party lines from the helped player, and from a player standing with a sage who has no row yet.
+// An NM match is taken (switch, status, or a new row). "what's the plan?" is taken while the row is live.
+// A "which NM?" ask is not taken. "pull" is not taken.
+void noteFollowNm(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
-    if (notAHunt(line))
-    {
-        return false;
-    }
-    if (helpIntent(line))
-    {
-        return true;
-    }
-    return hasWord(line, "camp") || hasWord(line, "camping") || hasWord(line, "camps") || hasWord(line, "nm") || hasWord(line, "notorious");
-}
-
-// A follow helper's party line that names an NM, and asks for that camp, switches onto it.
-// The line is taken only when the switch happens. A question, or ordinary chat, stays for the brain.
-void noteFollowNm(std::vector<Bot>& online)
-{
-    std::vector<uint32> helpers;
+    std::vector<uint32> watch;
     for (const auto& [id, help] : gHelp)
     {
-        if (help.follow && helpOn(help))
+        if (helpOn(help))
         {
-            helpers.push_back(id);
+            watch.push_back(id);
         }
     }
-    if (helpers.empty())
+    for (auto& bot : online)
+    {
+        if (!sageBot(bot) || gHelp.contains(bot.charId))
+        {
+            continue;
+        }
+        const auto* PChar = bot.entity();
+        if (PChar != nullptr && PChar->PParty != nullptr)
+        {
+            watch.push_back(bot.charId);
+        }
+    }
+    const auto now = timer::now();
+    for (const auto& [id, recent] : gRecent)
+    {
+        if (now < recent.until && std::ranges::find(watch, id) == watch.end())
+        {
+            watch.push_back(id);
+        }
+    }
+    if (watch.empty())
     {
         return;
     }
     struct Row
     {
         uint8       kind{};
+        uint32      hearer{};
         std::string from;
         std::string text;
     };
     std::vector<Row>         rows;
     std::vector<std::string> seen;
-    for (const auto id : helpers)
+    for (const auto id : watch)
     {
         const auto bot = std::ranges::find(online, id, &Bot::charId);
         if (bot == online.end())
@@ -1518,35 +2089,254 @@ void noteFollowNm(std::vector<Bot>& online)
                 continue;
             }
             seen.push_back(key);
-            rows.push_back(Row{ heard.kind, heard.from, heard.text });
+            rows.push_back(Row{ heard.kind, id, heard.from, heard.text });
         }
     }
+    auto sayFrom = [&](const uint32 id, CCharEntity* player, const uint8 kind, const std::string& text) -> bool
+    {
+        if (player == nullptr || text.empty())
+        {
+            return false;
+        }
+        const auto bot = std::ranges::find(online, id, &Bot::charId);
+        if (bot == online.end())
+        {
+            return false;
+        }
+        if (partyWith(bot->entity(), player->id))
+        {
+            partySay(*bot, text);
+        }
+        else
+        {
+            speak(*bot, player, kind, text);
+        }
+        return true;
+    };
     std::vector<std::string> taken;
     for (const auto& row : rows)
     {
+        if (botNames.contains(row.from))
+        {
+            continue;
+        }
         auto* player = zoneutils::GetCharByName(row.from);
-        if (player == nullptr || isPoolChar(player->id) || player->loc.zone == nullptr || huntFollowFor(player->id) == 0)
+        if (player == nullptr || isPoolChar(player->id) || player->loc.zone == nullptr)
         {
             continue;
         }
         const auto folded = fold(row.text);
-        if (huntThanks(folded) || !followNmIntent(folded))
+        if (huntThanks(folded))
         {
             continue;
         }
-        const auto spoken = matchSpoken(row.text, player);
-        if (!spoken.ask.empty())
+        const bool helped = helpingPlayer(player->id) > 0;
+        uint32     lead   = 0;
+        if (helped)
         {
-            askWhichNm(online, player, row.kind, {}, spoken.ask);
+            lead = leadIdFor(player->id);
+        }
+        const auto   key    = row.from + "|" + row.text;
+        if (const auto line = campAnswerLine(player->id, row.text); !line.empty())
+        {
+            const auto speaker = campSpeakerFor(player->id);
+            auto       who     = online.end();
+            if (speaker != 0)
+            {
+                who = std::ranges::find(online, speaker, &Bot::charId);
+            }
+            if (who != online.end() && sayFrom(speaker, player, row.kind, line))
+            {
+                ShowInfoFmt("bots: {} answers {} about the camp ({})", who->name, player->getName(), line);
+                taken.push_back(key);
+            }
             continue;
         }
-        if (!spoken.target.has_value())
+        if (huntWhyAsk(row.text))
+        {
+            std::string line;
+            uint32      who = 0;
+            if (helped)
+            {
+                who = lead;
+                if (const auto it = gHelp.find(who); it != gHelp.end())
+                {
+                    std::string asked = it->second.asked;
+                    if (asked.empty())
+                    {
+                        asked = it->second.nmName;
+                    }
+                    if (asked == "that")
+                    {
+                        asked.clear();
+                    }
+                    line = huntWhyInvite(asked, it->second.where);
+                }
+            }
+            else
+            {
+                for (const auto& [id, recent] : gRecent)
+                {
+                    if (recent.playerId == player->id && now < recent.until)
+                    {
+                        who  = id;
+                        line = huntWhyInvite(recent.asked, recent.where);
+                        break;
+                    }
+                }
+            }
+            if (!line.empty())
+            {
+                sayFrom(who, player, row.kind, line);
+                taken.push_back(key);
+            }
+            continue;
+        }
+        if (const auto invite = huntInviteAnswer(online, player, row.text); !invite.line.empty())
+        {
+            uint32 speaker = row.hearer;
+            if (invite.lead != 0)
+            {
+                speaker = invite.lead;
+            }
+            sayFrom(speaker, player, row.kind, invite.line);
+            taken.push_back(key);
+            continue;
+        }
+        const auto party = huntPartyLine(row.text, ownerZone(player), nmViews(), helped);
+        if (party.kind == HuntPartyKind::Ask)
+        {
+            uint32 speaker = 0;
+            if (helped)
+            {
+                speaker = lead;
+            }
+            if (speaker == 0)
+            {
+                if (const auto hearer = std::ranges::find(online, row.hearer, &Bot::charId);
+                    hearer != online.end() && sageBot(*hearer) && partyWith(hearer->entity(), player->id))
+                {
+                    speaker = row.hearer;
+                }
+            }
+            if (speaker != 0)
+            {
+                askWhichNm(online, player, row.kind, std::vector<uint32>{ speaker }, party.ask);
+            }
+            continue;
+        }
+        if (party.kind == HuntPartyKind::Status && helped)
+        {
+            if (const auto it = gHelp.find(lead); it != gHelp.end())
+            {
+                const auto& help = it->second;
+                std::string_view nm;
+                if (!help.follow)
+                {
+                    nm = help.nmName;
+                }
+                bool beside = false;
+                if (const auto who = std::ranges::find(online, lead, &Bot::charId); who != online.end() && who->entity() != nullptr &&
+                                                                                     who->entity()->loc.zone != nullptr && player->loc.zone != nullptr &&
+                                                                                     who->entity()->getZone() == player->getZone())
+                {
+                    beside = distance(who->entity()->loc.p, player->loc.p) <= 8.0f;
+                }
+                const auto line = huntPlanLine(zoneLabel(player), nm, nmZoneLabel(help.zone), help.follow, beside);
+                sayFrom(lead, player, row.kind, line);
+                // "are you coming here?" still follows. The status is said, and the line stays for that order.
+                if (!huntComingFollow(row.text))
+                {
+                    taken.push_back(key);
+                }
+            }
+            continue;
+        }
+        // A bare full name ("Serket") is an answer only while "which NM?" is open. A bare alias still switches a live row.
+        const auto bareName   = huntBareFollowName(row.text, ownerZone(player), nmViews());
+        const bool whichOpen  = huntWhichNmOpen(player->id);
+        const bool bareAlias  = !bareName.empty() && !huntBareAlias(row.text).empty();
+        const bool bareFollow = party.kind == HuntPartyKind::Pass && !bareName.empty() && huntBareTakes(helped, whichOpen, bareAlias);
+        if ((party.kind == HuntPartyKind::Nm && helped) || (bareFollow && helped))
+        {
+            const auto offer = retargetPlayer(online, player, row.kind, folded);
+            if (!offer.ask.empty())
+            {
+                std::vector<uint32> heard;
+                if (lead != 0)
+                {
+                    heard.push_back(lead);
+                }
+                askWhichNm(online, player, row.kind, heard, offer.ask);
+                continue;
+            }
+            if (offer.lead != nullptr && !offer.say.empty())
+            {
+                sayFrom(offer.lead->charId, player, row.kind, offer.say);
+                taken.push_back(key);
+            }
+            else if (offer.already)
+            {
+                taken.push_back(key);
+            }
+            if (bareFollow)
+            {
+                huntClearWhichNm(player->id);
+            }
+            continue;
+        }
+        if ((party.kind != HuntPartyKind::Nm && !bareFollow) || helped)
         {
             continue;
         }
-        startHelp(online, player, row.kind, *spoken.target, {});
-        // followNmTakesHeard: a switch takes the line. The "which NM?" ask above leaves it in heard.
-        taken.push_back(row.from + "|" + row.text);
+        uint32 sageId = 0;
+        if (const auto hearer = std::ranges::find(online, row.hearer, &Bot::charId);
+            hearer != online.end() && sageBot(*hearer) && partyWith(hearer->entity(), player->id))
+        {
+            sageId = row.hearer;
+        }
+        if (sageId == 0)
+        {
+            for (const auto id : watch)
+            {
+                const auto bot = std::ranges::find(online, id, &Bot::charId);
+                if (bot == online.end() || !sageBot(*bot) || !partyWith(bot->entity(), player->id))
+                {
+                    continue;
+                }
+                sageId = id;
+                break;
+            }
+        }
+        if (sageId == 0)
+        {
+            continue;
+        }
+        const std::vector<uint32> only{ sageId };
+        const auto                offer = sageOffer(online, player, folded, only, false, party.name, row.kind);
+        if (!offer.ask.empty())
+        {
+            askWhichNm(online, player, row.kind, { sageId }, offer.ask);
+            continue;
+        }
+        if (offer.tooLow && offer.lead != nullptr)
+        {
+            const auto* PSage = offer.lead->entity();
+            const auto  level = PSage != nullptr ? static_cast<int>(PSage->GetMLevel()) : 0;
+            sayFrom(offer.lead->charId, player, row.kind, huntTooLowLine(level));
+            taken.push_back(key);
+            continue;
+        }
+        if (offer.taken && offer.lead != nullptr)
+        {
+            const bool withHelper = partyWith(offer.lead->entity(), player->id);
+            const bool willInvite = offer.invite && offer.lead->entity() != nullptr && !invitesHeld(*offer.lead);
+            const bool inParty    = huntAskerInOtherParty(player->PParty != nullptr, withHelper);
+            const bool refused    = invitesRefused(player->id);
+            sayFrom(offer.lead->charId, player, row.kind, huntOfferLine(offer.what, willInvite, inParty, refused, withHelper));
+            huntClearWhichNm(player->id);
+            taken.push_back(key);
+        }
     }
     if (taken.empty())
     {
@@ -1561,19 +2351,23 @@ void noteFollowNm(std::vector<Bot>& online)
     }
 }
 
-void noteHuntChat(std::vector<Bot>& online)
+void noteHuntChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
 {
+    // Offline rows go before the camp reply, so a logged-out helper's stale flag cannot eat the line.
     if (huntHelpFixOn())
     {
-        noteFollowNm(online);
+        forgetOfflineHelpers(online);
+        noteFollowNm(online, botNames);
     }
     if (!huntHelpOn())
     {
         gPending.clear();
         return;
     }
-
-    forgetOfflineHelpers(online);
+    if (!huntHelpFixOn())
+    {
+        forgetOfflineHelpers(online);
+    }
 
     for (const auto& [stamp, text] : takeHuntParses())
     {
@@ -1601,6 +2395,24 @@ void noteHuntChat(std::vector<Bot>& online)
         }
         else if (parsed.target.has_value())
         {
+            // The player already has a row (it was live, or it opened while the model was thinking): the name is
+            // a retarget, with the level check and one answer. Switch off: startHelp rewrites the row, as before.
+            if (huntChatRetargets(huntHelpFixOn() && helpingPlayer(player->id) > 0, true))
+            {
+                const auto offer = retargetTo(online, player, saved.kind, parsed, fold(saved.line));
+                if (offer.lead != nullptr && !offer.say.empty())
+                {
+                    if (isPartyKind(saved.kind) && partyWith(offer.lead->entity(), player->id))
+                    {
+                        partySay(*offer.lead, offer.say);
+                    }
+                    else
+                    {
+                        speak(*offer.lead, player, saved.kind, offer.say);
+                    }
+                }
+                continue;
+            }
             startHelp(online, player, saved.kind, *parsed.target, saved.heard);
         }
     }
@@ -1641,6 +2453,10 @@ void noteHuntChat(std::vector<Bot>& online)
     std::vector<std::string> taken;
     for (const auto& [key, row] : lines)
     {
+        if (botNames.contains(row.from))
+        {
+            continue;
+        }
         auto* player = zoneutils::GetCharByName(row.from);
         if (player == nullptr || isPoolChar(player->id) || player->loc.zone == nullptr)
         {
@@ -1653,11 +2469,83 @@ void noteHuntChat(std::vector<Bot>& online)
             taken.push_back(key);
             continue;
         }
+        if (const auto line = campAnswerLine(player->id, row.text); !line.empty())
+        {
+            const auto speakerId = campSpeakerFor(player->id);
+            auto       speaker   = online.end();
+            if (speakerId != 0)
+            {
+                speaker = std::ranges::find(online, speakerId, &Bot::charId);
+            }
+            if (speaker != online.end())
+            {
+                ShowInfoFmt("bots: {} answers {} about the camp ({})", speaker->name, player->getName(), line);
+                if (isPartyKind(row.kind) && partyWith(speaker->entity(), player->id))
+                {
+                    partySay(*speaker, line);
+                }
+                else
+                {
+                    speak(*speaker, player, row.kind, line);
+                }
+                taken.push_back(key);
+            }
+            continue;
+        }
+        if (huntHelpFixOn())
+        {
+            const auto invite = huntInviteAnswer(online, player, folded);
+            if (!invite.line.empty())
+            {
+                if (const auto speaker = std::ranges::find(online, invite.lead, &Bot::charId); speaker != online.end())
+                {
+                    speak(*speaker, player, row.kind, invite.line);
+                }
+                taken.push_back(key);
+                continue;
+            }
+        }
         // Party "help me" stays an attack for planOrder. A hunt or quest request is handled here
         // first (handleChat calls noteHuntChat before planOrder). Taken lines are pulled off heard.
-        if (isPartyKind(row.kind) && !orderHelpRequest(folded))
+        // HUNTHELP_FIX: "help me hunt" is such a request, and a bare name that answers an open "which NM?"
+        // passes too ("Eastern Shadow" is not a help phrase). Switch off: whichOpen is false, the old gate.
+        const bool  party     = isPartyKind(row.kind);
+        const bool  request   = party && orderHelpRequest(folded, huntHelpFixOn());
+        const bool  whichOpen = huntHelpFixOn() && huntWhichNmOpen(player->id);
+        std::string bare;
+        if (whichOpen)
+        {
+            bare = huntBareFollowName(folded, ownerZone(player), nmViews());
+        }
+        if (!huntPartyGate(party, request, whichOpen, !bare.empty()))
         {
             continue;
+        }
+        if (!bare.empty())
+        {
+            if (huntChatRetargets(helpingPlayer(player->id) > 0, true))
+            {
+                const auto offer = retargetPlayer(online, player, row.kind, folded);
+                if (offer.lead != nullptr && !offer.say.empty())
+                {
+                    speak(*offer.lead, player, row.kind, offer.say);
+                }
+                huntClearWhichNm(player->id);
+                taken.push_back(key);
+                continue;
+            }
+            const auto named = parseTarget(std::string("help with ") + folded, player);
+            if (named.target.has_value())
+            {
+                startHelp(online, player, row.kind, *named.target, row.heard);
+                huntClearWhichNm(player->id);
+                if (helpingPlayer(player->id) == 0)
+                {
+                    sorryOnce(online, player, row.kind, row.text, row.heard);
+                }
+                taken.push_back(key);
+                continue;
+            }
         }
         const auto parsed = parseTarget(folded, player);
         if (!parsed.ask.empty())
@@ -1668,6 +2556,16 @@ void noteHuntChat(std::vector<Bot>& online)
         }
         if (parsed.target.has_value())
         {
+            if (huntChatRetargets(huntHelpFixOn() && helpingPlayer(player->id) > 0, true))
+            {
+                const auto offer = retargetPlayer(online, player, row.kind, folded);
+                if (offer.lead != nullptr && !offer.say.empty())
+                {
+                    speak(*offer.lead, player, row.kind, offer.say);
+                }
+                taken.push_back(key);
+                continue;
+            }
             startHelp(online, player, row.kind, *parsed.target, row.heard);
             if (helpingPlayer(player->id) == 0)
             {
@@ -1679,8 +2577,15 @@ void noteHuntChat(std::vector<Bot>& online)
         // A request with no parsed target may still be a hunt the model can name. Party chat is
         // also parsed by planOrder, so the line is taken after the model ask and is not answered twice.
         // An attack plea ("help me kill it") is not a request and does not open that ask.
+        // lfm / lfg / looking for / kill / beat / slay / defeat / take down with no target do not open that ask.
+        // HUNTHELP_FIX: "this nm here", or a place ("ronfaure"), is a target, so the model still hears it.
+        // "we need to defeat the timer" has neither and stays blocked. Switch off: described is false and is not read.
         // Only party lines pass through orderHelpRequest: say, shout and tell help asks go to the model as before.
-        if ((!isPartyKind(row.kind) || orderHelpRequest(folded)) && helpIntent(folded) && !notAHunt(folded) && !row.heard.empty())
+        const bool described = huntHelpFixOn() && huntDescribedAsk(folded, huntZoneNames());
+        const bool looseOk   = !huntHelpFixOn() || huntLooseFollow(huntNeedsNm(folded), described);
+        const bool namedCue  = huntLineNamesNm(folded, player) || huntWantsHere(folded) || described || (huntHelpFixOn() && huntFollowCue(folded));
+        const bool extraOk   = huntExtraRowOk(huntHelpFixOn() && huntExtraAsk(folded), huntClassicAsk(folded), namedCue);
+        if ((!party || request) && helpIntent(folded) && !notAHunt(folded) && !row.heard.empty() && looseOk && extraOk)
         {
             if (const auto bot = std::ranges::find(online, row.heard.front(), &Bot::charId); bot != online.end())
             {
@@ -1714,6 +2619,12 @@ auto huntHelpActive(const uint32 charId) -> bool
     return it != gHelp.end() && helpOn(it->second);
 }
 
+auto huntHelpFollows(const uint32 charId) -> bool
+{
+    const auto it = gHelp.find(charId);
+    return it != gHelp.end() && helpOn(it->second) && it->second.follow;
+}
+
 auto huntHelpRow(const uint32 charId) -> std::optional<HuntHelpRow>
 {
     const auto it = gHelp.find(charId);
@@ -1733,6 +2644,221 @@ auto sageHelping(const uint32 charId) -> bool
     return it != gHelp.end() && it->second.sage;
 }
 
+auto huntHelpFacts(const uint32 charId) -> std::optional<HuntHelpFacts>
+{
+    if (!huntHelpFixOn())
+    {
+        return std::nullopt;
+    }
+    const auto now = timer::now();
+    std::erase_if(gRecent, [&](const auto& row) { return now >= row.second.until; });
+    if (const auto it = gHelp.find(charId); it != gHelp.end() && helpOn(it->second))
+    {
+        const auto& help = it->second;
+        HuntHelpFacts facts;
+        facts.player = help.playerName;
+        if (!help.follow && !help.nmName.empty() && help.nmName != "that")
+        {
+            facts.nm = help.nmName;
+        }
+        facts.asked = help.asked;
+        if (facts.asked.empty())
+        {
+            facts.asked = facts.nm;
+        }
+        facts.where = help.where;
+        if (facts.where.empty())
+        {
+            facts.where = "the linkshell";
+        }
+        facts.zone     = help.zone;
+        facts.zoneName = nmZoneLabel(help.zone);
+        facts.follow   = help.follow || help.nmName == "that" || help.nmName.empty();
+        facts.waiting  = help.goneAt != timer::time_point{};
+        return facts;
+    }
+    if (const auto it = gRecent.find(charId); it != gRecent.end())
+    {
+        const auto& recent = it->second;
+        HuntHelpFacts facts;
+        facts.player  = recent.player;
+        facts.nm      = recent.nm;
+        facts.asked   = recent.asked;
+        facts.where   = recent.where;
+        facts.why     = recent.why;
+        facts.recent  = true;
+        return facts;
+    }
+    return std::nullopt;
+}
+
+auto huntInviteKind(const uint32 botId, const uint32 fromId) -> HuntInviteKind
+{
+    HuntInviteKind kind;
+    const auto     it = gHelp.find(botId);
+    if (it == gHelp.end() || !helpOn(it->second))
+    {
+        return kind;
+    }
+    if (fromId == it->second.playerId)
+    {
+        kind.helped = true;
+        return kind;
+    }
+    for (const auto& [id, help] : gHelp)
+    {
+        if (id == fromId && help.playerId == it->second.playerId && helpOn(help))
+        {
+            kind.coHelper = true;
+            return kind;
+        }
+    }
+    if (isPoolChar(fromId))
+    {
+        kind.otherBot = true;
+    }
+    return kind;
+}
+
+void huntHelpHeld(Bot& bot, CCharEntity* PChar, const char* reason)
+{
+    (void)PChar;
+    if (reason == nullptr || reason[0] == '\0')
+    {
+        return;
+    }
+    const auto it = gHelp.find(bot.charId);
+    if (it == gHelp.end() || !helpOn(it->second))
+    {
+        return;
+    }
+    auto& help = it->second;
+    if (help.heldWhy != reason)
+    {
+        help.heldWhy  = reason;
+        help.heldTold = false;
+        ShowInfoFmt("bots: {} hunt help held: {}", bot.name, reason);
+    }
+    if (help.heldTold)
+    {
+        return;
+    }
+    auto* player = zoneutils::GetChar(help.playerId);
+    if (player == nullptr || isPoolChar(player->id))
+    {
+        return;
+    }
+    auto kind = static_cast<uint8>(MESSAGE_TELL);
+    if (help.replyKind != 0)
+    {
+        kind = help.replyKind;
+    }
+    speak(bot, player, kind, fmt::format("hunt help held: {}", reason));
+    help.heldTold = true;
+}
+
+namespace
+{
+auto whichNmUntil() -> std::unordered_map<uint32, timer::time_point>&
+{
+    static std::unordered_map<uint32, timer::time_point> until;
+    return until;
+}
+
+} // namespace
+
+void huntNoteWhichNm(const uint32 playerId)
+{
+    if (!huntHelpFixOn() || playerId == 0)
+    {
+        return;
+    }
+    auto& until = whichNmUntil();
+    until[playerId] = timer::now() + std::chrono::seconds(kHuntWhichSec);
+    if (until.size() > 64)
+    {
+        const auto now = timer::now();
+        std::erase_if(until, [&](const auto& row) { return now >= row.second; });
+    }
+}
+
+auto huntWhichNmOpen(const uint32 playerId) -> bool
+{
+    if (!huntHelpFixOn() || playerId == 0)
+    {
+        return false;
+    }
+    auto&      until = whichNmUntil();
+    const auto it    = until.find(playerId);
+    if (it == until.end())
+    {
+        return false;
+    }
+    if (timer::now() >= it->second)
+    {
+        until.erase(it);
+        return false;
+    }
+    return true;
+}
+
+void huntClearWhichNm(const uint32 playerId)
+{
+    whichNmUntil().erase(playerId);
+}
+
+auto huntBareFollow(const std::string& line, const CCharEntity* player) -> std::string
+{
+    return huntBareFollowName(line, ownerZone(player), nmViews());
+}
+
+auto huntLineNamesNm(const std::string& line, const CCharEntity* player) -> bool
+{
+    const auto hit = huntNmMatch(line, ownerZone(player), nmViews());
+    return hit.kind == HuntNmKind::One || hit.kind == HuntNmKind::Ask;
+}
+
+auto huntPartyWith(const CCharEntity* helper, const uint32 playerId) -> bool
+{
+    return partyWith(helper, playerId);
+}
+
+auto huntInviteAnswer(std::vector<Bot>& online, CCharEntity* player, const std::string& line) -> HuntInviteReply
+{
+    HuntInviteReply out;
+    if (!huntHelpFixOn() || player == nullptr || !huntInviteAsk(line))
+    {
+        return out;
+    }
+    const auto lead = leadIdFor(player->id);
+    if (lead == 0)
+    {
+        return out;
+    }
+    const auto it = gHelp.find(lead);
+    if (it == gHelp.end())
+    {
+        return out;
+    }
+    out.lead = lead;
+    bool withLead = false;
+    bool held     = false;
+    if (const auto who = std::ranges::find(online, lead, &Bot::charId); who != online.end())
+    {
+        withLead = partyWith(who->entity(), player->id);
+        held     = invitesHeld(*who);
+    }
+    const bool inOther = huntAskerInOtherParty(player->PParty != nullptr, withLead);
+    const auto reply   = huntInviteReply(true, inOther, withLead, invitesRefused(player->id), held);
+    out.line           = std::string(reply);
+    if (reply == "inviting you")
+    {
+        it->second.inviteNow = true;
+        it->second.askedAt   = {};
+    }
+    return out;
+}
+
 void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick)
 {
     const auto it = gHelp.find(bot.charId);
@@ -1746,15 +2872,109 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         return;
     }
     auto& help = it->second;
+    // Cleared on every early return. Set again only once this helper is at the camp.
+    if (huntHelpFixOn())
+    {
+        help.phCamp = false;
+        help.nmLive = false;
+    }
     if (PChar == nullptr || PChar->PAI == nullptr)
     {
+        huntHelpHeld(bot, PChar, "no character");
         return;
     }
-    auto* player = zoneutils::GetChar(help.playerId);
-    if (player == nullptr || isPoolChar(player->id))
+    const auto now = timer::now();
+    // GetChar walks every zone. While the player is already missing, look again every 2s.
+    const bool holdLook = huntHelpFixOn() && help.goneAt != timer::time_point{} && help.lookAt != timer::time_point{} && now < help.lookAt + std::chrono::seconds(2);
+    CCharEntity* player = nullptr;
+    if (!holdLook)
+    {
+        player = zoneutils::GetChar(help.playerId);
+        if (huntHelpFixOn())
+        {
+            help.lookAt = now;
+        }
+    }
+    if (player != nullptr && isPoolChar(player->id))
     {
         endHelp(bot, &packets, PChar, "player left");
         return;
+    }
+    if (player == nullptr)
+    {
+        if (!huntHelpFixOn())
+        {
+            endHelp(bot, &packets, PChar, "player left");
+            return;
+        }
+        if (help.goneAt == timer::time_point{})
+        {
+            help.goneAt = now;
+            ShowInfoFmt("bots: {} waits: {} is zoning or away", bot.name, help.playerName);
+        }
+        bool sessionGone = false;
+        if (help.sessionLook == timer::time_point{} || now >= help.sessionLook + std::chrono::seconds(30))
+        {
+            help.sessionLook = now;
+            sessionGone      = !sessionLive(help.playerId);
+        }
+        const auto goneSec  = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - help.goneAt).count());
+        const auto graceSec = static_cast<int>(huntZoneGraceMin()) * 60;
+        const auto step     = huntGraceStep(goneSec, graceSec, sessionGone, false, false, help.joined);
+        if (step == HuntGrace::Logout)
+        {
+            endHelp(bot, &packets, PChar, "logout");
+            return;
+        }
+        if (step == HuntGrace::PlayerGone)
+        {
+            endHelp(bot, &packets, PChar, "player gone");
+            return;
+        }
+        if (now >= help.until)
+        {
+            endHelp(bot, &packets, PChar, help.bye ? "thanks" : "time");
+            return;
+        }
+        if (PChar->isDead() || charZoning(PChar) || PChar->status == xi::Status::Disappear)
+        {
+            const char* why = "zoning";
+            if (PChar->health.hp <= 0)
+            {
+                why = "dead";
+            }
+            huntHelpHeld(bot, PChar, why);
+            return;
+        }
+        if (!help.paused)
+        {
+            endRoute(PChar->id);
+            help.paused = true;
+        }
+        pauseForHunt(bot, packets, PChar, now);
+        // An NM row keeps walking. The player may be zoning toward it. A follow row holds.
+        if (!help.follow && PChar->loc.zone != nullptr && PChar->getZone() != static_cast<xi::ZoneId>(help.zone))
+        {
+            if (help.routeAfter == timer::time_point{} || now >= help.routeAfter)
+            {
+                if (routeToZone(PChar, static_cast<xi::ZoneId>(help.zone), tick, "hunt help", &bot, &packets, {}) == RouteMove::Failed)
+                {
+                    help.routeAfter = now + std::chrono::seconds(60);
+                }
+            }
+        }
+        return;
+    }
+    if (huntHelpFixOn() && huntMarkBackAt(false, help.goneAt != timer::time_point{}))
+    {
+        ShowInfoFmt("bots: {} sees {} again", bot.name, help.playerName);
+        help.goneAt      = {};
+        help.sessionLook = {};
+        help.backAt      = now;
+    }
+    if (huntHelpFixOn() && player != nullptr && huntMarkBackAt(charZoning(player) || player->status == xi::Status::Disappear, false))
+    {
+        help.backAt = now;
     }
     // isDead() is also true while status is Disappear, which is a zone change. HP is the death.
     // Switch off leaves the row, as before this check existed.
@@ -1774,23 +2994,94 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     }
     if (PChar->isDead() || charZoning(PChar) || PChar->status == xi::Status::Disappear)
     {
+        const char* why = "zoning";
+        if (PChar->health.hp <= 0)
+        {
+            why = "dead";
+        }
+        huntHelpHeld(bot, PChar, why);
         return;
     }
 
     const bool together = partyWith(PChar, player->id);
+    // HUNTHELP_FIX: joined, and the party list is reloading after a zone change. Set below, false with the switch off.
+    bool       regroup  = false;
+    // A co-helper can be in the lead's party before this steer has seen the player there. joined is
+    // still false, so the leave below would drop them, and the lead would not invite again.
+    // Stamp the reload grace too: an empty backAt on this first tick looks like a real leave.
+    bool withLead = false;
+    if (huntHelpFixOn() && !help.lead && !together)
+    {
+        const auto leadId = leadIdFor(help.playerId);
+        if (leadId != 0 && leadId != bot.charId)
+        {
+            const auto leadRow = gHelp.find(leadId);
+            if (leadRow != gHelp.end() && leadRow->second.lead && leadRow->second.playerId == help.playerId)
+            {
+                withLead = partyWith(PChar, leadId);
+            }
+        }
+    }
+    if (huntCohelperJoined(huntHelpFixOn(), help.lead, together, withLead))
+    {
+        help.joined = true;
+        if (help.backAt == timer::time_point{})
+        {
+            help.backAt = now;
+        }
+    }
     if (together)
     {
         help.joined = true;
+        const bool playerZoning = charZoning(player) || player->status == xi::Status::Disappear;
+        if (!huntHelpFixOn() || !playerZoning)
+        {
+            help.backAt = {};
+        }
     }
     else if (help.joined)
     {
-        if (help.spoken)
+        const bool playerZoning = charZoning(player) || player->status == xi::Status::Disappear;
+        const bool helperGap    = huntHelpFixOn() && partyGapOpen(PChar->id);
+        if (huntHelpFixOn() && (huntMarkBackAt(playerZoning, false) || helperGap))
         {
-            speak(bot, player, MESSAGE_TELL, "goodbye");
+            help.backAt = now;
         }
-        endHelp(bot, &packets, PChar, "left the party");
-        return;
+        int sinceSeen = -1;
+        if (help.backAt != timer::time_point{})
+        {
+            sinceSeen = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - help.backAt).count());
+        }
+        const bool leave = !huntHelpFixOn() || huntLeftParty(true, false, playerZoning, sinceSeen, helperGap);
+        if (leave)
+        {
+            if (help.spoken)
+            {
+                speak(bot, player, MESSAGE_TELL, "goodbye");
+            }
+            endHelp(bot, &packets, PChar, "left the party");
+            return;
+        }
+        // Still inside the grace. Everything below that leaves a party, invites, or ends for "another player"
+        // reads the same half-loaded list, so it waits too. The walk further down still runs.
+        regroup = huntRegroupWait(huntHelpFixOn(), help.joined, together, leave);
     }
+    if (huntHelpFixOn() && help.inviteSent && !together && !regroup)
+    {
+        const bool pending = player->InvitePending.entity.UniqueNo == PChar->id;
+        if (pending)
+        {
+            help.inviteLive = true;
+        }
+        else if (help.inviteLive)
+        {
+            help.inviteSent = false;
+            help.inviteLive = false;
+            ShowInfoFmt("bots: {} invite to {} was declined", bot.name, help.playerName);
+        }
+    }
+    help.heldWhy.clear();
+    help.heldTold = false;
 
     if (!help.paused)
     {
@@ -1799,16 +3090,43 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     }
     pauseForHunt(bot, packets, PChar, timer::now());
 
-    if (!together && realInParty(PChar))
+    if (!together && !regroup && realInParty(PChar))
     {
         endHelp(bot, &packets, PChar, "with another player");
         return;
     }
 
-    if (!together)
+    auto tellHeld = [&]()
+    {
+        if (!huntHelpFixOn() || help.inviteSent || help.offeredAt == timer::time_point{} || now < help.offeredAt + std::chrono::seconds(60))
+        {
+            return;
+        }
+        const bool fullNow = player->PParty != nullptr && (player->PParty->IsFull() || player->PParty->members.size() >= 6);
+        const bool inParty = player->PParty != nullptr;
+        const auto why     = huntInviteWhy(huntInviteHold(invitesHeld(bot), fullNow, invitesRefused(player->id), inParty));
+        if (why.empty())
+        {
+            return;
+        }
+        if (!help.inviteWhySaid && help.lead)
+        {
+            const auto kind = help.replyKind != 0 ? help.replyKind : static_cast<uint8>(MESSAGE_TELL);
+            speak(bot, player, kind, std::string(why));
+            help.inviteWhySaid = true;
+        }
+        if (help.cannotLog == timer::time_point{} || now >= help.cannotLog + std::chrono::seconds(60))
+        {
+            ShowInfoFmt("bots: {} cannot invite {} yet: {}", bot.name, help.playerName, why);
+            help.cannotLog = now;
+        }
+    };
+    // regroup: the player zoned and the list is not back. No leaveParty and no second invite: with two helpers
+    // that broke the party up, and the help then ended as "left the party".
+    if (!together && !regroup)
     {
         const bool full = player->PParty != nullptr && (player->PParty->IsFull() || player->PParty->members.size() >= 6);
-        if (full)
+        if (full && !huntHelpFixOn())
         {
             if (help.lead && !help.fullSaid)
             {
@@ -1818,32 +3136,86 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             endHelp(bot, &packets, PChar, "party full");
             return;
         }
-        // S415 R26: a lead zoning or just zoned in sends no invite (invitesHeld); it neither leaves its party nor marks
-        // the ask until it can (the follow below still runs).
-        const bool held = help.lead && invitesHeld(bot);
-        // Leave a bot-only party first, so the player is not pulled into it and the rest of the crew is not walked off.
-        if (!held && PChar->PParty != nullptr)
+        if (full)
         {
-            if (help.leftAt == timer::time_point{} || timer::now() > help.leftAt + std::chrono::seconds(5))
+            tellHeld();
+            const bool due = help.offeredAt == timer::time_point{} || now >= help.offeredAt + std::chrono::seconds(60);
+            if (due)
             {
-                help.leftAt = timer::now();
-                leaveParty(bot, packets);
+                endHelp(bot, &packets, PChar, "party full");
             }
             return;
         }
-        if (!held && player->PParty == nullptr && !invitesRefused(player->id) && help.lead && !charZoning(PChar) && !charZoning(player) &&
-            (help.askedAt == timer::time_point{} || timer::now() > help.askedAt + std::chrono::seconds(15)))
+        // S415 R26: a lead zoning or just zoned in sends no invite (invitesHeld); it neither leaves its party nor marks
+        // the ask until it can (the follow below still runs).
+        const bool held = help.lead && invitesHeld(bot);
+        const bool fast = huntHelpFixOn() && help.inviteNow;
+        // Leave a bot-only party first, so the player is not pulled into it and the rest of the crew is not walked off.
+        // The first tick after the offer does not wait 5s, and invites on that same tick once the leave has landed.
+        if (!held && PChar->PParty != nullptr)
+        {
+            const bool due = help.leftAt == timer::time_point{} || now > help.leftAt + std::chrono::seconds(5);
+            if ((help.leftAt == timer::time_point{} || due) && (fast || due))
+            {
+                help.leftAt = now;
+                leaveParty(bot, packets);
+            }
+            if (PChar->PParty != nullptr || !fast)
+            {
+                tellHeld();
+                return;
+            }
+        }
+        if (!held && PChar->PParty == nullptr && player->PParty == nullptr && !invitesRefused(player->id) && help.lead && !charZoning(PChar) && !charZoning(player) &&
+            (fast || help.askedAt == timer::time_point{} || now > help.askedAt + std::chrono::seconds(15)))
         {
             // The ordinary invite list refuses a gap wider than PARTY_LEVEL_SPREAD. A level 75 helping
             // on a level 29 NM is the point of this, so the packet goes out here.
             // S415 R26: the zoning hold is checked above (held); another refusal is retried after 15 s as before.
-            inviteChar(bot, packets, player->id, player->getZone() == PChar->getZone() ? player->targid : 0);
-            help.askedAt = timer::now();
+            if (inviteChar(bot, packets, player->id, player->getZone() == PChar->getZone() ? player->targid : 0))
+            {
+                help.inviteSent = true;
+            }
+            help.inviteNow = false;
+            help.askedAt   = now;
         }
+        tellHeld();
     }
-    else if (help.lead && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && !PChar->PParty->IsFull() && PChar->PParty->members.size() < 6 &&
+    else if (together && help.lead && PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar && !PChar->PParty->IsFull() && PChar->PParty->members.size() < 6 &&
              !invitesHeld(bot)) // S415 R26
     {
+        // Out of the party, invite no longer pending, slot at least 30s old: clear it, then the loop below
+        // can invite again. Not while that helper is zoning: the member list lies for a moment.
+        // Switch off: this block does not run, and brought[] is left as it was.
+        if (huntHelpFixOn())
+        {
+            const auto releaseBrought = [&](uint32& slot, timer::time_point& filled)
+            {
+                if (slot == 0 || partyGapOpen(slot) || partyGapOpen(PChar->id))
+                {
+                    return;
+                }
+                auto*      who     = zoneutils::GetChar(slot);
+                const bool pending = who != nullptr && who->InvitePending.entity.UniqueNo == PChar->id;
+                if (who != nullptr && charZoning(who))
+                {
+                    return;
+                }
+                int sinceFill = -1;
+                if (filled != timer::time_point{})
+                {
+                    sinceFill = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - filled).count());
+                }
+                if (!huntBroughtRelease(partyWith(PChar, slot), pending, sinceFill))
+                {
+                    return;
+                }
+                slot   = 0;
+                filled = {};
+            };
+            releaseBrought(help.brought[0], help.broughtAt[0]);
+            releaseBrought(help.brought[1], help.broughtAt[1]);
+        }
         for (const auto& [id, other] : gHelp)
         {
             // Two slots. A third invite used to overwrite brought[1], and that helper was asked again.
@@ -1873,10 +3245,18 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
             if (help.brought[0] == 0)
             {
                 help.brought[0] = id;
+                if (huntHelpFixOn())
+                {
+                    help.broughtAt[0] = now;
+                }
             }
             else if (help.brought[1] == 0)
             {
                 help.brought[1] = id;
+                if (huntHelpFixOn())
+                {
+                    help.broughtAt[1] = now;
+                }
             }
         }
     }
@@ -1917,6 +3297,39 @@ void huntHelpSteer(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
     const bool pair    = helpers >= 2;
     const bool guard   = pair && help.lead;
     const auto camp    = survey(help, PChar, player, pair && !help.lead ? kGuardNear : 0.0f);
+    if (huntHelpFixOn())
+    {
+        const bool inZone = PChar->loc.zone != nullptr && PChar->getZone() == static_cast<xi::ZoneId>(help.zone);
+        const bool near   = camp.have && distance(PChar->loc.p, camp.pos) < kHuntCampNear;
+        bool       engagedNm = false;
+        bool       engagedPh = false;
+        if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+        {
+            if (const auto* target = PChar->GetBattleTarget(); target != nullptr)
+            {
+                if (camp.fight != 0 && target->id == camp.fight)
+                {
+                    if (camp.nm)
+                    {
+                        engagedNm = true;
+                    }
+                    else
+                    {
+                        engagedPh = true;
+                    }
+                }
+                else if (camp.have && target->loc.zone != nullptr && target->loc.zone == PChar->loc.zone &&
+                         placeholderFight(help.nmName, target) && distance(target->loc.p, camp.pos) < kHuntCampNear)
+                {
+                    engagedPh = true;
+                }
+            }
+        }
+        const bool nmUp = camp.nm || camp.nmHere;
+        const auto at   = huntCampAt(inZone, nmUp, engagedPh, engagedNm, near);
+        help.nmLive     = at.nm;
+        help.phCamp     = at.ph;
+    }
     // The lead calls the pop, once, the way a player would: party chat when grouped, else a tell.
     if (help.lead && camp.nm && !help.popSaid)
     {

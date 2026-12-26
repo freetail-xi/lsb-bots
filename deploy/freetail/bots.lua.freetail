@@ -14,16 +14,11 @@ xi.settings.bots =
     SOLO_LOG               = true, -- sync41.2 test data
     CAMP_SPOTS             = true, -- sync41.3 test (Melaede, Dec 3)
     GIL_WAGE               = true, -- sync41.3 test (Melaede, Dec 3)
-    MEET_FIX               = true, -- sync41.4 test (Melaede, Dec 3)
-    SAFE_SOLO_PICKS        = true, -- sync41.4 test (Melaede, Dec 3)
     PARTY_GATHER           = true, -- sync41.4.2 test (Melaede, Dec 4)
     RECRUIT_NEAR           = true, -- sync41.5 test (Melaede, Dec 4)
     ZONE_PRESENCE          = true, -- sync41.5 test (Melaede, Dec 4)
     PARTY_LOCAL_FIRST      = true, -- sync41.5.11 test (Melaede, Dec 5)
-    PULL_CLOCK_V2          = true, -- sync41.5.21 test (Melaede, Dec 6)
     -- sync41.5.43 (Dec 11): new since the last Freetail PR, on as the test server runs them
-    WIPE_GUARD             = true,
-    PULL_WITHOUT_FAR       = true,
     GATHER_INTENT          = true,
     BOT_FOOD               = true,
     AF_QUESTS              = true,
@@ -40,26 +35,85 @@ xi.settings.bots =
     PARTY_HOLDS_TRIPS       = true, -- a bot in a party with a camp does not walk off on a solo trip
     PARTY_HOLDS_FORMING     = true, -- same while the party is still forming
     FORM_CAMP_MIN           = 10,   -- minutes a forming party may go without a camp before it disbands
-    APART_HOLD_CAP          = true, -- a party with no camp stops waiting after 30 minutes
-    CAMP_POINT_SHARED_BAN   = true, -- a camp point three leaders could not reach is skipped for a day
     CAMPS_GUSGEN_OUTPOST    = true, -- Gusgen Mines low floors and a Valkurm outpost camp
-    CAMP_STALL_GUARD        = true, -- a camped party names a new puller, or drops a camp with no pull in 10 minutes
     CAMP_WALK_FROM_TOWN_FIX = true, -- two failed head-outs from one city hold far camps from that town for 30 minutes
     FAR_ROUTE_FIX           = true, -- Northern San d'Oria: walk out by the street gate
-    ARRIVED_CAMP_CAP        = true, -- a party at camp pulls with who is there (a healer and 3)
-    RUNNER_FARM_EVEN_ONLY   = true, -- a solo subjob, job or limit-break runner farms Even Match or easier
-    ERRAND_DEATH_LEVEL_GATE = true, -- three deaths on one errand step: wait for a level or a party
     SUBJOB_FARM_SAFE        = true, -- a solo subjob errand skips mobs that would link, and a full bag ends the farm
     SUBJOB_LEVEL_FIRST      = true, -- a solo bot that cannot take a subjob step levels first
     SUBJOB_SOLO_LEVEL       = 30,
     SUBJOB_ASK_HELP         = true, -- before that, one tell asks a real player nearby for help
     ASK_SKIP_CHARS          = "",   -- characters that tell is never sent to (comma-separated); the test server has names set
-    SUBJOB_ROUTE_FIX        = true, -- a subjob farm keeps to zones inside the walk cap
     HUNTHELP_FIX            = true, -- helper bots resolve a mistyped NM name and really pull from a follow camp
     LVL18_FIX               = true, -- level-18 bots hunt easy mobs on the way to their party meet and avoid a road they died on
     -- Different from the test server on purpose:
     SUBJOB_HELPERS          = false, -- reserved high-level helper bots (2 online on the test server); leave off on Freetail
     FAR_PROBE               = false, -- logging only, for a route study on the test server
+    -- sync41.5.98 (Dec 25): new since the last Freetail PR, on as the test server runs them
+    -- Party camps
+    CAMP_TABLE_WIKI         = true, -- party camps for levels 10-75 from a player camp guide, checked against this server's mobs
+    CAMP_ANCHORS            = true, -- a party takes a free named spot at that camp
+    CAMP_DANGER             = true, -- a spot with extra monsters or a wipe is avoided for a while
+    CAMP_HOT_BINDING        = true, -- two wipes on one spot in 8 h make it a last choice for 6 h (makes table bot_camp_wipes)
+    CAMP_HOT_WIDER          = true, -- the same for ground within 40 yalms of a wipe (makes table bot_camp_wipe_ground)
+    QUFIM_BAND_CAMPS        = true, -- Qufim Island camps for levels 27-29; read at map start
+    QUFIM_NM_GUARD          = true, -- those camps keep clear of a notorious monster and light elementals
+    DELKFUTT_TOUGH_26       = true, -- Lower Delkfutt's Tower camp for level 26; read at map start
+    NO_JUGNER_PARTY_CAMPS   = true, -- bot parties do not camp in Jugner Forest; travel and solo play there are unchanged
+    PARTY_CAMP_ROAD_FIX     = true, -- only party walks that got stuck close a road to parties
+    PARTY_CAMP_WALK_FIX     = true, -- the walk to camp is timed better, so nearer camps are found
+    -- Parties
+    PARTY_COHESION          = true, -- a party keeps its camp when the leader dies; members do not wander off
+    NO_HEALER_NEAR          = true, -- a party without a healer keeps recruiting before a far camp
+    PARTY_ZONE_INVITE_FIX   = true, -- stops a "Duplicate entry" error on accounts_parties
+    FILLER_HEAL_FIX         = true, -- a filler healer starts with full MP
+    PARTY_SLEEP_FIX         = true, -- mages buy and use Sleep on extra monsters
+    RAISE_KNOWN_FIX         = true, -- a bot offers a raise only if it can cast it
+    -- Pulls
+    PULL_SAFE               = true, -- no Incredibly Tough pull with a second monster near its path
+    LINK_SCAN_ALL           = true, -- a party that cannot sleep an extra monster skips linking pulls
+    FAMILY_DANGER           = true, -- a family that wiped 2 bot parties in 8 h is pulled at Very Tough at most for 6 h (makes table bot_family_wipes)
+    SOLO_PREY_SAFE          = true, -- a solo bot skips monsters that would link
+    -- Travel
+    FAR_DEEP_SEARCH         = true, -- a deeper route search for long walks
+    FAR_VIAS                = true, -- mapped road in Meriphataud Mountains
+    FAR_VIAS_ROLANBERRY     = true, -- the same in Rolanberry Fields
+    FAR_VIAS_JUGNER         = true, -- the same in Jugner Forest
+    FAR_VIAS_CARPENTERS     = true, -- the same in Carpenters' Landing
+    FAR_ROAD_BRIDGES        = true, -- with the next line: only logs gaps in the ground, bots do not walk them
+    FAR_ROAD_BRIDGES_DRYRUN = true,
+    LINE_CROSS_FIX          = true, -- skips a Carpenters' Landing exit that is cut off; read at map start
+    HOMEPOINT_FIX           = true, -- bots no longer get stuck behind fences near home points
+    NPC_REACH_FIX           = true, -- bots stop close enough to an NPC to trade
+    GUIDE_MISS_SHARED       = true, -- one missed Survival Guide no longer closes it for every bot
+    OUTPOST_AFTER_HOME      = true, -- an outpost warp may follow a home point warp; both are paid
+    RIDE_KEEP               = true, -- a bot keeps its ferry or airship trip when its goal changes
+    FERRY_RIDE_FIX          = true, -- a party meet goes on after the ferry
+    MEET_KEEPS_TRIP         = true, -- small errands do not replace a walk to a party meet
+    MEET_WALK_FIX           = true, -- that walk is timed zone by zone
+    FARM_WALK_FIX           = true, -- the same for farm walks
+    PLAN_ARBITER_A          = true, -- one owner for each walk
+    PLAN_ARBITER_B          = true, -- a fight pauses a walk instead of ending it
+    FAST_WALK               = true, -- double walking speed in a zone with no real player; normal as soon as one enters
+    -- Missions, trusts and money
+    QUEST_GROUPS_FIX        = true, -- bots stuck on the same mission fight group up
+    QUEST_TRUSTS            = true, -- a solo bot calls the trusts it knows for a mission fight
+    QUEST_FIGHT_FIX         = true, -- a mission fight it would lose waits for a higher level
+    SAND1_FARM_FIX          = true, -- finds the item for San d'Oria 1-2
+    MISSION_TURNIN_FIRST    = true, -- a finished mission step is handed in before other errands
+    JOBQUEST_NOPATH_FIX     = true, -- a job quest with no road is retried less often
+    GEYSER_STEP_FIX         = true, -- Bastok 1-2: bots walk onto the geyser
+    TRUST_UNLOCK            = true, -- most bots get their first trust without its quest (1 in 4 still walk it); each month bots also get the login-campaign trust ciphers
+    SELL_LOOT               = true, -- bots sell surplus loot; mission and quest items are kept
+    BAZAAR_STUCK_FIX        = true, -- a bazaar spot a bot cannot reach is skipped for 30 minutes
+    -- Rescue shards (used only while SHARDS is on)
+    SHARD_SMALL_MODEL       = true, -- on in the code too: a shard is offered at most 3 tools a turn; false offers all of them
+    SHARD_STEP_WINDOW       = true, -- only matters with SHARD_CHRONICLE_DIR set
+    SHARD_FREE_ON_DECISION  = true,
+    SHARD_TOOL_FIT          = true,
+    -- Different from the test server on purpose:
+    DEATH_LOG               = false, -- logging only: one line for each bot death
+    SUBHELP_FIX             = false, -- needs SUBJOB_HELPERS, which is off here
+    -- Off on the test server too: HEALER_SPELL_GOALS, HEALER_LOOT_FIRST, SPELL_FUND_KEEP, HOP_PURSE_CAP, KAZHAM_RIDE, DELKFUTT_BAND_CAMPS
     PANEL_CHAT = true,
     PANEL_GM = true, -- owner OK Dec 3: run bot_panel_gm rows
     PANEL_GM_ACCOUNTS = <Freetail's own value>,
@@ -174,7 +228,6 @@ xi.settings.bots =
     DOORS                = true, -- A guild, shop, bazaar, or auction walk clicks a closed door it comes within 3 yalms of
     CRAFT_SUPPLY         = true, -- On a failed craft, plan one way to get the missing ingredient. false only remembers it
     INTERACTIONS         = true,
-    PATH_GUARD           = true, -- Stuck walks, off-mesh points, crowding, city courtesy, and multi-floor height
     FISH_GUIDE           = true, -- Follow the bg-wiki fishing guide for this bot's fishing skill. false keeps today's spot and bait
     CRAFT_GUIDE          = true, -- Follow the bg-wiki craft guide for this bot's skill. false keeps today's recipe pick
     AH_MIN_GIL            = 1000,  -- A bot with less gil than this never takes an auction trip (the listing fee is paid up front)

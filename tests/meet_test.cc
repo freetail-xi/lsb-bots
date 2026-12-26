@@ -50,17 +50,17 @@ auto waitNoHop(bots::MeetHopClock& clock, const std::int64_t from, const std::in
 int main()
 {
     // 1. A failed MOVE_PARTY walk keeps 225ec8d's three tries. 293e5c8 refused the meet on the
-    //    first failure under MEET_FIX (refuseFailed, because meetTravels was false for MOVE_PARTY).
-    //    The third failure travel()s under MEET_FIX and parks with it off. A hop deny holds either way.
+    //    first failure (refuseFailed, because meetTravels was false for MOVE_PARTY).
+    //    The third failure travel()s. A ship block (first argument false) parks. A hop deny holds either way.
     {
-        const bool one   = bots::decideMeetFail(true, false, 1) == bots::MeetFail::Retry;
-        const bool two   = bots::decideMeetFail(true, false, 2) == bots::MeetFail::Retry;
-        const bool three = bots::decideMeetFail(true, false, 3) == bots::MeetFail::Travel;
-        const bool off1  = bots::decideMeetFail(false, false, 1) == bots::MeetFail::Retry;
-        const bool off3  = bots::decideMeetFail(false, false, 3) == bots::MeetFail::Park;
-        const bool deny  = bots::decideMeetFail(true, true, 1) == bots::MeetFail::HoldDeny &&
+        const bool one      = bots::decideMeetFail(true, false, 1) == bots::MeetFail::Retry;
+        const bool two      = bots::decideMeetFail(true, false, 2) == bots::MeetFail::Retry;
+        const bool three    = bots::decideMeetFail(true, false, 3) == bots::MeetFail::Travel;
+        const bool blocked1 = bots::decideMeetFail(false, false, 1) == bots::MeetFail::Retry;
+        const bool blocked3 = bots::decideMeetFail(false, false, 3) == bots::MeetFail::Park;
+        const bool deny     = bots::decideMeetFail(true, true, 1) == bots::MeetFail::HoldDeny &&
                           bots::decideMeetFail(false, true, 0) == bots::MeetFail::HoldDeny;
-        check(one && two && three && off1 && off3 && deny, "1 fail count", "retry, retry, then travel (on) or park (off); a hop deny holds");
+        check(one && two && three && blocked1 && blocked3 && deny, "1 fail count", "retry, retry, then travel; a ship block parks; a hop deny holds");
     }
 
     // 2. A search that has no hop yet is never refused on a clock. 293e5c8 refused it at 180s
@@ -200,22 +200,21 @@ int main()
         check(first && held && again && skew, "8 no vendor", "6h backoff, then the want may be asked");
     }
 
-    // 9. MEET_FIX off does not skip the vendor scan. A rank change clears a skip that was on.
+    // 9. A rank change clears a skip. The old "never skip" case was the retired switch and is gone.
     {
         const auto now     = static_cast<std::int64_t>(1'000'000);
         const bool noted   = bots::vendorBackedOff(now, now + 10);
-        const bool off     = !bots::vendorSkipOn(false, false, noted);
-        const bool on      = bots::vendorSkipOn(true, false, noted);
+        const bool on      = bots::vendorSkipOn(false, noted);
         const bool craft   = bots::vendorRankChanged(3, 1, 4, 1);
         const bool nation  = bots::vendorRankChanged(3, 1, 3, 2);
         const bool same    = !bots::vendorRankChanged(3, 1, 3, 1);
-        const bool cleared = !bots::vendorSkipOn(true, true, noted);
-        const bool fresh   = !bots::vendorSkipOn(true, false, false);
+        const bool cleared = !bots::vendorSkipOn(true, noted);
+        const bool fresh   = !bots::vendorSkipOn(false, false);
         // Three-way tie, every place reads as third. After the break one nation stays third and Banish is back on another shelf.
         const auto tied   = bots::nationRankWord(3, 3, 3);
         const auto broke  = bots::nationRankWord(1, 2, 3);
         const bool banish = bots::vendorRankChanged(5, tied, 5, broke);
-        check(off && on && craft && nation && same && cleared && fresh && banish, "9 vendor gate", "skip only while MEET_FIX is on and the rank held");
+        check(on && craft && nation && same && cleared && fresh && banish, "9 vendor gate", "skip while the rank held and the item is backed off");
     }
 
     // 10. Over the cap, the oldest notes go, not the whole table. 293e5c8 cleared every row

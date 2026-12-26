@@ -176,6 +176,16 @@ int main()
         f.errand = false;
         check(leadDropsShop(f), "R33 shop: not an errand: dropped as before");
     }
+    {
+        Facts f;
+        f.subhelp = true;
+        f.members = 6;
+        f.town    = false;
+        const auto v = classify(f);
+        check(v.reason == "subjob help farm" && v.category == "subjob help farm", "subjob help farm reason");
+        check(stateName(v.state, f.town) == "subjob help farm", "subjob help farm state");
+        check(stateName(v.state, f.town) != "in the field with no camp", "subjob help is not a no-camp party");
+    }
 
     std::cout << gPassed << " passed, " << gFailed << " failed\n";
     return gFailed == 0 ? 0 : 1;

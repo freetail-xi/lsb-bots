@@ -1250,6 +1250,45 @@ auto helpingLine(const Bot& bot, const CCharEntity* PChar, const CBattleEntity* 
         call += ".";
     }
 
+    if (huntHelpFixOn())
+    {
+        if (const auto facts = huntHelpFacts(bot.charId); facts.has_value())
+        {
+            HuntSay say;
+            say.player = facts->player;
+            say.nm     = facts->nm;
+            say.where  = facts->where;
+            say.zone   = facts->zoneName;
+            say.why    = facts->why;
+            if (facts->recent)
+            {
+                say.state = HuntSayState::Recent;
+            }
+            else if (facts->follow)
+            {
+                say.state = HuntSayState::Follow;
+            }
+            else if (facts->waiting)
+            {
+                say.state = HuntSayState::Waiting;
+            }
+            else if (PChar != nullptr && PChar->loc.zone != nullptr && static_cast<uint16>(PChar->getZone()) == facts->zone)
+            {
+                say.state = HuntSayState::Camping;
+            }
+            else
+            {
+                say.state = HuntSayState::Heading;
+            }
+            auto line = huntHelpingLine(say);
+            if (!call.empty())
+            {
+                line += " ";
+                line += call;
+            }
+            return line;
+        }
+    }
     if (const auto row = huntHelpRow(bot.charId); row.has_value())
     {
         const auto player = row->player.empty() ? std::string("a player") : row->player;
@@ -1519,6 +1558,15 @@ auto describe(const Bot& bot, const bool places = false, const bool sentInvite =
         prompt += "\n";
         prompt += line;
     }
+    if (huntHelpFixOn())
+    {
+        const auto facts = huntHelpFacts(bot.charId);
+        const bool live  = facts.has_value() && !facts->recent;
+        if (!live)
+        {
+            prompt += "\nYou are not helping anyone right now. Do not offer to help, invite anyone, or say you are on your way or will see them there.";
+        }
+    }
     if (const auto facts = pullFacts(bot, PChar); !facts.empty())
     {
         prompt += "\n";
@@ -1717,13 +1765,30 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
     // An operator line is exempt from that language gate: they typed it. Panel text always goes
     // out as Shift-JIS, or a non-ASCII character reaches the client as UTF-8 and shows as
     // mojibake. ASCII is the same in both encodings.
-    std::string wire = reply.text;
+    std::string text = reply.text;
+    if (huntHelpFixOn() && !reply.canned)
+    {
+        const auto facts = huntHelpFacts(bot.charId);
+        bool       helpingThem = facts.has_value() && !facts->recent;
+        if (helpingThem && !reply.to.empty() && reply.to != facts->player)
+        {
+            helpingThem = false;
+        }
+        const auto safe = huntModelChat(false, text, helpingThem);
+        if (safe.empty())
+        {
+            ShowInfoFmt("bots: {} drops a help promise with no row", bot.name);
+            return false;
+        }
+        text = safe;
+    }
+    std::string wire = text;
     const bool  jpWire = (jpBotsOn() && bot.jpBot) || reply.panel;
     if (jpBotsOn() && bot.jpBot && !reply.panel)
     {
         // The event line is the one other ASCII sentence, so a player can read the night.
         const bool eventLine = reply.canned && (reply.text.find("meet in") != std::string::npos || reply.text.find("Nothing on the schedule") != std::string::npos);
-        if (reply.text != "jp only" && !eventLine && !containsJapanese(reply.text))
+        if (text != "jp only" && !eventLine && !containsJapanese(text))
         {
             return false;
         }
@@ -1732,7 +1797,7 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
     {
         try
         {
-            wire = encoding::utf8ToShiftJis(reply.text);
+            wire = encoding::utf8ToShiftJis(text);
         }
         catch (const std::exception&)
         {
@@ -1743,11 +1808,11 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
     const auto where = isTell(reply.kind) ? fmt::format("tell to {}", reply.to) : std::string(channelName(reply.kind));
     if (bot.citizen && (reply.kind == MESSAGE_SAY || reply.kind == MESSAGE_NS_SAY))
     {
-        ShowInfoFmt("bots: {} (citizen) says: {}", bot.name, reply.text);
+        ShowInfoFmt("bots: {} (citizen) says: {}", bot.name, text);
     }
     else
     {
-        ShowInfoFmt("bots: {} says ({}): {}", bot.name, where, reply.text);
+        ShowInfoFmt("bots: {} says ({}): {}", bot.name, where, text);
     }
 
     if (isTell(reply.kind))
@@ -1770,12 +1835,12 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
         {
             const auto now = timer::now();
             std::erase_if(recentCallouts, [&](const auto& entry) { return now - entry.second >= kCalloutMemory; });
-            recentCallouts[fmt::format("{}|{}", bot.name, reply.text)] = now;
+            recentCallouts[fmt::format("{}|{}", bot.name, text)] = now;
             return true;
         }
         if (isParty(reply.kind) && !reply.panel)
         {
-            notePartyLine(bot.entity(), reply.text);
+            notePartyLine(bot.entity(), text);
         }
     }
 
@@ -1783,7 +1848,7 @@ auto say(Bot& bot, PacketSystem& packets, const Reply& reply) -> bool
     // party history the brain reads back.
     if (!reply.panel)
     {
-        remember(bot.charId, fmt::format("{}{}", kOwnPrefix, reply.text));
+        remember(bot.charId, fmt::format("{}{}", kOwnPrefix, text));
     }
     return true;
 }
@@ -2263,9 +2328,9 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
     tickprof::Span chat(tickprof::Part::Chat);
     // Before the chat switch. A help shout is a request even when bots are not chatting.
     // The Sages read the players' linkshell and their tells first, so HH does not answer a tell to a Sage.
-    noteSageChat(online);
+    noteSageChat(online, botNames);
     noteCrafterChat(online);
-    noteHuntChat(online);
+    noteHuntChat(online, botNames);
     if (!settingOr<bool>("bots.CHAT_ENABLED", false))
     {
         for (auto& bot : online)
@@ -2315,7 +2380,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
         {
             continue;
         }
-        if (autoTranslateRaise(phrase))
+        if (raiseAsked(phrase, PSpeaker))
         {
             takePartyRaise(hearing, PSpeaker);
             continue;
@@ -2359,6 +2424,42 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
             }
             else if (!anyOrder)
             {
+                const bool huntRow = huntHelpFixOn() && PSpeaker != nullptr && std::ranges::any_of(hearing, [&](const Bot* who)
+                {
+                    if (who == nullptr || !huntHelpActive(who->charId))
+                    {
+                        return false;
+                    }
+                    const auto facts = huntHelpFacts(who->charId);
+                    return facts.has_value() && !facts->recent && facts->player == PSpeaker->getName();
+                });
+                if (huntRow)
+                {
+                    const auto jobs = static_cast<int>(std::ranges::count_if(keyword, [](const OrderPlan& plan) { return plan.order.has_value(); }));
+                    if (jobs == 0)
+                    {
+                        std::string note;
+                        Bot*        who = nullptr;
+                        for (const auto& plan : keyword)
+                        {
+                            if (who == nullptr)
+                            {
+                                who = plan.bot;
+                            }
+                            if (note.empty())
+                            {
+                                note = plan.note;
+                            }
+                        }
+                        const auto say = huntZeroJobSay(jobs, note);
+                        if (who != nullptr && !say.empty())
+                        {
+                            partySay(*who, say);
+                            ShowInfoFmt("bots: {} cannot do that ({})", who->name, say);
+                        }
+                        continue;
+                    }
+                }
                 if (outcome.answered)
                 {
                     ShowInfoFmt("bots: order fallback {}", phrase);
@@ -2563,6 +2664,12 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                              : isParty(kind)    ? fmt::format("party {}", PSender->PParty != nullptr ? PSender->PParty->GetPartyID() : 0)
                              : isGroup(kind)    ? std::string("linkshell")
                                                 : fmt::format("zone {}", PSender->getZone());
+        // HUNTHELP_FIX: a bot's "jp only" is not a conversation. A real player saying it still is.
+        const bool fromBot = botNames.contains(from) || (PSender != nullptr && isPoolChar(PSender->id));
+        if (huntHelpFixOn() && huntIgnoreJpOnly(fromBot, listeners.front().heard.text))
+        {
+            continue;
+        }
         if (botNames.contains(from))
         {
             // Not in a party with a real player: there the bots talk to the player, not over each other.
@@ -2805,7 +2912,7 @@ void handleChat(std::vector<Bot>& online, const std::set<std::string>& botNames)
                 {
                     continue;
                 }
-                if (autoTranslateRaise(text))
+                if (raiseAsked(text, PSender))
                 {
                     takePartyRaise(hearing, PSender);
                     continue;
@@ -4193,7 +4300,7 @@ auto callout(const Bot& bot, const std::string& text, const bool macro) -> bool
     }
 
     std::lock_guard lock(shared.mutex);
-    shared.replies.push_back({ bot.charId, MESSAGE_PARTY, {}, text, timer::now(), true });
+    shared.replies.push_back({ bot.charId, MESSAGE_PARTY, {}, text, timer::now(), true, true });
     return true;
 }
 
@@ -4513,7 +4620,7 @@ auto takeHuntParses() -> std::vector<std::pair<uint32, std::string>>
 void tell(const Bot& bot, const std::string& to, const std::string& text)
 {
     std::lock_guard lock(shared.mutex);
-    shared.replies.push_back({ bot.charId, MESSAGE_TELL, to, text, timer::now() });
+    shared.replies.push_back({ bot.charId, MESSAGE_TELL, to, text, timer::now(), false, true });
 }
 
 // A fixed /shout. say() logs it. The model shout cap does not apply.

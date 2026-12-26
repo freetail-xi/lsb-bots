@@ -61,15 +61,13 @@ inline auto take(const bool on, const int level, const int soloLevel, const std:
     return Take::Now;
 }
 
-// SUBJOB_ROUTE_FIX (default false). Off: every candidate stays, which is the old rank (a living
-// drop in a far zone can beat a down spawn in the quest zone). On: the quest zone and where the
-// bot stands stay. Another zone stays when the on-foot walk fits the hop cap, whether or not the
-// quest zone has a spawn. Past that cap is the Pashhow walk, and it is dropped.
+// The quest zone and where the bot stands stay. Another zone stays when the on-foot walk fits
+// the hop cap, whether or not the quest zone has a spawn. Past that cap is dropped.
 // preferExists is the quest-zone spawn this bot can take (the con check already applied). It does
 // not drop a walk that fits the hop cap.
-inline auto farmKept(const bool routeFix, const bool prefer, const bool here, const bool preferExists, const bool withinCap) -> bool
+inline auto farmKept(const bool prefer, const bool here, const bool preferExists, const bool withinCap) -> bool
 {
-    if (!routeFix || prefer || here)
+    if (prefer || here)
     {
         return true;
     }
@@ -104,7 +102,7 @@ inline auto farmPathYields(const bool farmLeg, const std::uint16_t item, const b
 }
 
 // Level-first yields on a farm mob above Even Match while this bot is alone and under the solo
-// level. SAFE_SOLO_PICKS and RUNNER_FARM_EVEN_ONLY do not have to be on. con 0 is not a judgment.
+// level. con 0 is not a judgment.
 inline auto yieldsAboveEven(const bool on, const bool alone, const int level, const int soloLevel, const std::uint8_t con) -> bool
 {
     if (!on || !alone || con == 0)

@@ -635,7 +635,7 @@ auto ladderOf(const xi::Spell id) -> std::vector<xi::Spell>
 
 auto canCast(CCharEntity* PChar, const std::vector<xi::Spell>& ladder) -> bool
 {
-    return std::ranges::any_of(ladder, [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); });
+    return std::ranges::any_of(ladder, [&](const xi::Spell id) { return raiseCastable(PChar, id); });
 }
 
 auto canProvoke(CCharEntity* PChar) -> bool
@@ -717,7 +717,7 @@ auto roster(CCharEntity* PSpeaker, const std::vector<Bot*>& bots) -> std::string
             std::vector<std::string> spells;
             for (const auto id : kAskable)
             {
-                if (spell::CanUseSpell(PChar, id))
+                if (raiseCastable(PChar, id))
                 {
                     spells.push_back(spellName(id));
                 }
@@ -912,6 +912,10 @@ auto cantCast(CCharEntity* PChar, const xi::Spell id) -> std::string
         return fmt::format("You were just asked to cast {}, but nobody in the party can yet: {}s get it at level {} and you're level {}.", name,
                            jobName(PChar->GetMJob()), level, PChar->GetMLevel());
     }
+    if (raiseUnlearned(PChar, id))
+    {
+        return fmt::format("You were just asked to cast {}, but nobody in the party can: you never learned that spell.", name);
+    }
     return fmt::format("You were just asked to cast {}, but you can't right now (not enough MP, or it's still recharging).", name);
 }
 
@@ -987,7 +991,7 @@ auto nameFor(CCharEntity* PChar, const Wanted& wanted) -> std::string
     {
         return prettyName(ability::GetAbility(wanted.ability)->getName());
     }
-    const auto known = std::ranges::find_if(wanted.ladder, [&](const xi::Spell id) { return spell::CanUseSpell(PChar, id); });
+    const auto known = std::ranges::find_if(wanted.ladder, [&](const xi::Spell id) { return raiseCastable(PChar, id); });
     return spellName(known != wanted.ladder.end() ? *known : wanted.ladder.front());
 }
 

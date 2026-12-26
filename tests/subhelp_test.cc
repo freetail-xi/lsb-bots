@@ -233,6 +233,26 @@ int main()
     {
         failed(failedN, "2 hour job");
     }
+    if (bots::subhelp::clockOf(10, 30, false, true) != Clock::Run || bots::subhelp::clockOf(10, 30, false, false) != Clock::NoKill)
+    {
+        failed(failedN, "a pending respawn does not count as nothing to kill");
+    }
+    if (bots::subhelp::clockOf(120, 0, false, true) != Clock::TwoHours)
+    {
+        failed(failedN, "2 hours still ends a job that is waiting on a respawn");
+    }
+    if (!bots::subhelp::retakeBlocked(0, true, false) || !bots::subhelp::retakeBlocked(29, true, false) || bots::subhelp::retakeBlocked(30, true, false))
+    {
+        failed(failedN, "same helper does not retake the same job for 30 min");
+    }
+    if (bots::subhelp::retakeBlocked(0, false, false) || bots::subhelp::retakeBlocked(0, true, true))
+    {
+        failed(failedN, "a different job, or a real player asking, is not a retake");
+    }
+    if (std::string(bots::subhelp::warpWhy(false)) != "not in zone" || std::string(bots::subhelp::warpWhy(true)) != "")
+    {
+        failed(failedN, "a warp is only logged when the helper is not in the zone");
+    }
     if (std::string(bots::subhelp::giveUpText(GiveUp::NoKill)) != "nothing to kill for 30 min" || std::string(bots::subhelp::giveUpText(GiveUp::TwoHours)) != "2 hours")
     {
         failed(failedN, "give up text");
@@ -342,9 +362,100 @@ int main()
     {
         failed(failedN, "no stuck warp while engaged or the drop is in the pool");
     }
-    if (bots::subhelp::approachOf(true, false, false, false, true) != bots::subhelp::Approach::Warp || !bots::subhelp::walkStuck(120) || bots::subhelp::walkStuck(119))
+    if (bots::subhelp::approachOf(true, false, false, false, true) != bots::subhelp::Approach::Wait || !bots::subhelp::walkStuck(120) || bots::subhelp::walkStuck(119))
     {
-        failed(failedN, "stuck walk warps when the fight and the pool are clear");
+        failed(failedN, "an in-zone walk with nothing live waits");
+    }
+    if (bots::subhelp::approachOf(true, false, false, false, true, true) != bots::subhelp::Approach::Retarget)
+    {
+        failed(failedN, "an in-zone walk with a live drop walks to that mob");
+    }
+    if (bots::subhelp::approachOf(false, false, false, false, true, true) != bots::subhelp::Approach::Warp)
+    {
+        failed(failedN, "not in the zone still warps");
+    }
+    if (bots::subhelp::cachedMob(true, false) != bots::subhelp::CachedMob::Commit)
+    {
+        failed(failedN, "a free live mob is written onto the job");
+    }
+    if (bots::subhelp::cachedMob(true, true) != bots::subhelp::CachedMob::Drop || bots::subhelp::cachedMob(false, false) != bots::subhelp::CachedMob::Drop ||
+        bots::subhelp::cachedMob(false, true) != bots::subhelp::CachedMob::Drop)
+    {
+        failed(failedN, "a claimed or dead cached mob keeps the old spot");
+    }
+
+    auto died = bots::subhelp::MobTrack{};
+    died.id   = 7;
+    died.up   = true;
+    died      = bots::subhelp::sampleMob(died, false);
+    if (died.kills != 1 || !died.killed || died.up || died.killed != bots::subhelp::resetIdle(true, false, false))
+    {
+        failed(failedN, "one alive-to-dead transition");
+    }
+    died = bots::subhelp::sampleMob(died, false);
+    if (died.kills != 1)
+    {
+        failed(failedN, "a mob that stays dead is not another kill");
+    }
+    auto cleared = bots::subhelp::MobTrack{};
+    cleared.id   = 7;
+    cleared.up   = true;
+    cleared.up   = false;
+    cleared      = bots::subhelp::sampleMob(cleared, false);
+    if (cleared.kills != 0)
+    {
+        failed(failedN, "clearing the alive flag before the sample drops the kill");
+    }
+    auto switched = bots::subhelp::MobTrack{};
+    switched.id   = 7;
+    switched.up   = true;
+    switched      = bots::subhelp::sampleMob(switched, false);
+    switched      = bots::subhelp::replaceMob(switched, 8, true);
+    if (switched.kills != 1 || !switched.killed || switched.id != 8 || !switched.up)
+    {
+        failed(failedN, "a death sampled before the switch still counts, and the new mob is watched");
+    }
+    if (bots::subhelp::resetIdle(switched.up, true, false) || !bots::subhelp::idleFrom(switched.killed, false, false))
+    {
+        failed(failedN, "that kill restarts idle after the id changes");
+    }
+    switched = bots::subhelp::sampleMob(switched, false);
+    if (switched.kills != 2 || !switched.killed)
+    {
+        failed(failedN, "the mob switched to still counts when it dies");
+    }
+    auto moved = bots::subhelp::MobTrack{};
+    moved.id   = 7;
+    moved.up   = true;
+    moved      = bots::subhelp::sampleMob(moved, true);
+    moved      = bots::subhelp::replaceMob(moved, 8, true);
+    if (moved.kills != 0 || moved.killed || !moved.up || moved.id != 8)
+    {
+        failed(failedN, "switching while the old mob is alive is not a kill");
+    }
+    auto watched = moved;
+    watched      = bots::subhelp::sampleMob(watched, false);
+    if (watched.kills != 1 || !watched.killed)
+    {
+        failed(failedN, "a mob committed while alive counts when it dies");
+    }
+    moved.up = false;
+    moved    = bots::subhelp::sampleMob(moved, false);
+    if (moved.kills != 0)
+    {
+        failed(failedN, "forcing the new mob down before its death drops that kill");
+    }
+    auto spawn = bots::subhelp::MobTrack{};
+    spawn.id   = 3;
+    spawn      = bots::subhelp::sampleMob(spawn, true);
+    if (spawn.kills != 0 || !spawn.up || spawn.killed)
+    {
+        failed(failedN, "a spawn is not a kill");
+    }
+    if (!bots::subhelp::idleFrom(true, false, false) || bots::subhelp::idleFrom(false, false, false) || !bots::subhelp::idleFrom(false, true, false) ||
+        !bots::subhelp::idleFrom(false, false, true))
+    {
+        failed(failedN, "idle restarts on a kill, a window, or a pending respawn");
     }
 
     if (bots::subhelp::yesFrom(true, false, true, false, false) != bots::subhelp::YesKind::Asked)

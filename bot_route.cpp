@@ -25,12 +25,25 @@
 //
 
 #include "bots.h"
+#include "bot_kazham_ride.h"
+#include "bot_trust_walk.h"
 
 #include "bot_lvl18.h"
+#include "bot_farm_loop.h"
+#include "bot_farm_walk.h"
+#include "bot_meet_keep.h"
+#include "bot_meet_walk.h"
+#include "bot_npc_reach.h"
 #include "bot_route.h"
 #include "bot_path_share.h"
 #include "bot_quest_group.h"
 #include "bot_stall.h"
+#include "bot_road_bridges.h"
+#include "bot_road_pen.h"
+#include "bot_far_deep.h"
+#include "bot_far_vias.h"
+#include "bot_spell_fund.h"
+#include "bot_travel_plan.h"
 
 #include "common/earth_time.h"
 #include "common/logging.h"
@@ -58,6 +71,7 @@
 #include "map/conquest_system.h"
 #include "map/utils/charutils.h"
 #include "map/utils/zoneutils.h"
+#include "map/ximesh/ximesh.h"
 #include "map/zone.h"
 
 #include <algorithm>
@@ -80,6 +94,14 @@
 
 namespace bots
 {
+
+// A zone-in off a voyage. Defined with the ride ledger: a boarded trip lands, unless this arrival is a death.
+void noteRideAshore(uint32 charId, uint16 zone, bool dead);
+
+// MEET_KEEPS_TRIP. Set from failRoute of a party walk, so the meet hold can let errands resume.
+void noteMeetWalkFailed(uint32 charId);
+void clearMeetWalkFailed(uint32 charId);
+auto meetWalkFailed(uint32 charId) -> bool;
 
 // Wings of the Goddess zones use an `_s` slug (beadeaux_s). No present-day zone ends that way.
 auto pastZone(const xi::ZoneId zone) -> bool
@@ -112,6 +134,13 @@ auto steadyMs(const timer::time_point at) -> std::int64_t
 void noteZoneEntry(const uint32 charId, const xi::ZoneId zone, const position_t& at, const bool login)
 {
     zoneEntries().note(charId, steadyMs(timer::now())); // R48: every zone-in alike
+    // A ferry or airship unloading is this zone-in. A login is not a landing. isDead reads PAI.
+    if (!login)
+    {
+        const auto* PChar = zoneutils::GetChar(charId);
+        const bool  dead  = PChar != nullptr && PChar->PAI != nullptr && PChar->isDead();
+        noteRideAshore(charId, static_cast<uint16>(zone), dead);
+    }
     if (const auto level = partylocal::ngEntryTerraceAt(static_cast<uint16>(zone), at.x, at.y, at.z, login))
     {
         ngEntries()[charId] = *level;
@@ -154,7 +183,7 @@ constexpr float kMeshResnapNear = 60.0f;
 constexpr float kReturnLanding = 8.0f;
 // MV design: a zone change counts as 10 seconds. Not measured.
 constexpr float kZoneSeconds = 10.0f;
-// pathfind.cpp kYalmsPerSecondPerSpeed. BotPathOwner then doubles it, except city courtesy under PATH_GUARD.
+// pathfind.cpp kYalmsPerSecondPerSpeed. BotPathOwner then doubles it, except city courtesy near a player.
 constexpr float kYalmsPerSpeed = 1.0f / 17.0f;
 constexpr float kSameHop = 2.0f;
 constexpr int   kFilesPerPlan = 2;
@@ -186,6 +215,7 @@ struct Edge
     position_t  destination{};
     float       scaleX{}; // trigger box half-sizes from zone.yaml (scale). Logged on a stall; the bot cross uses kLineRange
     float       scaleZ{};
+    bool        cutOff{}; // LINE_CROSS_FIX: its landing is cut off (partylocal::kIslandLandings). Always false with the switch off
 };
 
 // One paid shortcut. A route holds at most one: layer 0 walks lines, a warp lands on layer 1.
@@ -274,6 +304,23 @@ struct Search
     bool                    chocoboNoted{};
     bool                    outpostNoted{};
     int32                   notes{}; // allied notes, read once at beginSearch while MOVE_SERVICES is on
+    uint8                   offered{}; // log only: edge kinds this search priced (travelplan::edgeBit), for the hourly edge line
+    // SPELL_FUND_KEEP and HOP_PURSE_CAP (bot_spell_fund.h). Off: fund.on is false and nothing here is read.
+    struct Fund
+    {
+        bool              on{};
+        spellfund::Limits limits;
+        spellfund::Why    why{ spellfund::Why::Saves };
+        std::string_view  goal;      // the spell it saves for. Empty: none
+        uint32            reserve{}; // this trip buys that spell: no hop may touch its price
+        bool              clocked{}; // the bot is in a party: the free road has to fit leftMs
+        int64             leftMs{};
+        std::string_view  trip;      // the trip in the log lines
+    } fund;
+    bool                    second{};   // looks for a road without the refused hops, up to limitSec
+    float                   limitSec{}; // real time (spellfund::realSeconds), and so is this search's dist
+    std::unique_ptr<Search> paid;       // second: the first search, whose plan stands when this one finds nothing
+    std::vector<Planned>    paidHops;   // ...and that plan, on the first search
 };
 
 enum class PlanResult : uint8
@@ -344,6 +391,7 @@ struct RideRun
     uint32            waitCycle{static_cast<uint32>(-1)}; // cycle whose hold the bot has reached
     bool              waitedBefore{}; // at the hold before departAt in waitCycle
     bool              wasInBerth{};   // stood inside the cuboid before the ship left
+    bool              fareNoted{};    // log only: the ticket bought here is in the hourly gil line
 };
 
 // The paid hop in `at`. Menu is waiting on the event hook to send the teleport option.
@@ -371,7 +419,31 @@ struct Walk
     std::size_t             at{};
     timer::time_point       started{};
     timer::time_point       dockApproach{}; // clock for the walk toward a ride that is still ahead
-    bool                    rideCounted{}; // this walk's Ride hop is already in gRidesPlanned
+    // MEET_WALK_FIX. The current hop's walking allowance, and when that hop's clock started.
+    float                   hopBudgetSec{};
+    std::size_t             hopBudgetHop{ static_cast<std::size_t>(-1) };
+    timer::time_point       hopClock{};
+    timer::time_point       hopFarAt{}; // farPlanAt already folded into hopBudgetSec
+    timer::time_point       hopPauseAt{}; // ride wait or a hold; folded into hopClock when walking resumes
+    uint16                  hopPauseZone{}; // zone the farm pause started in; a fight or rest that changes zone does not resume
+    farmloop::PauseKind     hopPauseKind{ farmloop::PauseKind::None }; // fight and rest drop hops on a zone change; a crossing does not
+    bool                    farmDropHops{}; // a fight or rest ended in another zone; drop the hop list after this clock check
+    bool                    hopMarkOn{};
+    uint8                   hopMarkKind{};
+    uint32                  hopMarkLine{};
+    uint16                  hopMarkFrom{};
+    uint16                  hopMarkTo{};
+    timer::time_point       meetTripAt{}; // first install of this meet; a re-plan does not clear it
+    float                   meetPausedSec{}; // ride wait, an exit hop, a fight, a rest
+    timer::time_point       meetPauseAt{};
+    bool                    meetPlanRefuse{};
+    float                   meetBudgetSec{};
+    uint16                  meetHopCount{};
+    bool                    freeRoad{};  // this walk takes a free road instead of a refused hop (bot_spell_fund.h)
+    bool                    plannedAlone{}; // the last search began outside a party
+    bool                    partyTrip{}; // for the hourly gil line: planned in a party, or toward one
+    bool                    keptNoted{}; // ...and its gil is in the hourly line
+    bool                    rideKept{}; // RIDE_KEEP: a goal change kept this walk's ride; the landing plans again
     bool                    announced{};
     // First hop of this plan is a landing-door detour (partylocal::landingDetour). 0: it is not. Cleared with the plan.
     uint16                  detourDoor{};
@@ -404,6 +476,7 @@ struct Walk
     position_t              meshAt{};
     position_t              goalAt{};
     std::string             tripWhat{"mission"};
+    arbiter::Owner          owner{}; // PLAN_ARBITER_A. Nothing reads this while that switch is off.
     Bot*                    routeBot{};
     PacketSystem*           routePackets{};
     timer::time_point       routeTick{};
@@ -436,6 +509,7 @@ struct Walk
     // S415 R5: the plain walk to the line (no far route) keeps following the path its last query gave, instead of
     // asking the far search again every second while it still has a path in hand.
     bool                    farPlainOn{};
+    int                     farPlainVia{ -1 }; // via this plain path was queried for; -1 is the zone line
     position_t              farPlainDest{};
     // S415 R3: a far plan whose next search waited on the path budget. The searches already paid for are kept
     // and the plan goes on from the next one, so a waiting plan never pays twice for the same search.
@@ -465,7 +539,43 @@ struct Walk
         bool                    rawLooked{};  // the raw cell's entry was looked up and missed or refused
         bool                    snapLooked{}; // the snapped start's cell too
         bool                    refusedOne{}; // an entry was found but its start was not reachable
+        bool                    via{};        // this plan aims at a via, not the zone line (do not cache it as the line)
+        int                     viaIndex{ -1 };
+        bool                    viaSteer{};   // a via row is in use: the road bridge stays out
     } farPend;
+    // FAR_VIAS. Latched cursor for this hop. aim -1: the committed plan is not a via.
+    FarViaRun   vias{};
+    int         viasLogged{ -1 };
+    uint32      viasLine{};
+    std::size_t viasHop{ static_cast<std::size_t>(-1) };
+    // FAR_ROAD_BRIDGES. A partial final that dies on a known gap is walked across, then planned again.
+    struct RoadCross
+    {
+        bool                    on{};
+        bool                    rev{};
+        bool                    failed{}; // this hop already failed the crossing; the old walk runs
+        bool                    done{};   // crossed once on this hop; do not cross it again
+        bool                    noted{};
+        bool                    approach{};
+        RoadBridgePhase         phase{ RoadBridgePhase::Mouth };
+        int                     index{ -1 };
+        uint16                  zone{};
+        std::size_t             hop{ static_cast<std::size_t>(-1) };
+        uint32                  line{};
+        timer::time_point       at{};
+        position_t              mouth{};
+        position_t              land{};
+        std::vector<position_t> pts;
+        std::size_t             next{};
+        position_t              leg{};
+        bool                    legOn{};
+        std::int64_t            startedMs{}; // crossing clock; 0 until the samples are walked
+        std::int64_t            accountedMs{};
+        std::int64_t            pausedMs{}; // fights and other gaps that did not drive the walk
+        bool                    retreatLogged{};
+    } bridge;
+    bool                    standPutOff{}; // FAR_DEEP_SEARCH: a known stand waits for the far plan
+    bool                    standBack{};   // ...and that plan failed: this hop takes the stand
     bool                    rejudging{}; // a far None is being judged again near the line (logged when it answers)
     float                   progressDist{};
     position_t              progressPos{}; // where the stall clock last saw the bot moving
@@ -473,6 +583,8 @@ struct Walk
     bool                    progressHasPrev{};
     bool                    progressOn{};
     std::size_t             progressHop{static_cast<std::size_t>(-1)};
+    uint32                  progressPlan{}; // stallLeg when progressAt was started
+    uint32                  stallLeg{};     // bumps on a new hop, a new plan, and a fallback
     bool                    fallbackWarp{}; // this hop is the fallback warp; landing starts a fresh search
     bool                    pastOut{};      // already asked to leave a [S] zone on this walk
     timer::time_point       holdFallback{};
@@ -519,7 +631,9 @@ std::map<uint32, Walk>            gWalks;
 // One row per bot that ever walked a line; overwritten, never needs a sweep.
 std::unordered_map<uint32, std::pair<uint32, timer::time_point>> gLineSnaps;
 std::map<uint32, Fallback>        gFallback;
-std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to
+std::set<uint16>                  gGuideMiss; // a survival guide in this zone could not be walked to (GUIDE_MISS_SHARED off)
+// GUIDE_MISS_SHARED on: per zone and bot, 3 bots inside 10 minutes close it, and the closing expires.
+travelplan::GuideMisses           gGuideMisses;
 std::set<uint16>                  gCrystalMiss; // a home point index the mesh walk could not reach
 // Per bot, until about 10 minutes pass, they change zones, or they register that crystal.
 struct CrystalSkip
@@ -576,6 +690,29 @@ auto linePenalty(const uint32 index, const int64 nowMs) -> float
     }
     return lineStallPenaltyAt(it->second, nowMs);
 }
+
+// PARTY_CAMP_ROAD_FIX (bot_road_pen.h): the same score fed only by party-type walks' stalls, read by the camp pick's road
+// test. Empty while the switch is off.
+std::unordered_map<uint32, LineStall> gPartyLineStalls;
+
+auto partyLinePenalty(const uint32 index, const int64 nowMs) -> float
+{
+    if (gPartyLineStalls.empty())
+    {
+        return 0.0f;
+    }
+    const auto it = gPartyLineStalls.find(index);
+    if (it == gPartyLineStalls.end())
+    {
+        return 0.0f;
+    }
+    if (lineStallForgotten(it->second, nowMs))
+    {
+        gPartyLineStalls.erase(it);
+        return 0.0f;
+    }
+    return lineStallPenaltyAt(it->second, nowMs);
+}
 struct FarCacheMinute
 {
     int64 hits{};     // plans built from a cached route (no far search)
@@ -625,6 +762,20 @@ auto tickMs(const timer::time_point tick) -> int64
     return static_cast<int64>(std::chrono::duration_cast<std::chrono::milliseconds>(tick.time_since_epoch()).count());
 }
 
+// This bot does not use the zone's Survival Guide (as a warp origin or to register it).
+// GUIDE_MISS_SHARED off: the old set, one miss for every bot until restart. On: bot_travel_plan.h GuideMisses.
+auto guideMissed(const uint16 zone, const uint32 charId) -> bool
+{
+    if (!guideMissSharedOn())
+    {
+        return gGuideMiss.contains(zone);
+    }
+    return gGuideMisses.skips(zone, charId, tickMs(timer::now()));
+}
+
+// Log only (bot_travel_plan.h RideLedger). Defined with the ride table.
+void noteRideWalkGone(uint32 id, const Walk& walk);
+
 // S415 R6: the bot no longer waits on a far search (walk erased, far state reset, pending plan dropped).
 void leaveFarSlice(const uint32 id)
 {
@@ -638,9 +789,13 @@ void leaveFarSlice(const uint32 id)
 void eraseWalk(const uint32 id)
 {
     leaveFarSlice(id);
-    if (const auto it = gWalks.find(id); it != gWalks.end() && it->second.search != nullptr && gResumeDepth == 0)
+    if (const auto it = gWalks.find(id); it != gWalks.end())
     {
-        ++gMinuteAbandoned; // S415 R8
+        if (it->second.search != nullptr && gResumeDepth == 0)
+        {
+            ++gMinuteAbandoned; // S415 R8
+        }
+        noteRideWalkGone(id, it->second);
     }
     gWalks.erase(id);
 }
@@ -860,6 +1015,13 @@ void loadZone(const uint16 id, const bool quiet = false)
         edge.destination = line.Destination;
         edge.scaleX      = line.ScaleX;
         edge.scaleZ      = line.ScaleZ;
+        // LINE_CROSS_FIX: lineBlocked closes this line to every walk that is not behind a real player.
+        edge.cutOff = partylocal::islandLanding(lineCrossFixOn(), id, static_cast<uint16>(edge.to), edge.lineId);
+        if (edge.cutOff)
+        {
+            ShowInfoFmt("bots: zone line {} {} {}->{} closed to walks (its landing is cut off; a walk behind a real player keeps it)", edge.tag, edge.lineId, id,
+                        static_cast<uint16>(edge.to));
+        }
         gExits[id].push_back(static_cast<uint32>(gEdges.size()));
         gLineIndex.try_emplace(edge.lineId, static_cast<uint32>(gEdges.size()));
         gEdges.push_back(std::move(edge));
@@ -1076,7 +1238,7 @@ auto jeunoCitizen(const std::string_view what, const uint32 charId) -> bool
 auto yalmsPerSecond(const CCharEntity* PChar) -> float
 {
     const float raw = PChar != nullptr ? static_cast<float>(PChar->GetSpeed()) : 0.0f;
-    // moveToward's owner reports twice GetSpeed. Courtesy near a player stays inside PATH_GUARD.
+    // moveToward's owner reports twice GetSpeed. Courtesy near a player is BotPathOwner, not this estimate.
     const float speed = raw > 0.0f ? raw * 2.0f : 80.0f;
     return speed * kYalmsPerSpeed;
 }
@@ -1207,6 +1369,11 @@ std::map<uint32, ShipDrop> gShipDrop;
 // The window is moveHopMinutes.
 std::map<uint64, timer::time_point> gHopDeny;
 
+// SPELL_FUND_KEEP, HOP_PURSE_CAP: char id -> the goals whose free road failed it in the last hour.
+std::map<uint32, spellfund::FailedRoads> gFreeRoadFailed;
+
+void noteFreeRoad(const uint32 id);
+
 auto hopDenyKey(const uint32 id, const uint16 from, const uint16 goal) -> uint64
 {
     return (static_cast<uint64>(id) << 32) | (static_cast<uint64>(from) << 16) | goal;
@@ -1224,7 +1391,7 @@ auto closedTrip(const std::string_view what) -> bool
     {
         return movePartyOn();
     }
-    return what == "citizen" || what == "pfollow" || what == "camp" || what == "recruit" || what == "starter" || moveFreeLabel(what);
+    return what == "citizen" || what == "pfollow" || what == "camp" || what == "recruit" || what == "starter" || what == kazhamride::kLabel || moveFreeLabel(what);
 }
 
 auto partyClosed(const std::string_view what) -> bool
@@ -1258,12 +1425,17 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
     {
         // The hop-cap deny is not written here. Only an up-front plan that is already
         // over the cap records it. A wall-clock failure just ends this walk.
-        noteUnboardedRide(it->second, name, why);
+        noteUnboardedRide(it->second, name, fmt::format("route failed: {}", why));
         if (partyClosed(it->second.tripWhat))
         {
             gClosedHold[id] = timer::now() + kPartyRetry;
         }
         dropFallback = closedTrip(it->second.tripWhat);
+        if (it->second.tripWhat == "party" && meetKeepsTripOn())
+        {
+            noteMeetWalkFailed(id);
+        }
+        noteFreeRoad(id);
         if (!it->second.tripWhat.empty())
         {
             label = it->second.tripWhat;
@@ -1279,8 +1451,72 @@ auto failRoute(const uint32 id, const std::string_view name, const std::string_v
     return RouteMove::Failed;
 }
 
-void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
+auto gilOf(const CCharEntity* PChar) -> uint32;
+auto tripLiteral(const std::string& what) -> const char*;
+
+// The walk in hand failed on a free road.
+void noteFreeRoad(const uint32 id)
 {
+    if (const auto it = gWalks.find(id); it != gWalks.end() && it->second.freeRoad)
+    {
+        gFreeRoadFailed[id].note(static_cast<uint16>(it->second.goal), tickMs(timer::now()));
+    }
+}
+
+// What this bot may pay on this trip. routeBot is valid inside routeToZone, which every caller runs under.
+auto fundOf(const Walk& walk, CCharEntity* PChar) -> Search::Fund
+{
+    Search::Fund out;
+    if ((!spellFundOn() && !hopPurseCapOn()) || walk.routeBot == nullptr || PChar == nullptr)
+    {
+        return out;
+    }
+    const auto& bot       = *walk.routeBot;
+    const auto  saves     = spellFundOn() ? spellSavings(*walk.routeBot, PChar, walk.routeTick) : SpellSavings{};
+    const auto  gil       = gilOf(PChar);
+    out.goal              = saves.need != 0 ? saves.goal : std::string_view{};
+    out.reserve           = walk.tripWhat == "shop" ? saves.buying : 0u;
+    out.limits.purse      = gil;
+    out.limits.halfPurse  = hopPurseCapOn();
+    out.limits.saves      = saves.need != 0 && out.reserve == 0; // the reserve is stricter where it counts
+    out.limits.spare      = gil > saves.need ? gil - saves.need : 0u;
+    out.on                = saves.need != 0 || out.limits.halfPurse;
+    const auto           failed = gFreeRoadFailed.find(PChar->id);
+    spellfund::TripFacts facts;
+    facts.label      = walk.tripWhat;
+    facts.player     = bot.withPlayer || bot.playerFollowParty != 0 || partyHasRealPlayer(PChar->PParty);
+    facts.inParty    = PChar->PParty != nullptr;
+    out.trip         = walk.tripWhat == "party" ? "meet" : std::string_view(tripLiteral(walk.tripWhat));
+    if (facts.inParty)
+    {
+        const auto clock = partyClock(bot, PChar, walk.routeTick);
+        facts.clockKnown = clock.leftMs.has_value();
+        facts.leftMs     = clock.leftMs.value_or(0);
+        facts.needed     = clock.needed;
+        out.clocked      = facts.clockKnown;
+        out.leftMs       = facts.leftMs;
+        if (clock.trip != nullptr)
+        {
+            out.trip = clock.trip;
+        }
+    }
+    facts.stuck      = walk.replanned || walk.escaped;
+    facts.roadFailed = failed != gFreeRoadFailed.end() && failed->second.lately(static_cast<uint16>(walk.goal), tickMs(timer::now()));
+    out.why          = spellfund::exempt(facts);
+    return out;
+}
+
+// The gil no hop may touch: the price of the scroll this trip buys.
+auto buyReserve(const Walk& walk, CCharEntity* PChar) -> uint32
+{
+    return spellFundOn() && walk.tripWhat == "shop" ? fundOf(walk, PChar).reserve : 0u;
+}
+
+// second: walk.search found a plan with a refused hop, and this one looks for a road without. It and the dungeon pass keep
+// what the first search decided.
+void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false, const bool second = false)
+{
+    const bool again = (dungeonPass || second) && walk.search != nullptr;
     // S415 R8: a search replaced before it finished is abandoned. A wait that stopped asking the planner (a hold, a
     // fight, the closed-trip hold) is not kept: the FIFO place restarts at this search's first ask.
     if (walk.search != nullptr && gResumeDepth == 0)
@@ -1294,16 +1530,22 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
     walk.planGate    = false;
     walk.meetServed  = false;
     walk.overSec     = 0.0f; // S415 R52c (review 11): no price carried over from an earlier search
+    walk.meetPlanRefuse = false;
     walk.planSlices  = 0; // S415 R7: a new search starts as a new plan (planSince is kept: the wait goes on)
     walk.serviceOver = false;
-    const bool keepCount = dungeonPass && walk.search ? walk.search->countDungeons : false;
-    const auto keepRefused = dungeonPass && walk.search ? std::optional<bool>(walk.search->landingRefused) : std::nullopt; // R46c
-    const auto keepAgo     = dungeonPass && walk.search ? std::optional<int32>(walk.search->landingAgoSec) : std::nullopt;
+    const bool keepCount = again ? walk.search->countDungeons : false;
+    const auto keepRefused = again ? std::optional<bool>(walk.search->landingRefused) : std::nullopt; // R46c
+    const auto keepAgo     = again ? std::optional<int32>(walk.search->landingAgoSec) : std::nullopt;
     auto search    = std::make_unique<Search>();
     search->goal   = static_cast<uint16>(walk.goal);
-    search->countDungeons = dungeonPass ? keepCount
-                                        : (walk.tripWhat != "citizen" && walk.tripWhat != "shop" && partylocal::partyTypeTrip(walk.tripWhat));
-    search->warps  = moveWarpsOn();
+    search->countDungeons = again ? keepCount
+                                  : (walk.tripWhat != "citizen" && walk.tripWhat != "shop" && partylocal::partyTypeTrip(walk.tripWhat));
+    search->fund   = again ? walk.search->fund : fundOf(walk, PChar);
+    walk.plannedAlone = PChar->PParty == nullptr;
+    walk.partyTrip = PChar->PParty != nullptr || spellfund::partyLabel(walk.tripWhat);
+    // KAZHAM_RIDE measures the road and the ship: no crystal, spell, or outpost out of it.
+    const bool byShip = walk.tripWhat == kazhamride::kLabel;
+    search->warps     = moveWarpsOn() && !byShip;
     if (keepRefused)
     {
         search->landingRefused = *keepRefused;
@@ -1357,6 +1599,11 @@ void beginSearch(Walk& walk, CCharEntity* PChar, const bool dungeonPass = false)
         search->dist[search->start]  = 0.0f;
         search->entry[search->start] = PChar->loc.p;
     }
+    if (second)
+    {
+        search->second = true;
+        search->paid   = std::move(walk.search);
+    }
     walk.search = std::move(search);
 }
 
@@ -1383,6 +1630,18 @@ struct HopClear
     bool ride{};
 };
 
+// The no-progress clock and guardWalk's stuck window both belong to one leg. A new plan starts at
+// hop 0, which is where the dropped plan usually stalled, so clearing the hop index is not enough.
+void bumpStallLeg(Walk& walk)
+{
+    ++walk.stallLeg;
+    walk.progressOn = false;
+    if (walk.id != 0)
+    {
+        clearStuck(walk.id);
+    }
+}
+
 void resetHop(Walk& walk, const HopClear clear)
 {
     if (clear.zeroAt)
@@ -1395,6 +1654,7 @@ void resetHop(Walk& walk, const HopClear clear)
     walk.valkurmLineDead = false;
     walk.refusals  = 0;
     walk.backing   = false;
+    walk.bridge    = {};
     if (clear.mesh)
     {
         walk.meshSet = false;
@@ -1414,7 +1674,14 @@ void resetHop(Walk& walk, const HopClear clear)
         walk.farChainEnd   = 0.0f;
         walk.farChainBarAt = 0.0f;
         walk.farPlainOn    = false;
-        walk.rejudging = false;
+        walk.farPlainVia   = -1;
+        walk.rejudging     = false;
+        walk.standPutOff   = false;
+        walk.standBack     = false;
+        walk.vias       = {};
+        walk.viasLogged = -1;
+        walk.viasLine   = 0;
+        walk.viasHop    = static_cast<std::size_t>(-1);
     }
     if (clear.search)
     {
@@ -1432,6 +1699,7 @@ void resetHop(Walk& walk, const HopClear clear)
     {
         walk.ride = RideRun{};
     }
+    bumpStallLeg(walk);
 }
 
 // The next hop in the list. zeroAt is ignored: at moves forward by one.
@@ -1452,8 +1720,30 @@ auto hopPoint(const Planned& hop) -> position_t
     return hop.warp.stand;
 }
 
+// LINE_CROSS_FIX. routeBot is read for a follow label only, as in realFollow: valid inside routeToZone.
+auto behindRealPlayer(const Walk& walk) -> bool
+{
+    partylocal::RealFollowFacts facts;
+    if (walk.tripWhat == "hunt help")
+    {
+        facts.huntFollow = huntHelpFollows(walk.id);
+    }
+    else if (partylocal::followLabel(walk.tripWhat) && walk.routeBot != nullptr)
+    {
+        const auto* PChar  = walk.routeBot->entity();
+        facts.playerFollow = walk.routeBot->playerFollowParty != 0;
+        facts.withPlayer   = walk.routeBot->withPlayer;
+        facts.realInGroup  = PChar != nullptr && partyHasRealPlayer(PChar->PParty);
+    }
+    return partylocal::followsRealPlayer(walk.tripWhat, facts);
+}
+
 auto lineBlocked(const Walk& walk, const uint32 index) -> bool
 {
+    if (index < gEdges.size() && gEdges[index].cutOff && !behindRealPlayer(walk))
+    {
+        return true;
+    }
     return std::find(walk.blocked.begin(), walk.blocked.end(), index) != walk.blocked.end();
 }
 
@@ -1465,8 +1755,158 @@ void markBlocked(Walk& walk, const uint32 index)
     }
 }
 
-int gRidesPlanned = 0;
-int gRidesBoarded = 0;
+// Log only, no switch (bot_travel_plan.h). gRideLedger: one ferry or airship trip per bot, kept across walks, for the
+// hourly ride funnel and the "drops the <ride>" line. gEdgeCensus: paid edges priced and won per kind, once an hour.
+travelplan::RideLedger gRideLedger;
+travelplan::EdgeCensus gEdgeCensus;
+
+auto edgeKindOf(const HopKind kind) -> travelplan::EdgeKind
+{
+    switch (kind)
+    {
+        case HopKind::Home:
+            return travelplan::EdgeKind::Home;
+        case HopKind::Guide:
+            return travelplan::EdgeKind::Guide;
+        case HopKind::Spell:
+            return travelplan::EdgeKind::Spell;
+        case HopKind::Outpost:
+            return travelplan::EdgeKind::Outpost;
+        case HopKind::Chocobo:
+            return travelplan::EdgeKind::Chocobo;
+        case HopKind::Ride:
+            return travelplan::EdgeKind::Ride;
+        case HopKind::Line:
+        case HopKind::Exit:
+            break;
+    }
+    return travelplan::EdgeKind::Count;
+}
+
+// One paid edge priced into this search.
+void noteEdgeOffer(Search& search, const HopKind kind)
+{
+    const auto edge = edgeKindOf(kind);
+    gEdgeCensus.offer(edge);
+    search.offered = static_cast<uint8>(search.offered | travelplan::edgeBit(edge));
+}
+
+// A plan was installed: the ride ledger's verdict on the bot's open trip. Defined with the ride table.
+void noteRidePlan(const Walk& walk);
+
+struct MeetFit
+{
+    bool   fits{ true };
+    float  estimate{};
+    float  budget{};
+    float  ceiling{};
+    uint16 walking{};
+};
+
+// Party meet, switch on: walking time against the sum of scaled hop budgets. A ride adds neither.
+auto partyMeetPlanFit(const Walk& walk, const std::vector<Planned>& hops) -> MeetFit
+{
+    MeetFit out;
+    if (!meetWalkFixOn() || walk.tripWhat != "party")
+    {
+        return out;
+    }
+    auto* PChar = zoneutils::GetChar(walk.id);
+    if (PChar == nullptr)
+    {
+        return out;
+    }
+    const float speed    = yalmsPerSecond(PChar);
+    const float floorSec = static_cast<float>(moveHopMinutes()) * 60.0f;
+    auto        at       = PChar->loc.p;
+    for (const auto& hop : hops)
+    {
+        if (hop.kind == HopKind::Ride)
+        {
+            at = hop.warp.land;
+            continue;
+        }
+        position_t aim{};
+        bool       have = false;
+        if (hop.kind == HopKind::Line && hop.line < gEdges.size())
+        {
+            aim  = gEdges[hop.line].origin;
+            have = true;
+        }
+        else if (hop.kind != HopKind::Line)
+        {
+            aim  = hop.warp.stand;
+            have = true;
+        }
+        if (!have)
+        {
+            continue;
+        }
+        const float yalms = distance(at, aim, true);
+        const float sec   = speed > 0.0f ? yalms / speed : 0.0f;
+        out.estimate += sec;
+        out.budget += meetwalk::scaledHopSeconds(yalms, speed, floorSec, false);
+        ++out.walking;
+        if (hop.kind == HopKind::Line && hop.line < gEdges.size())
+        {
+            at = gEdges[hop.line].destination;
+        }
+        else
+        {
+            at = hop.warp.land;
+        }
+    }
+    out.ceiling = static_cast<float>(meetTripMaxMinutes()) * 60.0f;
+    out.fits    = meetwalk::tripFits(out.estimate, out.ceiling);
+    return out;
+}
+
+// Party meets (MEET_WALK_FIX) and farm walks (FARM_WALK_FIX) share the per-hop clock.
+auto perHopClock(const Walk& walk) -> bool
+{
+    if (meetWalkFixOn() && walk.tripWhat == "party")
+    {
+        return true;
+    }
+    return farmwalk::skipsTripClock(farmWalkFixOn(), walk.tripWhat);
+}
+
+auto hopMarkOf(const Planned& hop) -> meetwalk::HopMark
+{
+    meetwalk::HopMark mark;
+    if (hop.kind == HopKind::Line)
+    {
+        mark.kind = 0;
+        mark.line = hop.line;
+        return mark;
+    }
+    mark.kind = static_cast<int>(hop.kind);
+    mark.line = hop.warp.index;
+    mark.from = static_cast<uint16>(hop.warp.from);
+    mark.to   = static_cast<uint16>(hop.warp.to);
+    return mark;
+}
+
+auto storedHopMark(const Walk& walk) -> meetwalk::HopMark
+{
+    meetwalk::HopMark mark;
+    mark.kind = walk.hopMarkKind;
+    mark.line = walk.hopMarkLine;
+    mark.from = walk.hopMarkFrom;
+    mark.to   = walk.hopMarkTo;
+    return mark;
+}
+
+void storeHopMark(Walk& walk, const meetwalk::HopMark& mark)
+{
+    walk.hopMarkOn   = true;
+    walk.hopMarkKind = static_cast<uint8>(mark.kind);
+    walk.hopMarkLine = mark.line;
+    walk.hopMarkFrom = mark.from;
+    walk.hopMarkTo   = mark.to;
+}
+
+void notePlanUsesClosed(const Walk& walk);
 
 // S415 R46b: (bot, goal zone) whose last installed plan used something other than zone lines (a home point, survival
 // guide, Warp, ferry, dungeon exit, chocobo or outpost teleporter), for kNonFootPlanMs. The camp pick's head-out fit
@@ -1497,6 +1937,19 @@ void noteNonFootPlan(const Walk& walk)
 
 auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point tick) -> PlanResult
 {
+    const auto fit = partyMeetPlanFit(walk, hops);
+    if (!fit.fits)
+    {
+        walk.meetPlanRefuse = true;
+        walk.overSec        = fit.estimate;
+        walk.meetBudgetSec  = fit.ceiling;
+        walk.meetHopCount   = fit.walking;
+        walk.search.reset();
+        return PlanResult::Over;
+    }
+    const bool clockLive = walk.hopMarkOn && walk.hopClock != timer::time_point{} && walk.hopBudgetHop == walk.at && walk.at < walk.hops.size();
+    const bool keepHopClock = perHopClock(walk) && clockLive && !hops.empty() &&
+                              meetwalk::sameHopMark(storedHopMark(walk), hopMarkOf(hops.front()));
     // A line is the same hop when its index was already unreachable. A nearby origin can be a different line.
     // A warp keeps the old 2-yalm check.
     if (walk.hadFailure && !hops.empty() && hops.front().kind == walk.failedKind)
@@ -1533,22 +1986,39 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
         }
     }
     noteNonFootPlan(walk);
-    // A stuck replan and a refusal both call installHops again. Count the ride once per walk.
-    bool hasRide = false;
-    for (const auto& hop : walk.hops)
+    // A stuck replan and a refusal both call installHops again, and a goal change starts a new walk: the ledger counts
+    // a ride once per trip (the same ride in the bot's next plan is the same trip), not once per walk.
+    noteRidePlan(walk);
+    // Log only: which paid edge kinds this plan's search priced, and which it uses (the hourly edge line).
     {
-        if (hop.kind == HopKind::Ride)
+        uint8 won = 0;
+        for (const auto& hop : walk.hops)
         {
-            hasRide = true;
-            break;
+            won = static_cast<uint8>(won | travelplan::edgeBit(edgeKindOf(hop.kind)));
         }
-    }
-    if (hasRide && !walk.rideCounted)
-    {
-        ++gRidesPlanned;
-        walk.rideCounted = true;
+        gEdgeCensus.plan(walk.search ? walk.search->offered : static_cast<uint8>(0), won);
     }
     resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true });
+    // A re-plan of the same hop keeps its clock. Anything else, including the switch off, starts over.
+    if (keepHopClock)
+    {
+        walk.hopBudgetHop = 0;
+    }
+    else
+    {
+        walk.hopBudgetHop = static_cast<std::size_t>(-1);
+    }
+    if (meetWalkFixOn() && walk.tripWhat == "party" && walk.meetTripAt == timer::time_point{})
+    {
+        walk.meetTripAt    = tick;
+        walk.meetBudgetSec = fit.budget;
+        walk.meetPausedSec = 0.0f;
+        walk.meetPauseAt   = {};
+    }
+    if (walk.tripWhat == "party")
+    {
+        clearMeetWalkFailed(walk.id);
+    }
     walk.detourDoor      = detourTo; // resetHop clears it; an escape or a fallback that skips installHops stays clear
     walk.detourAgoSec    = detourAgo;
     walk.valkurmLineDead = deadNoted;
@@ -1557,6 +2027,7 @@ auto installHops(Walk& walk, std::vector<Planned> hops, const timer::time_point 
     {
         walk.started = tick;
     }
+    notePlanUsesClosed(walk);
     return PlanResult::Ready;
 }
 
@@ -1565,6 +2036,10 @@ void considerWarps(Search& search, CCharEntity* PChar, uint16 node, bool rental,
 
 // Ferry, airship, and dungeon-exit edges. Same layer as the node they leave, so the walk can continue.
 void considerRides(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, const std::vector<uint16>& missed, const std::vector<uint16>& missedRides, std::string_view what);
+
+// True when this chain already holds a Home Point warp and an outpost, and OUTPOST_AFTER_HOME is on.
+auto chainHasKind(const Search& search, uint16 node, HopKind kind) -> bool;
+auto thirdPaidHop(const Search& search, uint16 node) -> bool;
 
 // Chocobo rentals and outpost teleporters. Same hop cap as the other edges.
 void considerServices(Search& search, CCharEntity* PChar, uint16 node, bool rental, float cap, float tie, std::string_view what);
@@ -1576,6 +2051,12 @@ void relaxLine(Search& search, CCharEntity* PChar, uint16 u, uint16 v, const Edg
 auto stayRentHop(const Search& search, uint16 zone) -> std::optional<Planned>;
 
 auto chainHasService(const Search& search, uint16 node) -> bool;
+
+// The second search does without the hops this bot should not pay (bot_spell_fund.h).
+auto leavesOut(const Search& search, const HopKind kind, const uint32 gil, const uint16 fromNode) -> bool
+{
+    return search.second && spellfund::refuses(search.fund.limits, kind == HopKind::Ride, gil, search.gil[fromNode]);
+}
 
 // Take the new label when it is faster by more than the tie band, or faster without costing more gil,
 // or within the band and cheaper. A settled node is left alone. An over-cap label does not replace a legal one.
@@ -1905,6 +2386,231 @@ auto closestFloorDy(const std::vector<uint32>& exits, const xi::ZoneId to, const
     return partylocal::closestFloorDy(std::span<const partylocal::FloorSibling>(lines.data(), n), standY);
 }
 
+struct ClosedHit
+{
+    bool        skip{};
+    std::string from{};
+    std::string to{};
+};
+
+// MEET_WALK_FIX. A closed door pair is not a road through this zone. Switch off: nothing is closed.
+auto closedHit(const Search& search, const uint16 u, const Edge& leaving) -> ClosedHit
+{
+    ClosedHit out;
+    if (!meetWalkFixOn())
+    {
+        return out;
+    }
+    const auto zone = static_cast<uint16>(leaving.from);
+    const auto* row = meetwalk::closedPair(zone);
+    if (row == nullptr)
+    {
+        return out;
+    }
+    // A walk that starts in this zone is leaving, not crossing. Both Sarutabaruta doors stay open.
+    if (u == search.start)
+    {
+        return out;
+    }
+    std::string entered;
+    if (u < search.via.size())
+    {
+        const auto via = search.via[u];
+        if (via >= 0)
+        {
+            const auto idx = static_cast<std::size_t>(via);
+            if (idx < gEdges.size())
+            {
+                entered = gEdges[idx].tag;
+            }
+        }
+    }
+    if (!entered.empty())
+    {
+        if (!meetwalk::crossClosed(zone, entered, leaving.tag))
+        {
+            return out;
+        }
+        out.skip = true;
+        out.from = std::move(entered);
+        out.to   = leaving.tag;
+        return out;
+    }
+    const int leavingSide = meetwalk::pairSide(zone, leaving.tag);
+    if (leavingSide == 0 || u >= search.entry.size())
+    {
+        return out;
+    }
+    const auto place = search.entry[u];
+    const int  side  = meetwalk::islandSide(place.x, place.z);
+    if (!meetwalk::pairDoorClosed(false, false, false, side, leavingSide))
+    {
+        return out;
+    }
+    out.skip = true;
+    out.from = side == 1 ? row->outA : row->outB;
+    out.to   = leaving.tag;
+    return out;
+}
+
+void noteClosedPair(CCharEntity* PChar, const std::string_view from, const std::string_view to, const xi::ZoneId zone)
+{
+    if (PChar == nullptr || from.empty() || to.empty())
+    {
+        return;
+    }
+    static std::unordered_map<uint32, timer::time_point> said;
+    if (said.size() >= 4096)
+    {
+        said.clear();
+    }
+    const auto now = timer::now();
+    const auto it  = said.find(PChar->id);
+    if (it != said.end() && now - it->second < std::chrono::hours(1))
+    {
+        return;
+    }
+    said[PChar->id] = now;
+    ShowInfoFmt("bots: {} would use closed pair {} -> {} in {}", PChar->getName(), from, to, zoneLabel(zone));
+}
+
+// The installed plan, not an edge the search only looked at.
+void notePlanUsesClosed(const Walk& walk)
+{
+    if (!meetWalkFixOn())
+    {
+        return;
+    }
+    std::string entered;
+    for (const auto& hop : walk.hops)
+    {
+        if (hop.kind != HopKind::Line || hop.line >= gEdges.size())
+        {
+            continue;
+        }
+        const Edge edge = gEdges[hop.line];
+        const auto from = static_cast<uint16>(edge.from);
+        const auto to   = static_cast<uint16>(edge.to);
+        if (meetwalk::closedPair(to) != nullptr)
+        {
+            entered = edge.tag;
+        }
+        if (meetwalk::closedPair(from) != nullptr && meetwalk::crossClosed(from, entered, edge.tag))
+        {
+            noteClosedPair(zoneutils::GetChar(walk.id), entered, edge.tag, edge.from);
+            return;
+        }
+    }
+}
+
+auto paidHopsOf(const std::vector<Planned>& hops) -> std::vector<spellfund::PaidHop>
+{
+    std::vector<spellfund::PaidHop> out;
+    for (const auto& hop : hops)
+    {
+        if (hop.kind != HopKind::Line && hop.warp.gil != 0)
+        {
+            out.push_back({ hop.kind == HopKind::Ride, hop.warp.gil });
+        }
+    }
+    return out;
+}
+
+auto paidGil(const std::vector<Planned>& hops) -> uint32
+{
+    uint32 gil = 0;
+    for (const auto& hop : paidHopsOf(hops))
+    {
+        gil += hop.gil;
+    }
+    return gil;
+}
+
+// A bot pays a hop it would rather not.
+void noteFundPaid(const CCharEntity* PChar, const std::string_view hops, const uint32 gil, const std::string_view trip, const std::string_view goal, const spellfund::Why why)
+{
+    ShowInfoFmt("bots: {} takes a paid hop ({}, {} gil, {} trip) {}{}: {}", PChar->getName(), hops, gil, trip, goal.empty() ? "over half its purse" : "while saving for ",
+                goal, spellfund::whyName(why));
+}
+
+// installHops, and what a plan pays or keeps when this bot has a limit on its hops.
+auto installFunded(Walk& walk, const CCharEntity* PChar, std::vector<Planned> hops, const timer::time_point tick) -> PlanResult
+{
+    if (walk.search == nullptr || !walk.search->fund.on)
+    {
+        return installHops(walk, std::move(hops), tick);
+    }
+    const auto fund   = walk.search->fund; // installHops drops the search
+    const bool second = walk.search->second;
+    const auto before = second && walk.search->paid ? paidGil(walk.search->paid->paidHops) : 0u;
+    const auto result = installHops(walk, std::move(hops), tick);
+    if (result != PlanResult::Ready)
+    {
+        return result;
+    }
+    const auto verdict = spellfund::judge(fund.limits, paidHopsOf(walk.hops));
+    if (verdict.refused > 0)
+    {
+        walk.freeRoad = false;
+        if (!fund.goal.empty() || fund.why == spellfund::Why::NoRoad)
+        {
+            std::string kinds;
+            for (const auto& hop : walk.hops)
+            {
+                if (hop.kind != HopKind::Line && hop.warp.gil != 0)
+                {
+                    kinds += (kinds.empty() ? "" : ", ") + std::string(travelplan::edgeName(edgeKindOf(hop.kind)));
+                }
+            }
+            noteFundPaid(PChar, kinds, paidGil(walk.hops), fund.trip, fund.limits.saves ? fund.goal : std::string_view{}, fund.why);
+        }
+        return result;
+    }
+    if (second)
+    {
+        walk.freeRoad  = true;
+        const auto now = paidGil(walk.hops);
+        // Once per walk: a second plan of the same trip keeps the same gil.
+        if (before > now && !std::exchange(walk.keptNoted, true))
+        {
+            noteKeptGil(before - now, fund.limits.saves);
+            ShowInfoFmt("bots: {} takes the free road on a {} trip to {}, {} gil kept ({}{})", PChar->getName(), fund.trip, zoneLabel(walk.goal), before - now,
+                        fund.limits.saves ? "saving for " : "over half its purse", fund.limits.saves ? fund.goal : std::string_view{});
+        }
+    }
+    return result;
+}
+
+// The real time of the road a first search found. byRide: it ends with the search's ride to the goal.
+auto realRoadSeconds(const Search& search, const bool byRide) -> float
+{
+    const auto node  = byRide ? search.rideNode : static_cast<uint16>(search.bestGoal);
+    float      total = byRide ? search.rideReal - search.dist[node] : 0.0f;
+    static_cast<void>(walkChain(search, node, [&](const uint16 at) {
+        total += spellfund::realSeconds(search.via[at] >= 0 && !nodeMounted(search, at), search.dist[at] - search.dist[search.prev[at]]);
+        return false;
+    }));
+    return total;
+}
+
+// What is left of the clock that ends this walk, whatever its road. Empty: it is counted per hop or per zone.
+auto walkClockLeft(const Walk& walk, const timer::time_point tick) -> std::optional<float>
+{
+    const auto           seconds = [](const auto span) { return std::max(0.0f, std::chrono::duration<float>(span).count()); };
+    std::optional<float> left;
+    if (!perHopClock(walk) && !questgroup::legClock(questTripsOn(), walk.tripWhat))
+    {
+        const auto gone = walk.started == timer::time_point{} ? timer::duration{} : tick - walk.started;
+        left            = seconds(std::chrono::minutes(moveHopMinutes()) - gone);
+    }
+    if (walk.tripWhat == "shop" && walk.routeBot != nullptr && walk.routeBot->shop)
+    {
+        const auto shop = seconds(walk.routeBot->shop->until - tick);
+        left            = left ? std::min(*left, shop) : shop;
+    }
+    return left;
+}
+
 auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, const bool extra = false) -> PlanResult
 {
     gSliceFull = false;
@@ -1975,7 +2681,16 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     tickprof::Span          routeSpan(tickprof::Part::Route);
     const bool rental = rentalChocobo(PChar);
     // S415 R52 (1) QUEST_TRIPS: a mission, bag or hourglass walk prices its road against QUEST_TRIP_MINUTES.
-    const auto cap    = static_cast<float>(questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes())) * 60.0f;
+    float cap = static_cast<float>(questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes())) * 60.0f;
+    // A party meet is priced against MEET_TRIP_MAX_MINUTES. installHops refuses a walking estimate over that.
+    if (meetWalkFixOn() && walk.tripWhat == "party")
+    {
+        cap = static_cast<float>(meetTripMaxMinutes()) * 60.0f;
+    }
+    if (walk.search->second)
+    {
+        cap = walk.search->limitSec;
+    }
     const auto tie    = walk.search->warps ? static_cast<float>(moveTieSeconds()) : 0.0f;
     // A citizen trip never prices a dungeon as a road, on either leg and on every replan.
     // A shop trip is the same: King Ranperre's Tomb and Inner Horutoto look short and then stall.
@@ -2004,10 +2719,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
     // S415 R9: settings and the char var read once for the slice (planServicesOn, planShipsOn, pickStable).
     struct MemoOpen
     {
-        MemoOpen()
+        explicit MemoOpen(const bool byShip)
         {
             gSliceMemo          = SliceMemo{};
-            gSliceMemo.services = moveServicesOn();
+            gSliceMemo.services = moveServicesOn() && !byShip;
             gSliceMemo.ships    = moveShipsOn();
             gSliceMemo.open     = true;
         }
@@ -2018,7 +2733,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         MemoOpen(const MemoOpen&)        = delete;
         auto operator=(const MemoOpen&) = delete;
     };
-    MemoOpen memoOpen;
+    MemoOpen memoOpen{ walk.tripWhat == kazhamride::kLabel };
     const bool shipsOn    = gSliceMemo.ships;
     const bool servicesOn = gSliceMemo.services;
     const auto limitNs    = planLimitNs();
@@ -2065,6 +2780,12 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             done = true;
             break;
         }
+        // The second search looks no further than its limit.
+        if (search.second && bestCost > cap)
+        {
+            done = true;
+            break;
+        }
         // A legal route is already in hand, and everything left is outside the tie band.
         if (search.bestGoal >= 0 && search.bestGoalTime <= cap && bestCost > search.bestGoalTime + tie)
         {
@@ -2079,7 +2800,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         {
             // A Jeuno-home citizen uses the same cap as footReach. A straight line that still
             // fits the raw hop cap does not fit the walk across the city and the fields.
-            const float allow = jeunoCap ? cap / kJeunoSlack : cap;
+            const float allow = jeunoCap && !search.second ? cap / kJeunoSlack : cap;
             if (search.dist[u] > allow && (search.bestGoal < 0 || search.bestGoalTime > allow))
             {
                 search.overAt = u;
@@ -2192,6 +2913,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             }
             // Copy. dungeonZone and anything it calls must not see a reference into gEdges.
             const Edge out = gEdges[ei];
+            if (closedHit(search, u, out).skip)
+            {
+                return false;
+            }
             if (floorFix && partylocal::fartherFloorLine(true, out.origin.y, standY, closestFloorDy(exits, out.to, standY, floorKeep), partylocal::kSameFloorGap))
             {
                 return false;
@@ -2265,6 +2990,10 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
             // Copy before dungeonZone and relaxLine. relaxLine calls zoneReach, which loadZone's
             // and can reallocate gEdges. An index stays valid; a reference does not.
             const Edge edge = gEdges[ei];
+            if (closedHit(search, u, edge).skip)
+            {
+                continue;
+            }
             // Same floor test as exitOpen. A line it dropped must not be priced here either.
             if (floorFix && partylocal::fartherFloorLine(true, edge.origin.y, standY, closestFloorDy(exits, edge.to, standY, floorKeep), partylocal::kSameFloorGap))
             {
@@ -2340,9 +3069,39 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         lap(pathshare::SlicePhase::Lines);
         ++steps;
     }
+    // A plan is found. One with a hop this bot should not pay is searched once more without it, and never a third time.
+    const auto settle = [&](std::vector<Planned> hops, const bool byRide) -> PlanResult
+    {
+        auto&      search  = *walk.search;
+        const auto verdict = search.fund.on && !search.second && search.fund.why == spellfund::Why::Saves ? spellfund::judge(search.fund.limits, paidHopsOf(hops))
+                                                                                                         : spellfund::Verdict{};
+        if (verdict.refused == 0)
+        {
+            return installFunded(walk, PChar, std::move(hops), tick);
+        }
+        // A party's clock went on while this was planned. The dungeon pass was already the second search.
+        const auto fresh = search.fund.clocked ? fundOf(walk, PChar) : search.fund;
+        if (search.dungeonPass || fresh.why != spellfund::Why::Saves)
+        {
+            search.fund.why = search.dungeonPass ? spellfund::Why::NoRoad : fresh.why;
+            return installFunded(walk, PChar, std::move(hops), tick);
+        }
+        spellfund::RoadFacts road;
+        road.paidSec      = realRoadSeconds(search, byRide);
+        road.meet         = walk.tripWhat == "party";
+        road.partySec     = fresh.clocked ? std::optional<float>(static_cast<float>(fresh.leftMs) / 1000.0f) : std::nullopt;
+        road.walkSec      = walkClockLeft(walk, tick);
+        search.paidHops   = std::move(hops);
+        const auto slices = walk.planSlices; // the same plan goes on
+        beginSearch(walk, PChar, false, true);
+        walk.planSlices                   = slices;
+        walk.search->limitSec             = spellfund::roadLimit(road);
+        walk.search->fund.limits.ferryOk  = verdict.dearer;
+        return PlanResult::Pending;
+    };
     auto takeRide = [&](const Search& search, const bool warpThere) -> std::vector<Planned>
     {
-        if (warpThere)
+        if (warpThere || (search.second && search.rideReal > cap))
         {
             return {};
         }
@@ -2377,6 +3136,31 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         beginSearch(walk, PChar, true);
         return true;
     };
+    if ((over || done) && walk.search && walk.search->second)
+    {
+        std::vector<Planned> hops;
+        bool                 warpThere = false;
+        if (walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap)
+        {
+            hops      = chainOf(*walk.search, static_cast<uint16>(walk.search->bestGoal));
+            warpThere = chainLandsByWarp(*walk.search, static_cast<uint16>(walk.search->bestGoal));
+        }
+        if (auto ridden = takeRide(*walk.search, warpThere); !ridden.empty())
+        {
+            hops = std::move(ridden);
+        }
+        // A meet's walk has a ceiling of its own. The plan in hand is not lost to it.
+        if (!hops.empty() && partyMeetPlanFit(walk, hops).fits)
+        {
+            return installFunded(walk, PChar, std::move(hops), tick);
+        }
+        // No road without the hop in time: the plan in hand.
+        auto first             = std::move(walk.search->paid);
+        walk.search            = std::move(first);
+        walk.search->fund.why  = spellfund::Why::NoRoad;
+        auto paid              = std::move(walk.search->paidHops);
+        return installFunded(walk, PChar, std::move(paid), tick);
+    }
     if (over && walk.search)
     {
         if (dungeonRetry())
@@ -2385,7 +3169,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         }
         if (auto ridden = takeRide(*walk.search, false); !ridden.empty())
         {
-            return installHops(walk, std::move(ridden), tick);
+            return settle(std::move(ridden), true);
         }
         walk.serviceOver = walk.search->serviceOver;
         walk.search.reset();
@@ -2400,6 +3184,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         }
         std::vector<Planned> hops;
         bool                 warpThere = false;
+        bool                 byRide    = false;
         if (walk.search->bestGoal >= 0 && walk.search->bestGoalTime <= cap)
         {
             hops      = chainOf(*walk.search, static_cast<uint16>(walk.search->bestGoal));
@@ -2407,7 +3192,8 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         }
         if (auto ridden = takeRide(*walk.search, warpThere); !ridden.empty())
         {
-            hops = std::move(ridden);
+            hops   = std::move(ridden);
+            byRide = true;
         }
         if (hops.empty() && walk.search->serviceOver && walk.search->bestGoal >= 0)
         {
@@ -2415,7 +3201,7 @@ auto resumeSearch(Walk& walk, CCharEntity* PChar, const timer::time_point tick, 
         }
         if (!hops.empty())
         {
-            return installHops(walk, std::move(hops), tick);
+            return settle(std::move(hops), byRide);
         }
         if (dungeonRetry())
         {
@@ -2546,7 +3332,7 @@ void stepBack(CCharEntity* PChar, const position_t& origin, const timer::time_po
     const auto goal = guardWalk(PChar, back, kLineStand, tick, label);
     if (goal.take != WalkTake::Stop)
     {
-        moveToward(PChar, goal.point, kLineStand, tick);
+        moveToward(PChar, goal.point, goal.stop, tick);
     }
 }
 
@@ -2572,6 +3358,10 @@ auto tripLiteral(const std::string& what) -> const char*
     if (what == "starter")
     {
         return "starter";
+    }
+    if (what == kazhamride::kLabel)
+    {
+        return kazhamride::kLabel;
     }
     if (what == "party")
     {
@@ -3377,6 +4167,7 @@ void offerWarp(Search& search, uint16 fromNode, WarpLink link, float seconds, fl
     }
     const auto spent = search.gil[fromNode] + link.gil;
     const auto idx   = static_cast<int32>(search.links.size());
+    noteEdgeOffer(search, link.kind);
     search.links.push_back(std::move(link));
     const float next = search.dist[fromNode] + seconds;
     relaxNode(search, v, next, spent, -2 - idx, fromNode, search.links.back().land, cap, tie);
@@ -3392,7 +4183,9 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
         return;
     }
     const bool   rhyme = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInWhite);
-    const uint32 gil   = gilOf(PChar);
+    // The trip that buys a scroll: what is left above its price after the hops before this one.
+    const uint32 kept  = search.fund.reserve != 0 ? search.fund.reserve + search.gil[node] : 0u;
+    const uint32 gil   = gilOf(PChar) > kept ? gilOf(PChar) - kept : 0u;
     const auto   blockMount = [&](const xi::ZoneId dest) {
         return rental && !zoneMountOk(dest);
     };
@@ -3451,6 +4244,10 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
                 {
                     continue;
                 }
+                if (leavesOut(search, HopKind::Home, bestGil, node))
+                {
+                    continue;
+                }
                 offerWarp(search, node, homeLink(index, best->local, bestGil, zone, dest, best->at), bestWalk + kZoneSeconds, cap, tie);
             }
         }
@@ -3458,7 +4255,7 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
 
     // S415 R30 (6): not a guide on the other North Gustaberg level from this node (the NG guide stands on the terrace,
     // y 40: a lowland walk to it ends under the cliff).
-    if (const auto* here = guideRow(zone); here != nullptr && !gGuideMiss.contains(zone) &&
+    if (const auto* here = guideRow(zone); here != nullptr && !guideMissed(zone, PChar->id) &&
         !partylocal::ngStandOffLevel(zone, here->x, here->y, here->z, search.nodes.isTerrace(node)))
     {
         const auto cost = guideCost(rhyme);
@@ -3486,6 +4283,10 @@ void considerWarps(Search& search, CCharEntity* PChar, const uint16 node, bool r
                     continue;
                 }
                 if (blockMount(static_cast<xi::ZoneId>(dest.zone)))
+                {
+                    continue;
+                }
+                if (leavesOut(search, HopKind::Guide, cost, node))
                 {
                     continue;
                 }
@@ -3629,9 +4430,6 @@ const ExitDef kExits[] = {
     { 242, 239, 41, 0, 0.0f, 0.0f, -34.0f, 0.0f, -17.0f, 135.0f, "", "heavens tower" },
 };
 
-// Elshimo. No zone line reaches Quon or Mindartia. The Kazham airship is the bridge.
-constexpr uint16 kElshimo[] = { 123, 124, 159, 160, 163, 176, 205, 207, 211, 250, 252 };
-
 // Aht Urhgan. The Mhaura ship is the bridge, and it asks for a boarding permit.
 constexpr uint16 kToau[] = { 48, 50, 51, 52, 53, 54, 57, 58, 59, 61, 62, 64, 65, 67, 68, 72, 78, 79 };
 
@@ -3649,7 +4447,7 @@ auto listed(const uint16 zone, const uint16* rows, const std::size_t n) -> bool
 
 auto elshimoZone(const uint16 zone) -> bool
 {
-    return listed(zone, kElshimo, std::size(kElshimo));
+    return kazhamride::elshimo(zone); // one list with the sea guard (bot_kazham_ride.h)
 }
 
 auto toauZone(const uint16 zone) -> bool
@@ -3723,6 +4521,16 @@ auto inBoardWindow(const RideDef& ride) -> bool
     const auto now  = earth_time::vanadiel_timestamp();
     const auto into = (now - ride.offset) % ride.every;
     return into >= ride.dockStart && into < ride.departAt;
+}
+
+// KAZHAM_RIDE: the same clock, with a few seconds past the departure.
+auto onDeckNow(const RideDef& ride) -> bool
+{
+    if (ride.every == 0)
+    {
+        return true;
+    }
+    return kazhamride::deckTime((earth_time::vanadiel_timestamp() - ride.offset) % ride.every, ride.dockStart, ride.departAt);
 }
 
 // Dock cuboid from the zone script. TransportDepart boards whoever is inside it.
@@ -3864,6 +4672,17 @@ auto placed(const float x, const float y, const float z) -> position_t
     return at;
 }
 
+// Inside the boarding box. KAZHAM_RIDE: the row's own point for the Kazham ship is the middle of the ship, off the navmesh.
+auto boardPoint(const RideDef& ride, const CCharEntity* PChar) -> position_t
+{
+    if (ride.need == RideNeed::Kazham && kazhamBerths(PChar))
+    {
+        const auto deck = kazhamride::berthOf(ride.from).board;
+        return placed(deck.x, deck.y, deck.z);
+    }
+    return placed(ride.dx, ride.dy, ride.dz);
+}
+
 // An earlier hop in this chain already boarded on a held ticket of this kind. The next one has to buy its own.
 auto chainSpentTicket(const Search& search, const uint16 node, const RideNeed need) -> bool
 {
@@ -3894,6 +4713,7 @@ void offerSame(Search& search, const uint16 fromNode, WarpLink link, const float
     const auto  idx  = static_cast<int32>(search.links.size());
     const auto  land = link.land;
     const auto  gil  = search.gil[fromNode] + link.gil;
+    noteEdgeOffer(search, link.kind);
     search.links.push_back(std::move(link));
     const float next = search.dist[fromNode] + seconds;
     relaxNode(search, v, next, gil, -2 - idx, fromNode, land, cap, tie);
@@ -3944,6 +4764,13 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         offerSame(search, node, std::move(link), walk + kZoneSeconds, cap, tie);
     }
 
+    // OUTPOST_AFTER_HOME: Home Point then the outpost already used both paid hops. No ferry after them.
+    // Exits above stay: a dungeon exit is not that third hop. The switch off does not reach this return.
+    if (thirdPaidHop(search, node))
+    {
+        return;
+    }
+
     for (uint16 i = 0; i < std::size(kRides); ++i)
     {
         const auto& ride = kRides[i];
@@ -3955,20 +4782,29 @@ void considerRides(Search& search, CCharEntity* PChar, const uint16 node, const 
         {
             continue;
         }
-        // A ticket spent by an earlier hop in this chain is not still in the inventory.
-        const bool held  = hasTicket(PChar, ride);
-        const bool owned = held && (ride.gil == 0 || !chainSpentTicket(search, node, ride.need));
-        if (!owned && gil < search.gil[node] + ride.gil)
+        // Standing at a dock is no progress to a short party (5 min), so a free road for one has no ship.
+        if (search.second && search.fund.clocked)
         {
             continue;
         }
-        const auto stand  = placed(ride.dx, ride.dy, ride.dz);
+        // A ticket spent by an earlier hop in this chain is not still in the inventory.
+        const bool held  = hasTicket(PChar, ride);
+        const bool owned = held && (ride.gil == 0 || !chainSpentTicket(search, node, ride.need));
+        if (!owned && gil < search.gil[node] + ride.gil + search.fund.reserve)
+        {
+            continue;
+        }
+        const auto stand  = boardPoint(ride, PChar);
         const auto walk   = walkSeconds(PChar, here, stand);
         const auto ahead  = std::max(0.0f, search.dist[node] + walk);
         const auto arrive = earth_time::vanadiel_timestamp() + static_cast<uint32>(ahead);
         const auto wait   = static_cast<float>(untilDepart(ride, arrive) + ride.voyageSec);
         const auto edge   = walk + wait + kZoneSeconds;
         if (skipRoadDeathZone(PChar, ride.to, search.goal, what))
+        {
+            continue;
+        }
+        if (!owned && leavesOut(search, HopKind::Ride, ride.gil, node))
         {
             continue;
         }
@@ -4165,6 +5001,20 @@ auto touchBits(const CCharEntity* PChar, const Touch& touch) -> const uint32*
     return touch.guide ? PChar->teleport.survival.access : PChar->teleport.homepoint.access;
 }
 
+// The bot holds the bit of at least one home point in this zone.
+auto holdsZoneCrystal(const CCharEntity* PChar, const uint16 zone) -> bool
+{
+    for (const auto& row : kCrystals)
+    {
+        if (row.zone == zone && row.index < 122 &&
+            holdsBit(PChar->teleport.homepoint.access, static_cast<uint8>(row.index % 32), static_cast<uint8>(row.index / 32)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Once per hop. A Home Point inside the cap wins over a guide, so a city walk spends its one detour on the crystal.
 // The guide is chosen when no unregistered crystal fits. The extra time is a straight line, same as the hop estimate.
 void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
@@ -4232,7 +5082,7 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
         }
         else
         {
-            if (PGuide == nullptr || gGuideMiss.contains(zone) || holdsBit(PChar->teleport.survival.access, PGuide->bit, PGuide->set))
+            if (PGuide == nullptr || guideMissed(zone, PChar->id) || holdsBit(PChar->teleport.survival.access, PGuide->bit, PGuide->set))
             {
                 return;
             }
@@ -4306,13 +5156,16 @@ void chooseTouch(Walk& walk, CCharEntity* PChar, const Edge& hop)
         best.set     = set;
     });
 
-    const Best* picked = crystal.ok ? &crystal : (guide.ok ? &guide : nullptr);
+    // GUIDE_MISS_SHARED: a bot that already holds a home point of this zone can warp here, so a second crystal of
+    // the same zone adds nothing new. The guide is the touch then. Still one touch per hop.
+    const bool  guideFirst = crystal.ok && guide.ok && guideMissSharedOn() && holdsZoneCrystal(PChar, zone);
+    const Best* picked     = guideFirst ? &guide : (crystal.ok ? &crystal : (guide.ok ? &guide : nullptr));
     if (picked == nullptr)
     {
         return;
     }
     walk.touch.phase  = TouchPhase::Going;
-    walk.touch.guide  = !crystal.ok;
+    walk.touch.guide  = picked == &guide;
     walk.touch.npcId  = picked->id;
     walk.touch.targid = picked->targid;
     walk.touch.index  = picked->index;
@@ -4355,6 +5208,24 @@ void missGuide(CCharEntity* PChar)
         return;
     }
     const auto zone = static_cast<uint16>(PChar->getZone());
+    // GUIDE_MISS_SHARED: counted per bot, like a home point miss. This bot skips the guide for 10 minutes; everyone
+    // does only once three different bots missed it inside 10 minutes, and that closing ends after 10 minutes.
+    if (guideMissSharedOn())
+    {
+        const auto nowMs = tickMs(timer::now());
+        const auto took  = gGuideMisses.note(zone, PChar->id, nowMs);
+        if (took == travelplan::GuideMiss::Known)
+        {
+            return;
+        }
+        ShowInfoFmt("bots: {} gives up survival guide in {} ({} of {} bots in 10 min)", PChar->getName(), zoneLabel(PChar->getZone()),
+                    gGuideMisses.fresh(zone, nowMs), travelplan::kGuideMissBots);
+        if (took == travelplan::GuideMiss::Closed)
+        {
+            ShowInfoFmt("bots: {} skips survival guide in {} (every bot, for 10 min)", PChar->getName(), zoneLabel(PChar->getZone()));
+        }
+        return;
+    }
     if (!gGuideMiss.insert(zone).second)
     {
         return;
@@ -4480,7 +5351,7 @@ auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, con
         position_t stand = PNpc->loc.p;
         if (walk.touch.guide)
         {
-            if (gGuideMiss.contains(static_cast<uint16>(PChar->getZone())))
+            if (guideMissed(static_cast<uint16>(PChar->getZone()), PChar->id))
             {
                 walk.touch.phase = TouchPhase::Done;
                 return false;
@@ -4519,7 +5390,7 @@ auto detour(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, con
             walk.touch.phase = TouchPhase::Done;
             return false;
         }
-        moveToward(PChar, goal.point, kLineStand, tick);
+        moveToward(PChar, goal.point, goal.stop, tick);
         return true;
     }
     if (walk.touch.guide && distance(PChar->loc.p, PNpc->loc.p) > kCrowd)
@@ -4598,6 +5469,13 @@ void sendWarpMenu(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const uin
     send(bot, packets, *packet);
 }
 
+// The hourly gil line: by kind, and by who the trip was for.
+void noteHopGil(const CCharEntity* PChar, const sellloot::Hop kind, const uint32 gil)
+{
+    const auto it = gWalks.find(PChar->id);
+    noteTravelGil(kind, gil, it != gWalks.end() ? it->second.partyTrip : PChar->PParty != nullptr);
+}
+
 // before is the gil counted before the script, or before payMenuGil. A spell ignores it.
 void logWarpPaid(CCharEntity* PChar, const WarpLink& link, const uint32 before)
 {
@@ -4605,9 +5483,12 @@ void logWarpPaid(CCharEntity* PChar, const WarpLink& link, const uint32 before)
     {
         const auto now  = gilOf(PChar);
         const auto paid = before >= now ? before - now : 0u;
+        noteHopGil(PChar, link.kind == HopKind::Home ? sellloot::Hop::Home : sellloot::Hop::Guide, paid);
         if (link.kind == HopKind::Home)
         {
-            ShowInfoFmt("bots: {} warps by home point {} to {} for {} gil", PChar->getName(), link.index, zoneLabel(link.to), paid);
+            // The origin is appended, so the old prefix still matches.
+            ShowInfoFmt("bots: {} warps by home point {} to {} for {} gil (from {} home point #{})", PChar->getName(), link.index, zoneLabel(link.to), paid,
+                        zoneLabel(link.from), link.local);
         }
         else
         {
@@ -4649,7 +5530,7 @@ void dropPaidPlan(Walk& walk, const std::string_view why = "plan dropped")
     resetHop(walk, HopClear{ .zeroAt = true, .mesh = true, .search = true, .touch = true, .warp = true, .ride = true });
     walk.started      = {};
     walk.dockApproach = {};
-    walk.rideCounted  = false;
+    walk.rideKept     = false;
     walk.replanned    = false;
     walk.hadFailure   = false;
 }
@@ -4686,16 +5567,19 @@ auto walkedOn(const position_t& at, const position_t& from, const position_t& pr
 // lineStand: target is a zone line's snapped stand. A party walk standing within 5 yalms of it has
 // not crossed: that proximity used to reset the clock forever, so the 60s fallback never armed.
 // A warp NPC, a dock, or an exit stand keeps "within 5 yalms" as arrived: the wait there is the hop.
-auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, const timer::time_point tick, const bool lineStand = false) -> bool
+// pocket: FARM_WALK_FIX, still on the joined plan's start. A shuffle there does not reset the clock.
+auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, const timer::time_point tick, const bool lineStand = false,
+                     const bool pocket = false) -> bool
 {
     const auto fallback = moveFallbackSeconds();
     if (fallback == 0 || PChar == nullptr)
     {
         return false;
     }
-    if (!walk.progressOn || walk.progressHop != walk.at)
+    if (!stallClockHolds(walk.progressOn, walk.progressHop, walk.progressPlan, walk.at, walk.stallLeg))
     {
         walk.progressHop   = walk.at;
+        walk.progressPlan  = walk.stallLeg;
         walk.progressOn    = true;
         walk.progressAt    = tick;
         walk.progressCheck = tick;
@@ -4710,12 +5594,12 @@ auto progressStalled(Walk& walk, CCharEntity* PChar, const position_t& target, c
     }
     walk.progressCheck = tick;
     const auto dist    = distance(PChar->loc.p, target, true);
-    const bool party   = lineStand && partyWalkLabel(walk.tripWhat);
+    const bool line    = walkStallLine(farmWalkFixOn(), lineStand, walk.tripWhat);
     const bool within  = dist <= 5.0f;
     const bool gained  = walk.progressDist - dist >= 5.0f;
     const bool moving  = walkedOn(PChar->loc.p, walk.progressPos, walk.progressPrev, walk.progressHasPrev);
     // Walking back toward where the last window started is pacing, and it does not reset the clock.
-    if (stallResets(party, within, gained, moving))
+    if (walkStallResets(pocket, line, within, gained, moving))
     {
         walk.progressAt      = tick;
         walk.progressDist    = std::min(walk.progressDist, dist);
@@ -4776,7 +5660,7 @@ auto destRank(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId dest)
 // A registered Home Point or Survival Guide in this zone whose landing is the goal, a later hop, or a way out of [S].
 auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
 {
-    if (!moveWarpsOn() || PChar == nullptr)
+    if (!moveWarpsOn() || PChar == nullptr || walk.tripWhat == kazhamride::kLabel)
     {
         return std::nullopt;
     }
@@ -4786,7 +5670,8 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
         return std::nullopt;
     }
     const bool   rhyme = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInWhite);
-    const uint32 gil   = gilOf(PChar);
+    const uint32 kept  = buyReserve(walk, PChar);
+    const uint32 gil   = gilOf(PChar) > kept ? gilOf(PChar) - kept : 0u;
     std::optional<WarpLink> best;
     int                     bestRank = 0;
     // S415 R30 (6): in North Gustaberg, only a crystal or guide on the level the bot entered on (ngStandY).
@@ -4850,7 +5735,7 @@ auto nearerWarp(Walk& walk, CCharEntity* PChar) -> std::optional<WarpLink>
         }
     }
 
-    if (const auto* here = guideRow(zone); here != nullptr && !gGuideMiss.contains(zone) && !offLevel(guidePos(*here)))
+    if (const auto* here = guideRow(zone); here != nullptr && !guideMissed(zone, PChar->id) && !offLevel(guidePos(*here)))
     {
         const auto cost = guideCost(rhyme);
         if (gil >= cost)
@@ -5109,8 +5994,50 @@ auto restOfTrip(Walk& walk, CCharEntity* PChar, Fallback& fb, const std::string_
         ShowInfoFmt("bots: {} walk fallback instant {} -> {} (rest of trip, {}s)", PChar->getName(), zoneLabel(from), zoneLabel(walk.goal), elapsed);
     }
     walk.fallbackWarp = false;
-    dropPaidPlan(walk);
+    dropPaidPlan(walk, "walk fallback, rest of trip");
     return travelHop(walk, PChar, walk.goal, walk.goalAt);
+}
+
+// Where the bot stands, and how far that is from the hop it was walking. Empty when there is no character.
+// The stand wins over the line origin: the stuck line's "at" is that stand, and this is the bot.
+auto fallbackPlace(const Walk& walk, const CCharEntity* PChar) -> std::string
+{
+    if (PChar == nullptr)
+    {
+        return {};
+    }
+    const auto& at     = PChar->loc.p;
+    const auto  target = [&]() -> std::optional<position_t>
+    {
+        if (walk.at < walk.hops.size())
+        {
+            const auto& hop = walk.hops[walk.at];
+            if (hop.kind == HopKind::Line && hop.line < gEdges.size())
+            {
+                if (walk.meshOk && walk.meshLine == hop.line)
+                {
+                    return walk.meshAt;
+                }
+                return gEdges[hop.line].origin;
+            }
+            if (spotSet(hop.warp.stand))
+            {
+                return hop.warp.stand;
+            }
+        }
+        if (walk.meshOk)
+        {
+            return walk.meshAt;
+        }
+        return std::nullopt;
+    }();
+    if (!target)
+    {
+        return fmt::format(" pos {:.1f},{:.1f},{:.1f} flat none dy none", at.x, at.y, at.z);
+    }
+    const auto flat = distance(at, *target, true);
+    const auto dy   = at.y - target->y;
+    return fmt::format(" pos {:.1f},{:.1f},{:.1f} flat {:.1f} dy {:.1f}", at.x, at.y, at.z, flat, dy);
 }
 
 auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -> RouteMove
@@ -5122,6 +6049,17 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     auto&      fb      = gFallback[PChar->id];
     const auto from    = PChar->getZone();
     const auto elapsed = stallSeconds(walk);
+    const auto place   = [&]() -> std::string
+    {
+        if (reason != "stuck" && reason != "no progress")
+        {
+            return {};
+        }
+        return fallbackPlace(walk, PChar);
+    }();
+    // After the seconds are read. A new leg must not inherit this clock, including a plan that starts at hop 0 again.
+    bumpStallLeg(walk);
+    noteFreeRoad(PChar->id);
     if (fb.rest || fb.count >= 3)
     {
         return restOfTrip(walk, PChar, fb, reason);
@@ -5129,9 +6067,16 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
 
     if (auto link = nearerWarp(walk, PChar))
     {
+        if (link->gil > 0)
+        {
+            if (const auto fund = fundOf(walk, PChar); fund.limits.saves && link->gil > fund.limits.spare)
+            {
+                noteFundPaid(PChar, travelplan::edgeName(edgeKindOf(link->kind)), link->gil, fund.trip, fund.goal, spellfund::Why::Stuck);
+            }
+        }
         ++fb.count;
-        ShowInfoFmt("bots: {} walk fallback warp {} -> {} ({}, {}s)", PChar->getName(), zoneLabel(from), zoneLabel(link->to), reason, elapsed);
-        dropPaidPlan(walk);
+        ShowInfoFmt("bots: {} walk fallback warp {} -> {} ({}, {}s){}", PChar->getName(), zoneLabel(from), zoneLabel(link->to), reason, elapsed, place);
+        dropPaidPlan(walk, "walk fallback warp");
         Planned hop;
         hop.kind = link->kind;
         hop.warp = *link;
@@ -5160,9 +6105,9 @@ auto doFallback(Walk& walk, CCharEntity* PChar, const std::string_view reason) -
     }
     ++fb.count;
     noteWalkGap(from, to, reason);
-    ShowInfoFmt("bots: {} walk fallback instant {} -> {} ({}, {}s)", PChar->getName(), zoneLabel(from), zoneLabel(to), reason, elapsed);
+    ShowInfoFmt("bots: {} walk fallback instant {} -> {} ({}, {}s){}", PChar->getName(), zoneLabel(from), zoneLabel(to), reason, elapsed, place);
     walk.fallbackWarp = false;
-    dropPaidPlan(walk);
+    dropPaidPlan(walk, "walk fallback instant");
     return travelHop(walk, PChar, to, at);
 }
 
@@ -5208,6 +6153,11 @@ auto shipGapBlock(const xi::ZoneId from, const xi::ZoneId to, const CCharEntity*
     if (why == "needs kazham airship pass" || why == "needs boarding permit" || why == "needs ferry ticket")
     {
         return why;
+    }
+    // KAZHAM_RIDE: the pass is held, and still no instant move. The callers walk, and the planner offers the ship.
+    if (seaRefused(PChar, from, to, "route"))
+    {
+        return "kazham ship only";
     }
     return {};
 }
@@ -5392,6 +6342,11 @@ auto handoffCampGoal(Walk& walk, CCharEntity* PChar, const position_t& prefer) -
     {
         return RouteMove::Failed;
     }
+    // KAZHAM_RIDE: a handoff at the dock would skip the ship.
+    if (seaJumpStopped(PChar, dest, "camp handoff"))
+    {
+        return RouteMove::Failed;
+    }
     // "camp" is a literal. The zone-loop log and the bazaar hold both keep the pointer.
     if (travelRefused(PChar, dest, "camp"))
     {
@@ -5562,7 +6517,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         if (link.kind == HopKind::Guide)
         {
             const auto zone = static_cast<uint16>(PChar->getZone());
-            if (gGuideMiss.contains(zone))
+            if (guideMissed(zone, PChar->id))
             {
                 return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
             }
@@ -5602,7 +6557,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
             }
             return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
         }
-        moveToward(PChar, goal.point, kLineStand, tick);
+        moveToward(PChar, goal.point, goal.stop, tick);
         return RouteMove::Moving;
     }
     if (link.kind == HopKind::Guide && distance(PChar->loc.p, npc->loc.p) > kCrowd)
@@ -5610,7 +6565,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
         missGuide(PChar);
         return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
     }
-    if (gilOf(PChar) < link.gil)
+    if (gilOf(PChar) < link.gil + (link.gil > 0 ? buyReserve(walk, PChar) : 0u))
     {
         return replan(PChar->id, PChar->getName(), npc->loc.p, link.kind);
     }
@@ -5681,6 +6636,7 @@ auto runWarp(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets, co
 // drops the point and the next plan is the same hop. The cross still uses the real origin
 // and the 40-yalm check, so a mesh point farther than that can never be crossed.
 constexpr float kMeshGap = 8.0f;
+static_assert(fardeep::kStandFar > kMeshResnapFar, "FAR_DEEP_SEARCH: a stand put off is judged again near the line");
 static_assert(kMeshGap == partylocal::kSameFloorGap, "FAR_ROUTE_FIX floor gap is the stand's floor gap");
 
 auto lineMeshPoint(CZone* zone, const position_t& origin, const float maxY) -> MeshPick
@@ -5754,6 +6710,9 @@ static_assert(partylocal::kKonschtatHighlands == static_cast<uint16>(xi::ZoneId:
 static_assert(partylocal::kValkurmDunes == static_cast<uint16>(xi::ZoneId::ValkurmDunes), "S415 R34: Valkurm Dunes's id");
 static_assert(partylocal::kNorthernSanDoria == static_cast<uint16>(xi::ZoneId::NorthernSanDoria), "FAR_ROUTE_FIX: Northern San d'Oria's id");
 static_assert(kFarProbeMeriph == static_cast<uint16>(xi::ZoneId::MeriphataudMountains), "FAR_PROBE: Meriphataud Mountains");
+static_assert(kFarProbeJugner == static_cast<uint16>(xi::ZoneId::JugnerForest), "FAR_PROBE: Jugner Forest");
+static_assert(partylocal::kCarpentersLanding == static_cast<uint16>(xi::ZoneId::CarpentersLanding), "LINE_CROSS_FIX: Carpenters' Landing");
+static_assert(partylocal::kJugnerForest == static_cast<uint16>(xi::ZoneId::JugnerForest), "LINE_CROSS_FIX: Jugner Forest");
 
 // S415 R30 (2): sameLandY set (a failed line into North Gustaberg) also requires the alternative to land on that level.
 auto nearestExit(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId from, const std::optional<xi::ZoneId> onlyTo,
@@ -5959,27 +6918,162 @@ auto rideRow(const Planned& hop) -> const RideDef*
     return &kRides[hop.warp.index];
 }
 
-// A planned ride that never boards. The miss line only runs once the bot is already waiting at the dock.
+auto rideNameOf(const uint8 index) -> const char*
+{
+    return index < std::size(kRides) && kRides[index].name != nullptr ? kRides[index].name : "ship";
+}
+
+// The one line for a ride trip that ended before boarding (bot_travel_plan.h RideLedger): why its walk ended, the
+// trip, how far it got, and what plan followed.
+void logRideDrop(const travelplan::RideDrop& drop)
+{
+    ShowInfoFmt("bots: {} drops the {} ({})", drop.name, rideNameOf(drop.ride), drop.text);
+}
+
+// A walk whose plan may hold a ride ended, or its plan was dropped, before boarding. No line yet: the bot's next plan
+// decides. The same ride again is the same trip (not a drop, not planned again); any other plan, or five minutes
+// without one, logs the drop with this reason.
 void noteUnboardedRide(const Walk& walk, const std::string_view name, const std::string_view why)
 {
-    if (!walk.rideCounted || walk.ride.boarded)
+    static_cast<void>(name);
+    if (walk.id == 0 || !gRideLedger.unboarded(walk.id))
     {
         return;
     }
-    const char* which = "ship";
+    gRideLedger.walkEnded(walk.id, why, tickMs(timer::now()));
+}
+
+// A boarded trip that is already ashore lands. Still on the voyage, or a death, does not: the unloading zone-in
+// lands a live arrival, and a death homepoint is not one. isDead reads PAI; getZone is only read with a zone.
+void landRideAshore(const uint32 id, const bool ashore, const bool dead)
+{
+    if (!travelplan::rideShouldLand(gRideLedger.aboard(id), ashore))
+    {
+        return;
+    }
+    if (dead)
+    {
+        gRideLedger.discardAboard(id);
+        return;
+    }
+    gRideLedger.land(id);
+}
+
+// eraseWalk: the caller ended the walk (dropRoute, endRoute, a handoff). Only bot_route.cpp's own reasons are known
+// here, so the line says what the bot was doing: dead, or already in the goal zone, or neither.
+void noteRideWalkGone(const uint32 id, const Walk& walk)
+{
+    if (id == 0)
+    {
+        return;
+    }
+    // Dropped while aboard. Still on the ship: leave the row for the unloading zone-in, so a deck wait does not
+    // open a second boarded trip. Already ashore (the goal zone included): the landing counts now.
+    if (gRideLedger.aboard(id))
+    {
+        const auto* who    = zoneutils::GetChar(id);
+        const bool  onShip = who != nullptr && who->loc.zone != nullptr && onAnyVoyage(static_cast<uint16>(who->getZone()));
+        if (onShip)
+        {
+            return;
+        }
+        const bool dead = who == nullptr || (who->PAI != nullptr && who->isDead());
+        landRideAshore(id, true, dead);
+        return;
+    }
+    if (!gRideLedger.unboarded(id))
+    {
+        return;
+    }
+    const auto* PChar = zoneutils::GetChar(id);
+    // FERRY_RIDE_FIX: already on the voyage zone, the zone change was the boarding. Off, it stayed "waiting at the dock".
+    const bool shipNow = PChar != nullptr && PChar->loc.zone != nullptr && onAnyVoyage(static_cast<uint16>(PChar->getZone()));
+    if (travelplan::rideWalkGoneBoarded(ferryRideFixOn(), true, shipNow) && !(PChar->PAI != nullptr && PChar->isDead()))
+    {
+        if (gRideLedger.deck(id, PChar->getName(), tickMs(timer::now())))
+        {
+            ShowInfoFmt("bots: {} is aboard in {} as its walk ends (counted as boarded)", PChar->getName(), zoneLabel(PChar->getZone()));
+        }
+        return;
+    }
+    const char* why   = "walk ended by its caller";
+    if (PChar == nullptr)
+    {
+        why = "walk ended by its caller (bot not on this map: logout or handoff)";
+    }
+    else if (PChar->PAI != nullptr && PChar->isDead())
+    {
+        why = "walk ended by its caller (bot dead)";
+    }
+    else if (PChar->loc.zone != nullptr && PChar->getZone() == walk.goal)
+    {
+        why = "walk ended in the goal zone without the ride";
+    }
+    gRideLedger.walkEnded(id, why, tickMs(timer::now()));
+}
+
+void noteRidePlan(const Walk& walk)
+{
+    if (walk.id == 0)
+    {
+        return;
+    }
+    bool  hasRide = false;
+    uint8 ride    = travelplan::kNoRide;
     for (const auto& hop : walk.hops)
     {
-        if (hop.kind != HopKind::Ride)
+        if (hop.kind == HopKind::Ride)
         {
-            continue;
+            hasRide = true;
+            ride    = hop.warp.index;
+            break;
         }
-        if (const auto* ride = rideRow(hop); ride != nullptr && ride->name != nullptr)
-        {
-            which = ride->name;
-        }
-        break;
     }
-    ShowInfoFmt("bots: {} drops the {} ({})", name, which, why);
+    // Nothing to open and nothing of this bot's to judge: the usual plan. No string is built for it.
+    if (!hasRide && !gRideLedger.trips.contains(walk.id))
+    {
+        return;
+    }
+    const auto* PChar = zoneutils::GetChar(walk.id);
+    // A boarded trip whose next plan is installed after the ship has unloaded must land first. Still aboard, the
+    // row waits (plan() does not replace it).
+    if (gRideLedger.aboard(walk.id))
+    {
+        const bool onShip = PChar != nullptr && PChar->loc.zone != nullptr && onAnyVoyage(static_cast<uint16>(PChar->getZone()));
+        if (!onShip)
+        {
+            const bool dead = PChar == nullptr || (PChar->PAI != nullptr && PChar->isDead());
+            landRideAshore(walk.id, true, dead);
+        }
+    }
+    if (!hasRide && !gRideLedger.trips.contains(walk.id))
+    {
+        return;
+    }
+    // The character's own name. routeBot is optional on routeToZone and routeFree, and an empty name used to log "?".
+    const auto name = [&]() -> std::string_view
+    {
+        if (PChar != nullptr && !PChar->getName().empty())
+        {
+            return PChar->getName();
+        }
+        if (walk.routeBot != nullptr)
+        {
+            return walk.routeBot->name;
+        }
+        return {};
+    }();
+    const auto trip = fmt::format("{} toward {}", walk.tripWhat.empty() ? std::string("walk") : walk.tripWhat, zoneLabel(walk.goal));
+    if (const auto drop = gRideLedger.plan(walk.id, name, hasRide, ride, trip, tickMs(timer::now())))
+    {
+        logRideDrop(*drop);
+    }
+}
+
+// The ride hop is current (runService).
+void noteRideStage(const CCharEntity* PChar, const Planned& hop, const travelplan::RideStage stage, const bool boughtNow = false)
+{
+    gRideLedger.stage(PChar->id, PChar->getName(), hop.warp.index, stage, boughtNow, tickMs(timer::now()));
 }
 
 auto exitRow(const Planned& hop) -> const ExitDef*
@@ -6029,7 +7123,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     }
     if (!moveShipsOn())
     {
-        dropPaidPlan(walk);
+        dropPaidPlan(walk, "MOVE_SHIPS off");
         return RouteMove::Moving;
     }
 
@@ -6065,7 +7159,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
         {
             return std::nullopt;
         }
-        moveToward(PChar, goal.point, within, tick);
+        moveToward(PChar, goal.point, goal.stop, tick);
         return RouteMove::Moving;
     };
     // Two waits, then the hop is dropped. A dock clock is not this: that wait is the ship's schedule.
@@ -6186,7 +7280,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
             else
             {
                 const auto toward = goal.take == WalkTake::Goal ? goal.point : exitStand;
-                moveToward(PChar, toward, near, tick);
+                moveToward(PChar, toward, goal.stop, tick);
                 return RouteMove::Moving;
             }
         }
@@ -6258,7 +7352,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
         if (!walk.ride.boarded)
         {
             walk.ride.boarded = true;
-            ++gRidesBoarded;
+            gRideLedger.board(PChar->id, PChar->getName(), hop.warp.index, tickMs(tick));
             ShowInfoFmt("bots: {} boards the {} toward {}", PChar->getName(), ride->name, zoneLabel(static_cast<xi::ZoneId>(ride->to)));
             // The walk to the dock is over. The cap clock starts again when the ship lands.
             walk.started      = tick;
@@ -6282,9 +7376,18 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     }
 
     const bool needTicket = ride->gil > 0 && !hasTicket(PChar, *ride);
+    // The seller's script takes the gil. The ticket is in hand on the first tick after it.
+    if (!needTicket && walk.ride.phase == RidePhase::ToTicket && !std::exchange(walk.ride.fareNoted, true))
+    {
+        noteHopGil(PChar, sellloot::Hop::Ferry, ride->gil);
+    }
+    // Log only: the hourly ride funnel. In the departure zone; then the ticket in hand (bought on this visit when the
+    // seller talk was sent), or a ride that needs none.
+    noteRideStage(PChar, hop, needTicket ? travelplan::RideStage::Departure : travelplan::RideStage::Ticket,
+                  !needTicket && walk.ride.phase == RidePhase::ToTicket);
     if (needTicket)
     {
-        if (gilOf(PChar) < ride->gil)
+        if (gilOf(PChar) < ride->gil + buyReserve(walk, PChar))
         {
             return giveUp(walk, PChar, "needs ferry ticket");
         }
@@ -6337,9 +7440,13 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     }
 
     // Mhaura's two boats share one boundary. Stand off it until this boat's docked window.
-    const bool waitOutside = ride->from == 249 && !inBoardWindow(*ride);
-    const auto dock        = placed(ride->dx, ride->dy, ride->dz);
-    const auto hold        = waitOutside ? placed(ride->sx, ride->sy, ride->sz) : dock;
+    // KAZHAM_RIDE: the Kazham ship's rider waits on the pier, and walks onto the deck in that window.
+    const bool onDeck      = ride->need == RideNeed::Kazham && kazhamBerths(PChar);
+    const bool waitOutside = onDeck ? !onDeckNow(*ride) : ride->from == 249 && !inBoardWindow(*ride);
+    const auto dock        = boardPoint(*ride, PChar);
+    const auto pier        = kazhamride::berthOf(ride->from).wait;
+    const auto outside     = onDeck ? placed(pier.x, pier.y, pier.z) : placed(ride->sx, ride->sy, ride->sz);
+    const auto hold        = waitOutside ? outside : dock;
     uint32     into        = 0;
     uint32     cycle       = 0;
     if (ride->every != 0)
@@ -6409,6 +7516,7 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     if (!walk.ride.noted)
     {
         walk.ride.noted = true;
+        noteRideStage(PChar, hop, travelplan::RideStage::Waiting);
         ShowInfoFmt("bots: {} waits for the {} toward {}", PChar->getName(), ride->name, zoneLabel(hop.warp.to));
     }
     walk.ride.phase = RidePhase::Waiting;
@@ -6446,6 +7554,19 @@ auto runService(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
 
 void rideCensus(const timer::time_point tick)
 {
+    // Once a minute: ride trips whose walk ended and that no plan took up again in five minutes (one line each).
+    static timer::time_point nextSweep{};
+    if (tick >= nextSweep)
+    {
+        nextSweep = tick + std::chrono::minutes(1);
+        if (!gRideLedger.trips.empty())
+        {
+            for (const auto& drop : gRideLedger.sweep(tickMs(timer::now())))
+            {
+                logRideDrop(drop);
+            }
+        }
+    }
     static timer::time_point next{};
     if (next == timer::time_point{})
     {
@@ -6457,9 +7578,14 @@ void rideCensus(const timer::time_point tick)
         return;
     }
     next = tick + std::chrono::hours(1);
-    ShowInfoFmt("bots: rides: {} planned, {} boarded", gRidesPlanned, gRidesBoarded);
-    gRidesPlanned = 0;
-    gRidesBoarded = 0;
+    // The old prefix is kept ("rides: N planned, M boarded"). planned: trips started (the same ride in a bot's next plan
+    // is the same trip). boarded: by the ride hop or on the deck. The funnel counts each trip once per stage it passed.
+    const auto hour = gRideLedger.takeHour();
+    ShowInfoFmt("bots: rides: {} planned, {} boarded ({} by deck); funnel: reached the departure zone {}, ticket in hand {} (bought {}), "
+                "waiting at the dock {}, boarded {}, landed {}; dropped before boarding {}, plans that kept their ride {}, trips open {}",
+                hour.planned, hour.boarded, hour.deck, hour.departure, hour.ticket, hour.bought, hour.waiting, hour.boarded, hour.landed, hour.dropped,
+                hour.kept, gRideLedger.trips.size());
+    ShowInfoFmt("bots: travel edges: {}", gEdgeCensus.take());
 }
 
 // --- chocobo rental and outpost teleporters. Prices and gates are the server scripts. ---
@@ -6749,6 +7875,17 @@ auto chainHasKind(const Search& search, uint16 node, const HopKind kind) -> bool
     return forEachLink(search, node, [kind](const WarpLink& link) { return link.kind == kind; });
 }
 
+// OUTPOST_AFTER_HOME off: false, and the chain is not walked (the old chocobo and ferry offers stay).
+auto thirdPaidHop(const Search& search, const uint16 node) -> bool
+{
+    if (!outpostAfterHomeOn())
+    {
+        return false;
+    }
+    return travelplan::blocksThirdPaid(true, nodeLayer1(search, node), chainHasKind(search, node, HopKind::Home),
+                                        chainHasKind(search, node, HopKind::Outpost));
+}
+
 // A stay rental is a mounted child, not a link. Either one means this chain already rented.
 // The second walk looks at the parent: the rental flag sits on the node the mounted line leaves.
 auto chainRode(const Search& search, const uint16 node) -> bool
@@ -6758,6 +7895,36 @@ auto chainRode(const Search& search, const uint16 node) -> bool
         return true;
     }
     return walkChain(search, node, [&](const uint16 at) { return nodeMounted(search, search.prev[at]); });
+}
+
+// OUTPOST_AFTER_HOME: what the chain into this node used. home: the hop that entered the node is a Home Point warp
+// (so it landed in this node's zone). other: anything else on the way that is not a zone line on foot (another warp,
+// a ride, an exit, a teleporter, or a rental chocobo, link or stay).
+struct ChainPaid
+{
+    bool home{};
+    bool other{};
+};
+
+auto chainPaid(const Search& search, const uint16 node) -> ChainPaid
+{
+    ChainPaid out;
+    if (node >= search.width)
+    {
+        return out;
+    }
+    const auto* last = linkOn(search, node);
+    out.home         = last != nullptr && last->kind == HopKind::Home;
+    int links        = 0;
+    static_cast<void>(walkChain(search, node, [&](const uint16 at) {
+        if (linkOn(search, at) != nullptr)
+        {
+            ++links;
+        }
+        return false;
+    }));
+    out.other = links > (out.home ? 1 : 0) || chainRode(search, node);
+    return out;
 }
 
 auto pickStable(const CCharEntity* PChar, const uint16 zone) -> const Stable*
@@ -6784,7 +7951,7 @@ auto pickStable(const CCharEntity* PChar, const uint16 zone) -> const Stable*
     }
     for (const auto& row : kStables)
     {
-        if (row.zone != zone)
+        if (row.zone != zone || (npcReachFixOn() && npcreach::stableCutOff(row.zone)))
         {
             continue;
         }
@@ -6882,6 +8049,12 @@ void offerMount(Search& search, const uint16 fromNode, WarpLink link, const floa
     }
 }
 
+// One zone line on foot. The second search counts real time.
+auto footLine(const Search& search, const float planned) -> float
+{
+    return search.second ? spellfund::realSeconds(true, planned) : planned;
+}
+
 void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 v, const Edge& held, const uint32 ei, const bool rental, const float cap, const float tie)
 {
     // zoneReach loads zones and push_backs into gEdges. held may be an element of that vector.
@@ -6896,7 +8069,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
         {
             return;
         }
-        const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + footLine(search, secondsAt(PChar, here, edge.origin, false) + kZoneSeconds);
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
@@ -6904,7 +8077,7 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     if (fromMount && !mountDest)
     {
         // A rental is not ridden across this line. Dismount, then walk it.
-        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + footLine(search, 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds);
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
@@ -6920,22 +8093,29 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
             markMount(search, v, next, true, epoch, allow, static_cast<int32>(ei), u, search.gil[u]);
             return;
         }
-        const float foot = search.dist[u] + 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+        const float foot = search.dist[u] + footLine(search, 2.0f + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds);
         relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
         markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
         return;
     }
 
-    const float foot = search.dist[u] + secondsAt(PChar, here, edge.origin, false) + kZoneSeconds;
+    const float foot = search.dist[u] + footLine(search, secondsAt(PChar, here, edge.origin, false) + kZoneSeconds);
     relaxNode(search, v, foot, search.gil[u], static_cast<int32>(ei), u, edge.destination, cap, tie);
     markMount(search, v, foot, false, 0.0f, 0.0f, static_cast<int32>(ei), u, search.gil[u]);
 
-    const auto* stable = pickStable(PChar, nodeZone(search, u));
-    if (PChar == nullptr || stable == nullptr || !stable->stay || !mountDest || !planServicesOn() || chainRode(search, u) || serviceHeld(gChocoHold, PChar->id))
+    // The foot line above stays. A stay rental after Home Point and the outpost would be a third paid hop.
+    if (thirdPaidHop(search, u))
     {
         return;
     }
-    if (!chocoLegal(PChar, *stable) || !canAffordChoco(PChar, *stable, search.gil[u], search.notes))
+
+    const auto* stable = pickStable(PChar, nodeZone(search, u));
+    if (PChar == nullptr || stable == nullptr || !stable->stay || !mountDest || !planServicesOn() || chainRode(search, u) ||
+        !offerMenuService(MenuService::Chocobo, serviceHeld(gChocoHold, PChar->id), false))
+    {
+        return;
+    }
+    if (!chocoLegal(PChar, *stable) || !canAffordChoco(PChar, *stable, search.gil[u] + search.fund.reserve, search.notes))
     {
         if (!search.chocoboNoted && PChar->GetMLevel() >= 20 && !charutils::hasKeyItem(PChar, xi::KeyItem::ChocoboLicense) &&
             !charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons) &&
@@ -6959,6 +8139,11 @@ void relaxLine(Search& search, CCharEntity* PChar, const uint16 u, const uint16 
     const auto next  = search.dist[u] + rent + ride + kZoneSeconds;
     const auto price = stable->past ? 0u : chocoPrice(PChar->GetMLevel(), stable->premium);
     const auto spent = search.gil[u] + price;
+    if (leavesOut(search, HopKind::Chocobo, price, u))
+    {
+        return;
+    }
+    noteEdgeOffer(search, HopKind::Chocobo); // a stay rental is priced into the line, not offered as a link
     relaxNode(search, v, next, spent, static_cast<int32>(ei), u, edge.destination, cap, tie);
     markMount(search, v, next, true, search.dist[u] + rent, rideSeconds(PChar), static_cast<int32>(ei), u, spent);
 }
@@ -6969,12 +8154,14 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
     {
         return;
     }
-    const auto zone = nodeZone(search, node);
+    const auto zone        = nodeZone(search, node);
+    const bool chocoboHeld = serviceHeld(gChocoHold, PChar->id);
+    const bool outpostHeld = serviceHeld(gOutpostHold, PChar->id);
     if (zone >= MAX_ZONEID || nodeMounted(search, node) || rental)
     {
         // Already up. A second rental is not a player path.
     }
-    else if (!chainRode(search, node) && !serviceHeld(gChocoHold, PChar->id))
+    else if (!chainRode(search, node) && offerMenuService(MenuService::Chocobo, chocoboHeld, outpostHeld) && !thirdPaidHop(search, node))
     {
         if (const auto* stable = pickStable(PChar, zone); stable != nullptr && !stable->stay)
         {
@@ -6985,7 +8172,7 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
             if (!blocksPast(static_cast<xi::ZoneId>(stable->to), static_cast<xi::ZoneId>(search.goal), what) &&
                 !skipRoadDeathZone(PChar, static_cast<uint16>(stable->to), search.goal, what))
             {
-                if (chocoLegal(PChar, *stable) && canAffordChoco(PChar, *stable, search.gil[node], search.notes))
+                if (chocoLegal(PChar, *stable) && canAffordChoco(PChar, *stable, search.gil[node] + search.fund.reserve, search.notes))
                 {
                     const auto stand = placed(stable->x, stable->y, stable->z);
                     const auto walk  = secondsAt(PChar, search.entry[node], stand, false);
@@ -6999,7 +8186,10 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
                     link.to     = static_cast<xi::ZoneId>(stable->to);
                     link.stand  = stand;
                     link.land   = placed(stable->lx, stable->ly, stable->lz);
-                    offerMount(search, node, std::move(link), walk + kZoneSeconds, cap, tie, epoch, rideSeconds(PChar));
+                    if (!leavesOut(search, HopKind::Chocobo, link.gil, node))
+                    {
+                        offerMount(search, node, std::move(link), walk + kZoneSeconds, cap, tie, epoch, rideSeconds(PChar));
+                    }
                 }
                 else if (wanted && !search.chocoboNoted)
                 {
@@ -7018,7 +8208,15 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
     }
 
     const bool layer1 = nodeLayer1(search, node);
-    if (layer1 || chainHasKind(search, node, HopKind::Outpost))
+    // OUTPOST_AFTER_HOME off: a node after a paid warp never offers the teleporter (the old rule, decided first).
+    const bool afterHome = layer1 && outpostAfterHomeOn();
+    if ((layer1 && !afterHome) || chainHasKind(search, node, HopKind::Outpost))
+    {
+        return;
+    }
+    // Held after guardWalk gives up. The plan drop bumps the stall leg, so offering this
+    // teleporter again would install it at hop 0 and start the walk over every tick.
+    if (!offerMenuService(MenuService::Outpost, chocoboHeld, outpostHeld))
     {
         return;
     }
@@ -7035,6 +8233,17 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
     if (porter == nullptr)
     {
         return;
+    }
+    // OUTPOST_AFTER_HOME (bot_travel_plan.h outpostFromNode): this node is the porter zone after a paid warp. The
+    // teleporter is offered only when that warp is a Home Point warp into this zone and it is the chain's only paid
+    // hop. The fee check below adds the teleporter's fee to what the chain already spent, so both are paid.
+    if (layer1)
+    {
+        const auto paid = chainPaid(search, node);
+        if (!travelplan::outpostFromNode(1, paid.home, paid.other, afterHome))
+        {
+            return;
+        }
     }
     const auto stand = placed(porter->x, porter->y, porter->z);
     const auto walk  = secondsAt(PChar, search.entry[node], stand, false);
@@ -7066,7 +8275,8 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
             const auto owner = conquest::GetRegionOwner(static_cast<xi::Region>(row.region));
             const bool owns  = owner == static_cast<xi::Nation>(nation);
             const bool cop   = row.region != 18 || PChar->m_missionLog[6].current > 358;
-            if (!search.outpostNoted && owns && cop && row.ki != xi::KeyItem::None && gilOf(PChar) >= row.fee)
+            // The supply-quest want stays a layer-0 note, as before: OUTPOST_AFTER_HOME only adds the hop.
+            if (!layer1 && !search.outpostNoted && owns && cop && row.ki != xi::KeyItem::None && gilOf(PChar) >= row.fee)
             {
                 const auto from = static_cast<xi::ZoneId>(zone);
                 const auto goal = static_cast<xi::ZoneId>(search.goal);
@@ -7081,7 +8291,7 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
             continue;
         }
         const auto fee = outpostFeeOf(PChar, row);
-        if (gilOf(PChar) < search.gil[node] + fee)
+        if (gilOf(PChar) < search.gil[node] + fee + search.fund.reserve)
         {
             continue;
         }
@@ -7090,6 +8300,10 @@ void considerServices(Search& search, CCharEntity* PChar, const uint16 node, con
             continue;
         }
         if (skipRoadDeathZone(PChar, static_cast<uint16>(land->zone), search.goal, what))
+        {
+            continue;
+        }
+        if (leavesOut(search, HopKind::Outpost, fee, node))
         {
             continue;
         }
@@ -7224,6 +8438,8 @@ auto runMenuHop(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
     auto* npc = findNamedNpc(PChar, npcName);
     if (npc == nullptr)
     {
+        // The stall leg bumps when the plan drops. Hold first, or the next search installs this hop at 0.
+        holdService(PChar->id, hop.kind, tick);
         dropPaidPlan(walk);
         return RouteMove::Moving;
     }
@@ -7237,10 +8453,11 @@ auto runMenuHop(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
         const auto goal = guardWalk(PChar, stand, kLineStand, tick, what);
         if (goal.take == WalkTake::Stop)
         {
+            holdService(PChar->id, hop.kind, tick);
             dropPaidPlan(walk);
             return RouteMove::Moving;
         }
-        moveToward(PChar, goal.point, kLineStand, tick);
+        moveToward(PChar, goal.point, goal.stop, tick);
         return RouteMove::Moving;
     }
     if (!PChar->isInEvent())
@@ -7252,7 +8469,8 @@ auto runMenuHop(Walk& walk, CCharEntity* PChar, Bot* bot, PacketSystem* packets,
             walk.progressOn = false;
             return RouteMove::Moving;
         }
-        if (walk.ride.tries >= kServiceTries)
+        const auto reserve = buyReserve(walk, PChar);
+        if (walk.ride.tries >= kServiceTries || (reserve != 0 && gilOf(PChar) < reserve + hop.warp.gil))
         {
             holdService(PChar->id, hop.kind, tick);
             dropPaidPlan(walk);
@@ -7281,6 +8499,7 @@ void noteServiceLand(CCharEntity* PChar, const Planned& hop)
     {
         return;
     }
+    noteHopGil(PChar, hop.kind == HopKind::Chocobo ? sellloot::Hop::Chocobo : sellloot::Hop::Outpost, hop.warp.gil);
     if (hop.kind == HopKind::Chocobo)
     {
         ShowInfoFmt("bots: {} rents a chocobo at {}", PChar->getName(), zoneLabel(hop.warp.from));
@@ -7383,7 +8602,7 @@ auto walkSupplyNpc(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const ti
         {
             return failSupply(PChar->id);
         }
-        moveToward(PChar, goal.point, kLineStand, tick);
+        moveToward(PChar, goal.point, goal.stop, tick);
         return RouteMove::Moving;
     }
     run.progressOn = false;
@@ -7422,7 +8641,7 @@ auto walkSupplyNpc(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const ti
 
 // One line per stand: the clock's start (progressAt) names the stand. A later stall at the
 // same line, after the bot moved again, logs again.
-// S415 R1: the line also names what M1RV needs to judge the line from the log alone: the line id, the zone pair,
+// S415 R1: the line also names what the test server needs to judge the line from the log alone: the line id, the zone pair,
 // where the bot stands, the trigger box (origin, scale), the flat distance and height to the origin (the bot cross
 // needs flat <= 40), the snapped stand and its own flat distance to the origin, which branch was walking (mode:
 // "stand" = guardWalk to the stand, "step-on" = past the stand toward the line, "no stand" = the mesh gave no stand
@@ -7495,9 +8714,20 @@ auto deadLineCross(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32
     {
         return std::nullopt;
     }
-    const auto to   = hop.to;
-    const auto land = hop.destination;
-    if (travel(PChar, to, land, tripLiteral(walk.tripWhat)) == TravelResult::Moved)
+    const auto to     = hop.to;
+    const auto land   = hop.destination;
+    const auto result = [&]
+    {
+        const DeadLineCrossScope crossing;
+        return travel(PChar, to, land, tripLiteral(walk.tripWhat));
+    }();
+    if (result != TravelResult::Moved && walk.deadRefusedMs == 0)
+    {
+        // fix65: the first refusal of a dead-line crossing per wait, with travel()'s reason (bots.h TravelResult).
+        // 41.5.63/.64: every farm walk at z304 waited ~2 min after a refusal, then farmstalled; subjob walks crossed.
+        ShowInfoFmt("bots: {} dead line {} refused ({}, trip {})", PChar->getName(), hop.tag, static_cast<int>(result), walk.tripWhat);
+    }
+    if (result == TravelResult::Moved)
     {
         gCityStuck.erase(PChar->id);
         walk.deadRefusedMs = 0;
@@ -7529,6 +8759,10 @@ void noteLineStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32
     auto&      row   = gLineStalls[lineIndex];
     const auto score = lineStallAdd(row, nowMs);
     const auto pen   = lineStallPenalty(score);
+    if (roadpen::feedsPartyRow(partyCampRoadFixOn(), walk.tripWhat))
+    {
+        lineStallAdd(gPartyLineStalls[lineIndex], nowMs); // PARTY_CAMP_ROAD_FIX: the camp pick's row
+    }
     if (lineStallLogDue(row, pen, nowMs))
     {
         row.loggedPen = pen;
@@ -7539,8 +8773,16 @@ void noteLineStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32
 }
 
 // S415 R12: a walk that crossed a line pays back part of its stall score.
-void noteLineCross(const uint32 lineIndex, const timer::time_point tick)
+void noteLineCross(const std::string_view tripWhat, const uint32 lineIndex, const timer::time_point tick)
 {
+    // PARTY_CAMP_ROAD_FIX: only a party-type walk that crossed pays the party row back. Without one the row decays.
+    if (roadpen::paysPartyRow(partyCampRoadFixOn(), tripWhat))
+    {
+        if (const auto party = gPartyLineStalls.find(lineIndex); party != gPartyLineStalls.end() && lineStallCross(party->second, tickMs(tick)) <= kLineStallForget)
+        {
+            gPartyLineStalls.erase(party);
+        }
+    }
     const auto it = gLineStalls.find(lineIndex);
     if (it == gLineStalls.end())
     {
@@ -7557,7 +8799,9 @@ void noteLineCross(const uint32 lineIndex, const timer::time_point tick)
 auto partyStallRetry(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex) -> bool
 {
     // An escape walk's next line may lead into any zone, not the same one: no retry there.
-    if (PChar == nullptr || walk.escaped || !stallRetryOk(partyWalkLabel(walk.tripWhat), walk.stallRetried, true))
+    // FARM_WALK_FIX: a farm walk gets this same one retry.
+    const bool stalls = walkStallArms(farmWalkFixOn(), walk.tripWhat, 1);
+    if (PChar == nullptr || walk.escaped || !stallRetryOk(stalls, walk.stallRetried, true))
     {
         return false;
     }
@@ -7570,6 +8814,62 @@ auto partyStallRetry(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint
     const auto& next  = walk.at < walk.hops.size() && walk.hops[walk.at].line < gEdges.size() ? gEdges[walk.hops[walk.at].line] : hop;
     ShowInfoFmt("bots: {} stalled at {} ({}): tries zone line {} toward {}", PChar->getName(), hop.tag, walk.tripWhat, next.tag, zoneLabel(next.to));
     return true;
+}
+
+// Joined far route, and the bot is still where that plan started. Empty route: not a pocket.
+auto farmRoutePocket(const Walk& walk, const CCharEntity* PChar, const uint32 lineIndex) -> bool
+{
+    if (PChar == nullptr || walk.farRoute.empty())
+    {
+        return false;
+    }
+    const bool joined = walk.farKind == FarRoute::Joined && walk.farLine == lineIndex && walk.farHop == walk.at;
+    return farmJoinPocket(farmWalkFixOn(), walk.tripWhat == "farm", joined, distance(PChar->loc.p, walk.farRoute.front(), true));
+}
+
+// FARM_WALK_FIX. A farm walk whose no-progress clock fired on a dead line that warps (UNBLOCK_GRANTS, incl. FRESH_START)
+// is crossed, as a party walk is. 41.5.62: every farm walk to Konschtat z304 stood in the -6,-25.7,-206 pocket about 3 min,
+// then farmstall failed and banned it (27/h), because deadEndReached never saw a far-final route for those walks.
+// Passed as deadLineCross's standReached, so there is one call (one refused-travel wait) per stall tick. Only in the
+// line's recorded pocket (partylocal::atDeadPocket): a bot stuck on a rock just inside the zone is not crossed.
+// 41.5.63: the first form (kDeadEndGain since the hop was announced) never held for farm walks: 18 still farmstalled
+// in the pocket with no crossing line, while a subjob walk from the same spot crossed 61 s later.
+auto farmDeadEnd(const Walk& walk, const CCharEntity* PChar, const Edge& hop) -> bool
+{
+    if (!farmWalkFixOn() || walk.tripWhat != "farm" || PChar == nullptr)
+    {
+        return false;
+    }
+    return partylocal::atDeadPocket(static_cast<uint16>(hop.from), hop.tag, hop.lineId, PChar->loc.p.x, PChar->loc.p.z);
+}
+
+// FARM_WALK_FIX. One other line, then fail "no progress" and log the census line. None: not this walk.
+// Fail erases the walk. The caller returns Failed and does not take the party fallback.
+auto applyFarmStall(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex) -> FarmStallDone
+{
+    if (PChar == nullptr)
+    {
+        return FarmStallDone::None;
+    }
+    const auto act = farmStallDone(farmWalkFixOn(), walk.tripWhat == "farm", true, walk.stallRetried, true);
+    if (act == FarmStallDone::None)
+    {
+        return FarmStallDone::None;
+    }
+    if (act == FarmStallDone::Retry && partyStallRetry(walk, PChar, hop, lineIndex))
+    {
+        return FarmStallDone::Retry;
+    }
+    ShowInfoFmt("bots: {} {}", PChar->getName(), farmStallLine(hop.tag, zoneLabel(PChar->getZone())));
+    // routeBot is valid here (inside routeToZone, set this call). The farm runner stops with "no path" after this
+    // fail; stopActivity bans this stalled line so the next pick does not walk back into the same pocket.
+    if (walk.routeBot != nullptr)
+    {
+        // The server's line id (hop.lineId), as the ban and tagOf read it. lineIndex is gEdges' slot: 41.5.62 logged it as "via B".
+        walk.routeBot->farmStallLine = hop.lineId;
+    }
+    failRoute(PChar->id, PChar->getName(), "no progress");
+    return FarmStallDone::Fail;
 }
 
 // S415 R2 (routing fix, no switch). The far no-stand walk (see bot_stall.h FarRoute). The old walk was
@@ -7596,11 +8896,68 @@ enum class FarPath : uint8
     Later, // the far slice did not grant a search this tick: ask again next tick (the paid searches are kept)
 };
 
+fardeep::Hour gFarDeepHour;
+int64         gFarDeepHourAt = 0;
+
+// FAR_DEEP_SEARCH. out / partial / ok hold the server's result and are replaced only by a better one. Runs inside farPath's
+// clock, so its time counts as far time.
+void deepenFar(NavMesh* mesh, const position_t& from, const position_t& to, std::vector<position_t>& out, bool& partial, bool& ok)
+{
+    ++gFarDeepHour.searches;
+    if (fardeep::enough(ok, partial, ok ? distance(out.back(), to) : 0.0f))
+    {
+        return;
+    }
+    ++gFarDeepHour.short_;
+    const auto began = std::chrono::steady_clock::now();
+    auto       deep  = deepFarPath(mesh, from, to);
+    if (!deep)
+    {
+        ++gFarDeepHour.noMesh;
+        return;
+    }
+    gFarDeepHour.noteDeep(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
+    const bool found = !deep->points.empty();
+    if (!fardeep::takeDeep({ found, deep->partial, found ? distance(deep->points.back(), to, true) : 0.0f }, deep->outOfNodes,
+                           { ok, partial, ok ? distance(out.back(), to, true) : 0.0f }))
+    {
+        return;
+    }
+    ++(deep->partial ? gFarDeepHour.nearer : gFarDeepHour.whole);
+    out     = std::move(deep->points);
+    partial = deep->partial;
+    ok      = true;
+}
+
+// The hourly line. Once a tick; nothing while the switch is off.
+void stepFarDeep(const timer::time_point tick)
+{
+    if (!farDeepOn())
+    {
+        gFarDeepHour   = {};
+        gFarDeepHourAt = 0;
+        return;
+    }
+    const auto now = tickMs(tick);
+    if (gFarDeepHourAt == 0)
+    {
+        gFarDeepHourAt = now;
+    }
+    if (now - gFarDeepHourAt < 3'600'000)
+    {
+        return;
+    }
+    gFarDeepHourAt = now;
+    ShowInfoFmt("{}", fardeep::hourLine(gFarDeepHour));
+    gFarDeepHour = {};
+}
+
 // S415 R5: every far search asks the far slice (bot_path_share.h FarSlice: 1 per tick, 2 per second, round robin by
 // bot, lowest priority). A granted search runs under pathbudget::FarScope, so its time stays out of the shared
 // budget and the planner's window. continuing: the plan already paid a search (forward), so it goes first in line.
+// mayDeepen: a plan's forward search, which FAR_DEEP_SEARCH may ask again with more nodes.
 auto farPath(NavMesh* mesh, const position_t& from, const position_t& to, std::vector<position_t>& out, bool& partial, const uint32 id,
-             const timer::time_point tick, const bool continuing) -> FarPath
+             const timer::time_point tick, const bool continuing, const bool mayDeepen = false) -> FarPath
 {
     out.clear();
     partial = false;
@@ -7619,17 +8976,21 @@ auto farPath(NavMesh* mesh, const position_t& from, const position_t& to, std::v
     pathbudget::Charge   charge;
     tickprof::Span     span(tickprof::Part::Path);
     const auto         found = mesh->findPath(from, to, 0.0f, AvoidLinks{ false });
-    if (!found || found->points.empty())
+    bool               ok = found && !found->points.empty();
+    if (ok)
     {
-        return FarPath::Miss;
+        out.reserve(found->points.size());
+        for (const auto& point : found->points)
+        {
+            out.push_back(point.position);
+        }
+        partial = found->isPartial;
     }
-    out.reserve(found->points.size());
-    for (const auto& point : found->points)
+    if (mayDeepen && farDeepOn())
     {
-        out.push_back(point.position);
+        deepenFar(mesh, from, to, out, partial, ok);
     }
-    partial = found->isPartial;
-    return FarPath::Ok;
+    return ok ? FarPath::Ok : FarPath::Miss;
 }
 
 // The far aim: the mesh point nearest the origin within the 40-yalm cross (flat), at ANY height (S415 R3: no floor
@@ -7661,13 +9022,14 @@ struct FarProbeState
     bool       active{};
     bool       hourSet{};
     int64      hour{};
+    int        set{};
     int        step{};
     bool       aimSet{};
     bool       aimOk{};
     position_t aim{};
-    bool       meshNoted{};
-    int64      meshHour{};
-    uint64     tick{};
+    bool              sawMesh{}; // this hour reached a zone that has a navmesh
+    FarProbeMeshNotes meshNotes{}; // "no mesh" already logged, per row, for meshNotes.hour
+    uint64            tick{};
 };
 
 FarProbeState                gFarProbe;
@@ -7699,9 +9061,271 @@ void noteFarProbeFinal(const CCharEntity* PChar, const Edge& hop, const Walk::Fa
     ShowInfoFmt("{}", line);
 }
 
+auto roadPos(const RoadVec& at) -> position_t
+{
+    position_t out;
+    out.x = at.x;
+    out.y = at.y;
+    out.z = at.z;
+    return out;
+}
+
+auto roadVecOf(const position_t& at) -> RoadVec
+{
+    return RoadVec{ at.x, at.y, at.z };
+}
+
+// One verdict per row for this map process. A missing collision mesh is not cached: the zone may still be loading.
+struct RoadGroundSlot
+{
+    bool              known{};
+    bool              refuseLogged{};
+    bool              hourSet{};
+    std::int64_t      hour{};
+    RoadGroundVerdict verdict{};
+};
+
+auto roadGroundSlots() -> std::vector<RoadGroundSlot>&
+{
+    static std::vector<RoadGroundSlot> slots(roadBridgeCount());
+    return slots;
+}
+
+auto roadMeshFloor(const XiMesh* mesh, const float x, const float y, const float z) -> std::optional<float>
+{
+    if (mesh == nullptr)
+    {
+        return std::nullopt;
+    }
+    if (const auto hit = mesh->query(x, y, z))
+    {
+        return hit->y;
+    }
+    return std::nullopt;
+}
+
+auto ensureRoadGround(const int index) -> const RoadGroundVerdict*
+{
+    const auto* row = roadBridgeAt(index);
+    if (row == nullptr)
+    {
+        return nullptr;
+    }
+    auto& slots = roadGroundSlots();
+    if (static_cast<std::size_t>(index) >= slots.size())
+    {
+        return nullptr;
+    }
+    auto& slot = slots[static_cast<std::size_t>(index)];
+    if (slot.known)
+    {
+        return &slot.verdict;
+    }
+    auto* area = zoneutils::GetZone(static_cast<xi::ZoneId>(row->zone));
+    if (area == nullptr || area->xiMesh() == nullptr)
+    {
+        return nullptr;
+    }
+    const auto* mesh = area->xiMesh();
+    slot.verdict     = roadGroundCheck(row->from, row->to, [&](const float x, const float y, const float z) { return roadMeshFloor(mesh, x, y, z); });
+    slot.known       = true;
+    return &slot.verdict;
+}
+
+// Refuse once per process. The dry-run line is once per row per hour, from the cached verdict.
+void logRoadGround(const int index, const timer::time_point tick, const bool dry)
+{
+    const auto* row     = roadBridgeAt(index);
+    const auto* verdict = ensureRoadGround(index);
+    if (row == nullptr || verdict == nullptr || row->zoneName == nullptr || row->line == nullptr)
+    {
+        return;
+    }
+    auto& slot = roadGroundSlots()[static_cast<std::size_t>(index)];
+    if (!verdict->ok && !slot.refuseLogged)
+    {
+        slot.refuseLogged = true;
+        if (verdict->why == RoadGroundWhy::Step)
+        {
+            ShowInfoFmt("{}", roadBridgeRefusedStepLine(row->zoneName, row->line, verdict->failDy));
+        }
+        else
+        {
+            ShowInfoFmt("{}", roadBridgeRefusedFloorLine(row->zoneName, row->line, verdict->failX, verdict->failZ));
+        }
+    }
+    if (!dry)
+    {
+        return;
+    }
+    const auto now = tickMs(tick);
+    if (!roadGroundHourDue(slot.hour, slot.hourSet, now))
+    {
+        return;
+    }
+    slot.hourSet = true;
+    slot.hour    = roadGroundHour(now);
+    ShowInfoFmt("{}", roadBridgeDryLine(row->zoneName, row->line, verdict->haveFloor, verdict->minFloor, verdict->maxFloor, verdict->worstStep, verdict->ok));
+}
+
+void stepRoadGround(const timer::time_point tick)
+{
+    if (!farRoadBridgesOn())
+    {
+        return;
+    }
+    if (!zoneLocal(static_cast<xi::ZoneId>(kRoadBridgeMeriph)))
+    {
+        return;
+    }
+    const bool dry = farRoadBridgesDryRun();
+    for (std::size_t i = 0; i < roadBridgeCount(); ++i)
+    {
+        const auto* row = roadBridgeAt(static_cast<int>(i));
+        if (row == nullptr || !roadBridgeDryRun(row->zone, farViasOn()))
+        {
+            continue;
+        }
+        logRoadGround(static_cast<int>(i), tick, dry);
+    }
+}
+
+auto farViaLive(const uint16 zone) -> bool
+{
+    return farViaZoneOn(zone, farViasOn(), farViasRolanberryOn(), farViasJugnerOn(), farViasCarpentersOn());
+}
+
+void syncFarVias(Walk& walk, const uint32 lineIndex)
+{
+    if (walk.viasLine == lineIndex && walk.viasHop == walk.at)
+    {
+        return;
+    }
+    walk.vias       = {};
+    walk.viasLogged = -1;
+    walk.viasLine   = lineIndex;
+    walk.viasHop    = walk.at;
+}
+
+// One step of the latched cursor. The look below does not move it again.
+auto farViaAdvanceHere(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex) -> FarViaAdvance
+{
+    syncFarVias(walk, lineIndex);
+    if (PChar->loc.zone == nullptr || !farViaLive(static_cast<uint16>(PChar->getZone())))
+    {
+        return {};
+    }
+    const auto  zone = static_cast<uint16>(PChar->getZone());
+    const auto* row  = walk.vias.joined ? farViaRowOf(walk.vias, zone, hop.tag) : farViaChooseRow(zone, hop.tag, PChar->loc.p.x, PChar->loc.p.z);
+    if (row == nullptr)
+    {
+        return {};
+    }
+    return farViaAdvance(walk.vias, *row, PChar->loc.p.x, PChar->loc.p.z);
+}
+
+// The aim for the cursor this hop already latched. Switch off, no row, or not joined: the zone line.
+auto farViaLookHere(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex) -> FarViaChoice
+{
+    syncFarVias(walk, lineIndex);
+    FarViaChoice today;
+    today.x    = hop.origin.x;
+    today.y    = hop.origin.y;
+    today.z    = hop.origin.z;
+    today.seen = walk.vias.seen;
+    if (PChar->loc.zone == nullptr || !farViaLive(static_cast<uint16>(PChar->getZone())))
+    {
+        return today;
+    }
+    const auto* row = farViaRowOf(walk.vias, static_cast<uint16>(PChar->getZone()), hop.tag);
+    return farViaLook(row, walk.vias, hop.origin.x, hop.origin.y, hop.origin.z);
+}
+
+void logFarViaMove(CCharEntity* PChar, const Edge& hop, const FarViaAdvance& adv)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    const auto zone = zoneLabel(PChar->getZone());
+    if (adv.joined && adv.joinIndex >= 0 && adv.count > 0)
+    {
+        ShowInfoFmt("{}", farViaJoinLine(PChar->getName(), adv.joinIndex, adv.count));
+    }
+    if (adv.passed && adv.passIndex >= 0 && adv.count > 0)
+    {
+        if (adv.reached)
+        {
+            ShowInfoFmt("{}", farViaReachedLine(PChar->getName(), adv.passIndex, adv.count, zone, hop.tag));
+        }
+        else if (adv.byCross)
+        {
+            ShowInfoFmt("{}", farViaPassedLine(PChar->getName(), adv.passIndex, adv.count, zone, hop.tag));
+        }
+    }
+    if (adv.off && adv.why != nullptr)
+    {
+        ShowInfoFmt("{}", farViaOffLine(PChar->getName(), adv.why));
+    }
+}
+
+// Drops the route and the pending search. restart zeros the chain and the plan cap.
+// A skip keeps them, and the next bar is the link's end rather than the previous aim.
+void dropFarAim(Walk& walk, const bool restart)
+{
+    walk.farRoute.clear();
+    walk.farKind     = FarRoute::None;
+    walk.farLegOn    = false;
+    walk.farPlanAt   = {};
+    walk.farStarted  = false;
+    walk.farChainOn  = false;
+    walk.farPend     = {};
+    walk.farPlainOn  = false;
+    walk.farPlainVia = -1;
+    walk.vias.aim    = -1;
+    int   plans = walk.farPlans;
+    int   links = walk.farChain;
+    farHopDrop(plans, links, walk.farChainEnd, walk.farChainBarAt, restart);
+    if (!restart)
+    {
+        return;
+    }
+    walk.farPlans = static_cast<uint8>(plans);
+    walk.farChain = static_cast<uint8>(links);
+}
+
+void logFarViaAim(Walk& walk, CCharEntity* PChar, const Edge& hop, const FarViaChoice& choice)
+{
+    if (choice.index < 0 || walk.viasLogged == choice.index)
+    {
+        return;
+    }
+    walk.viasLogged = choice.index;
+    ShowInfoFmt("{}", farViaAimLine(PChar->getName(), choice.index, choice.count, zoneLabel(PChar->getZone()), hop.tag, choice.x, choice.y, choice.z));
+}
+
+void skipFarVia(Walk& walk, CCharEntity* PChar, const Edge& hop, const int index, const int count)
+{
+    const auto noted = farViaNotePlan(walk.vias, index, count, true, false);
+    if (noted.skip && noted.why != nullptr)
+    {
+        ShowInfoFmt("{}", farViaSkippedLine(PChar->getName(), index, count, zoneLabel(PChar->getZone()), hop.tag, noted.why));
+    }
+    if (noted.fallen && noted.offWhy != nullptr)
+    {
+        ShowInfoFmt("{}", farViaOffLine(PChar->getName(), noted.offWhy));
+    }
+    dropFarAim(walk, false);
+    if (PChar != nullptr)
+    {
+        leaveFarSlice(PChar->id);
+    }
+}
+
 // The forward search, then (partial) the search from the line back to the bot, then (both partial) one joining
-// their ends. Aimed at farAimPoint, else the origin. S415 R3: the searches already made are kept on the Walk
-// (farPend) while a later one waits on the budget, and the plan goes on from there after kFarRetry.
+// their ends. Aimed at farAimPoint, else the origin. A via row aims at the latched via. The chain and the plan
+// cap restart only when that via is passed. S415 R3: the searches already made are kept on the Walk (farPend) while a later
+// one waits on the budget, and the plan goes on from there after kFarRetry.
 auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick) -> FarPlan
 {
     auto* mesh = PChar->loc.zone != nullptr ? PChar->loc.zone->navMesh() : nullptr;
@@ -7797,7 +9421,15 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         ++gFarCacheMinute.hits; // one forward far search (and its aim / start snaps) saved
         return CacheTake::Hit;
     };
-    if (!pend.on && pend.firstPlan && takeCached(pend.rawKey, PChar->loc.p, pend.rawLooked) == CacheTake::Later)
+    // A via leg must not take a cached route to the zone line. The line's own plan still does.
+    FarViaChoice viaChoice;
+    const bool   pickingVia = !pend.on;
+    if (pickingVia)
+    {
+        viaChoice = farViaLookHere(walk, PChar, hop, lineIndex);
+    }
+    const bool viaLeg = pickingVia && viaChoice.aim == FarViaAim::Via;
+    if (!viaLeg && !pend.on && pend.firstPlan && takeCached(pend.rawKey, PChar->loc.p, pend.rawLooked) == CacheTake::Later)
     {
         return wait();
     }
@@ -7822,36 +9454,70 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
         // S415 R11: also the snapped start's cell, when it is another cell than the bot's own (an on-mesh walker
         // there stored its route under it).
         if (const auto snapKey = pathshare::farCellKey(lineIndex, from.x, from.y, from.z);
-            pend.firstPlan && snapKey != pend.rawKey && takeCached(snapKey, from, pend.snapLooked) == CacheTake::Later)
+            !viaLeg && pend.firstPlan && snapKey != pend.rawKey && takeCached(snapKey, from, pend.snapLooked) == CacheTake::Later)
         {
             return wait();
         }
         if (!pend.on)
         {
-            position_t aim  = hop.origin;
-            const auto snap = farAimPoint(PChar->loc.zone, hop.origin);
-            if (snap.take == MeshTake::Later)
+            if (viaLeg)
             {
-                return wait();
+                position_t aim = hop.origin;
+                aim.x          = viaChoice.x;
+                aim.y          = viaChoice.y;
+                aim.z          = viaChoice.z;
+                const auto snap = farAimPoint(PChar->loc.zone, aim);
+                if (snap.take == MeshTake::Later)
+                {
+                    return wait();
+                }
+                // The table point has to be the poly we search. A snap onto some other poly is no path.
+                const bool onMesh = snap.take == MeshTake::Point && distance(snap.point, aim, true) <= kFarViaOnMesh;
+                if (!onMesh)
+                {
+                    logFarViaAim(walk, PChar, hop, viaChoice);
+                    skipFarVia(walk, PChar, hop, viaChoice.index, viaChoice.count);
+                    return FarPlan::Done;
+                }
+                logFarViaAim(walk, PChar, hop, viaChoice);
+                pend.on       = true;
+                pend.since    = tick;
+                pend.aim      = snap.point;
+                pend.from     = from;
+                pend.via      = true;
+                pend.viaIndex = viaChoice.index;
+                pend.viaSteer = true;
             }
-            if (snap.take == MeshTake::Point)
+            else
             {
-                aim = snap.point;
+                position_t aim  = hop.origin;
+                const auto snap = farAimPoint(PChar->loc.zone, hop.origin);
+                if (snap.take == MeshTake::Later)
+                {
+                    return wait();
+                }
+                if (snap.take == MeshTake::Point)
+                {
+                    aim = snap.point;
+                }
+                // The first plan searches: one miss (or refusal) for the plan, whatever the waits before this point.
+                if (pend.firstPlan)
+                {
+                    ++(pend.refusedOne ? gFarCacheMinute.refused : gFarCacheMinute.misses);
+                }
+                pend.on       = true;
+                pend.since    = tick;
+                pend.aim      = aim;
+                pend.from     = from;
+                pend.via      = false;
+                pend.viaIndex = -1;
+                pend.viaSteer = pickingVia && viaChoice.steering;
             }
-            // The first plan searches: one miss (or refusal) for the plan, whatever the waits before this point.
-            if (pend.firstPlan)
-            {
-                ++(pend.refusedOne ? gFarCacheMinute.refused : gFarCacheMinute.misses);
-            }
-            pend.on    = true;
-            pend.since = tick;
-            pend.aim   = aim;
-            pend.from  = from;
         }
     }
     if (!pend.fwdDone)
     {
-        const auto fwdTry = farPath(mesh, pend.from, pend.aim, pend.fwd, pend.fwdPartial, id, tick, false);
+        const auto fwdTry = farPath(mesh, pend.from, pend.aim, pend.fwd, pend.fwdPartial, id, tick, false, true);
         if (fwdTry == FarPath::Later)
         {
             return queued();
@@ -7886,7 +9552,10 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
             midOk = midTry == FarPath::Ok;
         }
     }
-    const bool samePlace = walk.farLine == lineIndex && walk.farHop == walk.at;
+    const auto viaKind = farRouteKind(pend.fwdOk, pend.fwdPartial, pend.revOk, pend.revPartial, midOk, midPartial);
+    // The chain and the plan cap stay for the hop. A forward pass already zeroed them. A skip does not.
+    const bool sameHop   = walk.farLine == lineIndex && walk.farHop == walk.at;
+    const bool samePlace = sameHop;
     // S415 R4: the chain state of the plan this one replaces (same line and hop only).
     const bool  wasLink    = samePlace && walk.farPlanAt != timer::time_point{} && walk.farKind == FarRoute::Partial && walk.farChainOn;
     const bool  linkEnded  = wasLink && !walk.farRoute.empty() && distance(PChar->loc.p, walk.farRoute.back(), true) <= kFarChainEndAt;
@@ -7899,7 +9568,7 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     walk.farPlanAt  = tick;
     walk.farNext    = 0;
     walk.farLegOn   = false;
-    walk.farKind    = farRouteKind(pend.fwdOk, pend.fwdPartial, pend.revOk, pend.revPartial, midOk, midPartial);
+    walk.farKind    = viaKind;
     walk.farRoute   = farRoutePoints(walk.farKind, pend.fwd, mid, pend.rev, pend.aim);
     // The plan's start is route point 0, so the first stretch (start -> first corner) is a real segment to resume on.
     // A plan that waited on the budget finishes after the bot has moved on: then resume on the nearest segment
@@ -7912,6 +9581,9 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
     walk.farStarted = !pend.cached && distance(PChar->loc.p, pend.from, true) > 3.0f;
     walk.farChain   = static_cast<uint8>(links);
     walk.farChainOn = false;
+    const auto* viaRow   = farViaRowOf(walk.vias, static_cast<uint16>(PChar->getZone()), hop.tag);
+    const int   viaCount = viaRow != nullptr ? viaRow->count : 0;
+    const auto  where    = farViaRouteWhere(pend.via, pend.viaIndex, viaCount, hop.tag);
     if (walk.farKind == FarRoute::Partial && !walk.farRoute.empty())
     {
         const float endFlat = distance(walk.farRoute.back(), pend.aim, true);
@@ -7921,13 +9593,13 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
             walk.farChain      = static_cast<uint8>(links + 1);
             walk.farChainEnd   = endFlat;
             walk.farChainBarAt = bar;
-            ShowInfoFmt("bots: {} far route to zone line {} ({}): partial link {} ends flat {:.1f} (bar {:.1f}) from {:.1f},{:.1f},{:.1f}", PChar->getName(), hop.tag,
+            ShowInfoFmt("bots: {} far route to {} ({}): partial link {} ends flat {:.1f} (bar {:.1f}) from {:.1f},{:.1f},{:.1f}", PChar->getName(), where,
                         walk.tripWhat, walk.farChain, endFlat, bar, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
         }
         else
         {
-            ShowInfoFmt("bots: {} far route to zone line {} ({}): partial final after {} links (ends flat {:.1f}, bar {:.1f}) at {:.1f},{:.1f},{:.1f}", PChar->getName(),
-                        hop.tag, walk.tripWhat, links, endFlat, bar, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+            ShowInfoFmt("bots: {} far route to {} ({}): partial final after {} links (ends flat {:.1f}, bar {:.1f}) at {:.1f},{:.1f},{:.1f}", PChar->getName(),
+                        where, walk.tripWhat, links, endFlat, bar, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
             // FAR_PROBE: the plan above is unchanged. One extra line per zone, line and rounded end per hour.
             if (farProbeRuns(farProbeOn()))
             {
@@ -7935,24 +9607,541 @@ auto planFarRoute(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 
             }
         }
     }
+    bool discardVia = false;
+    if (pend.via && pend.viaIndex == walk.vias.cursor)
+    {
+        const bool none         = walk.farKind == FarRoute::None;
+        const bool partialFinal = walk.farKind == FarRoute::Partial && !walk.farChainOn;
+        const auto noted        = farViaNotePlan(walk.vias, pend.viaIndex, viaCount, none, partialFinal);
+        if (noted.skip && noted.why != nullptr)
+        {
+            ShowInfoFmt("{}", farViaSkippedLine(PChar->getName(), pend.viaIndex, viaCount, zoneLabel(PChar->getZone()), hop.tag, noted.why));
+        }
+        if (noted.fallen && noted.offWhy != nullptr)
+        {
+            ShowInfoFmt("{}", farViaOffLine(PChar->getName(), noted.offWhy));
+        }
+        if (noted.again || noted.skip)
+        {
+            discardVia = true;
+        }
+        else
+        {
+            walk.vias.aim = pend.viaIndex;
+        }
+    }
+    else if (pend.via)
+    {
+        discardVia = true;
+    }
+    if (!discardVia && !pend.via && walk.farKind == FarRoute::Partial && !walk.farChainOn && viaRow != nullptr &&
+        farViaLive(viaRow->zone))
+    {
+        // The bot has moved since the first pick, so another road of the same line may be nearer.
+        const auto* lateRow = farViaChooseRow(viaRow->zone, hop.tag, PChar->loc.p.x, PChar->loc.p.z);
+        const auto  late    = farViaLateJoin(walk.vias, lateRow != nullptr ? *lateRow : *viaRow, PChar->loc.p.x, PChar->loc.p.z);
+        if (late.joined || late.off)
+        {
+            logFarViaMove(PChar, hop, late);
+            // The line plan's chain and plan count do not carry onto the via.
+            dropFarAim(walk, true);
+            leaveFarSlice(id);
+            return FarPlan::Done;
+        }
+    }
+    if (discardVia)
+    {
+        dropFarAim(walk, false);
+        leaveFarSlice(id);
+        return FarPlan::Done;
+    }
     // S415 R10: a searched Full route is kept for later walkers on this line from the same start cell.
-    // S415 R11: under the bot's own cell at the plan's start (R10 used the snapped start, which the lookup never saw).
-    if (walk.farKind == FarRoute::Full && !pend.cached && !pend.fwd.empty())
+    // A via route is not that line. S415 R11: under the bot's own cell at the plan's start.
+    if (walk.farKind == FarRoute::Full && !pend.cached && !pend.fwd.empty() && !pend.via)
     {
         if (gFarCache.store(pend.rawKey, FarCached{ pend.from, pend.aim, pend.fwd }, tickMs(tick)))
         {
             ++gFarCacheMinute.stores;
         }
     }
+    // FAR_ROAD_BRIDGES. A partial final within 40 yalms and 3 y of a known gap. The ground check can refuse it.
+    // Dry-run logs the samples and does not walk. The partial-final line and FAR_PROBE above are unchanged.
+    if (walk.farKind == FarRoute::Partial && !walk.farChainOn && !walk.farRoute.empty() && !walk.bridge.on && !walk.bridge.failed &&
+        !walk.bridge.done && farRoadBridgesOn() && !pend.viaSteer)
+    {
+        const auto& end  = walk.farRoute.back();
+        const auto  pick = roadBridgePick(static_cast<uint16>(PChar->getZone()), hop.tag, end.x, end.y, end.z, true);
+        if (pick.way != RoadBridgeWay::None && pick.row != nullptr)
+        {
+            const auto* ground = ensureRoadGround(pick.index);
+            if (ground != nullptr)
+            {
+                const bool dry = farRoadBridgesDryRun();
+                logRoadGround(pick.index, tick, dry);
+                if (roadBridgePlan(pick, ground->ok, dry) == RoadArm::Walk)
+                {
+                    RoadVec mouth = pick.row->from;
+                    RoadVec land  = pick.row->to;
+                    if (pick.way == RoadBridgeWay::Reverse)
+                    {
+                        mouth = pick.row->to;
+                        land  = pick.row->from;
+                    }
+                    walk.bridge.on            = true;
+                    walk.bridge.rev           = pick.way == RoadBridgeWay::Reverse;
+                    walk.bridge.phase         = RoadBridgePhase::Mouth;
+                    walk.bridge.index         = pick.index;
+                    walk.bridge.zone          = static_cast<uint16>(PChar->getZone());
+                    walk.bridge.hop           = walk.at;
+                    walk.bridge.line          = lineIndex;
+                    walk.bridge.mouth         = roadPos(mouth);
+                    walk.bridge.land          = roadPos(land);
+                    walk.bridge.at            = {};
+                    walk.bridge.noted         = false;
+                    walk.bridge.approach      = false;
+                    walk.bridge.pts.clear();
+                    walk.bridge.next          = 0;
+                    walk.bridge.legOn         = false;
+                    walk.bridge.startedMs     = 0;
+                    walk.bridge.accountedMs   = 0;
+                    walk.bridge.pausedMs      = 0;
+                    walk.bridge.retreatLogged = false;
+                    walk.progressOn           = true;
+                    walk.progressHop          = walk.at;
+                    walk.progressPlan         = walk.stallLeg;
+                    walk.progressAt           = tick;
+                    walk.progressCheck        = tick;
+                    walk.progressPos          = PChar->loc.p;
+                    walk.progressHasPrev      = false;
+                    walk.progressDist         = distance(PChar->loc.p, hop.origin, true);
+                }
+            }
+        }
+    }
     pend            = {};
     // One line per bot, line and kind. A full forward route is the normal case and stays quiet.
     if (walk.farKind != FarRoute::Full && routeNoted(PChar->id, 'f', lineIndex * 8u + static_cast<uint32>(walk.farKind)))
     {
-        ShowInfoFmt("bots: {} far route to zone line {} ({}): {} ({} points) from {:.1f},{:.1f},{:.1f} flat {:.1f}", PChar->getName(), hop.tag, walk.tripWhat,
+        ShowInfoFmt("bots: {} far route to {} ({}): {} ({} points) from {:.1f},{:.1f},{:.1f} flat {:.1f}", PChar->getName(), where, walk.tripWhat,
                     farRouteLabel(walk.farKind), walk.farRoute.size(), PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z, distance(PChar->loc.p, hop.origin, true));
     }
     return FarPlan::Done;
 }
+
+// Drops the crossing in progress. failed and done stay, so a failed hop does not try again.
+void dropBridgeRun(Walk::RoadCross& bridge)
+{
+    bridge.on            = false;
+    bridge.noted         = false;
+    bridge.approach      = false;
+    bridge.phase         = RoadBridgePhase::Mouth;
+    bridge.at            = {};
+    bridge.pts.clear();
+    bridge.next          = 0;
+    bridge.legOn         = false;
+    bridge.startedMs     = 0;
+    bridge.accountedMs   = 0;
+    bridge.pausedMs      = 0;
+    bridge.retreatLogged = false;
+}
+
+auto bridgeLineTag(const Walk::RoadCross& bridge) -> const char*
+{
+    const auto* row = roadBridgeAt(bridge.index);
+    if (row == nullptr)
+    {
+        return "";
+    }
+    if (bridge.rev && row->back != nullptr)
+    {
+        return row->back;
+    }
+    if (row->line != nullptr)
+    {
+        return row->line;
+    }
+    return "";
+}
+
+// Fights, and a gap where routeToZone was not driven, do not spend the 60 s.
+auto foldBridgeClock(Walk& walk, const timer::time_point tick, const bool pause) -> std::int64_t
+{
+    if (!walk.bridge.on || walk.bridge.startedMs <= 0)
+    {
+        return 0;
+    }
+    RoadClock clock;
+    clock.startedMs   = walk.bridge.startedMs;
+    clock.accountedMs = walk.bridge.accountedMs;
+    clock.pausedMs    = walk.bridge.pausedMs;
+    const auto elapsed      = roadBridgeFoldClock(clock, tickMs(tick), pause);
+    walk.bridge.accountedMs = clock.accountedMs;
+    walk.bridge.pausedMs    = clock.pausedMs;
+    return elapsed;
+}
+
+// roadBridgeAfterCross: the chain and the plan go, and this tick plans again from the landing.
+void applyBridgeCross(Walk& walk, CCharEntity* PChar, const Edge& hop, const timer::time_point tick)
+{
+    const auto after = roadBridgeAfterCross();
+    if (after.clearFarChain)
+    {
+        walk.farChain   = 0;
+        walk.farChainOn = false;
+    }
+    if (after.clearFarChainBar)
+    {
+        walk.farChainBarAt = 0.0f;
+    }
+    if (after.clearFarChainEnd)
+    {
+        walk.farChainEnd = 0.0f;
+    }
+    if (after.clearFarHop)
+    {
+        walk.farHop = static_cast<std::size_t>(-1);
+    }
+    if (after.clearFarPlan)
+    {
+        walk.farRoute.clear();
+        walk.farKind    = FarRoute::None;
+        walk.farPlanAt  = {};
+        walk.farPlans   = 0;
+        walk.farPlainOn  = false;
+        walk.farPlainVia = -1;
+        walk.farRetryAt  = {};
+        walk.farStarted = false;
+        walk.farPend    = {};
+        walk.farLegOn   = false;
+        walk.farNext    = 0;
+    }
+    if (after.resetProgress)
+    {
+        walk.progressOn      = true;
+        walk.progressHop     = walk.at;
+        walk.progressPlan    = walk.stallLeg;
+        walk.progressAt      = tick;
+        walk.progressCheck   = tick;
+        walk.progressPos     = PChar->loc.p;
+        walk.progressHasPrev = false;
+        walk.progressDist    = distance(PChar->loc.p, hop.origin, true);
+    }
+}
+
+void resetBridgeProgress(Walk& walk, CCharEntity* PChar, const Edge& hop, const timer::time_point tick)
+{
+    walk.progressOn      = true;
+    walk.progressHop     = walk.at;
+    walk.progressPlan    = walk.stallLeg;
+    walk.progressAt      = tick;
+    walk.progressCheck   = tick;
+    walk.progressPos     = PChar->loc.p;
+    walk.progressHasPrev = false;
+    walk.progressDist    = distance(PChar->loc.p, hop.origin, true);
+}
+
+// The cached floors, mouth to land. False when the mesh has no samples: the bot is still on the mouth.
+auto beginBridgeCross(Walk& walk, CCharEntity* PChar, const Edge& hop, const timer::time_point tick) -> bool
+{
+    auto&       bridge = walk.bridge;
+    const auto* ground = ensureRoadGround(bridge.index);
+    bridge.pts.clear();
+    if (ground != nullptr)
+    {
+        bridge.pts.reserve(ground->floors.size());
+        for (const auto& pt : ground->floors)
+        {
+            bridge.pts.push_back(roadPos(pt));
+        }
+    }
+    bridge.next  = 0;
+    bridge.legOn = false;
+    if (bridge.pts.empty())
+    {
+        const char* tag = bridgeLineTag(bridge);
+        ShowInfoFmt("{}", roadBridgeFailedLine(PChar->getName(), zoneLabel(PChar->getZone()), tag));
+        bridge.failed = true;
+        dropBridgeRun(bridge);
+        walk.farLegOn = false;
+        return false;
+    }
+    bridge.noted       = true;
+    bridge.startedMs   = tickMs(tick);
+    bridge.accountedMs = bridge.startedMs;
+    bridge.pausedMs    = 0;
+    resetBridgeProgress(walk, PChar, hop, tick);
+    const char* tag = bridgeLineTag(bridge);
+    ShowInfoFmt("{}", roadBridgeTakesLine(PChar->getName(), zoneLabel(PChar->getZone()), tag));
+    return true;
+}
+
+// The samples already checked, from here to the nearer end. The path in hand is the crossing, so it is cleared.
+void beginBridgeRetreat(Walk& walk, CCharEntity* PChar)
+{
+    auto&                bridge = walk.bridge;
+    std::vector<RoadVec> samples;
+    samples.reserve(bridge.pts.size());
+    for (const auto& pt : bridge.pts)
+    {
+        samples.push_back(roadVecOf(pt));
+    }
+    if (samples.empty())
+    {
+        const auto* ground = ensureRoadGround(bridge.index);
+        if (ground != nullptr)
+        {
+            samples = ground->floors;
+        }
+    }
+    const auto back = roadBridgeRetreatPts(samples, roadVecOf(PChar->loc.p));
+    bridge.pts.clear();
+    bridge.pts.reserve(back.size());
+    for (const auto& pt : back)
+    {
+        bridge.pts.push_back(roadPos(pt));
+    }
+    bridge.next  = 0;
+    bridge.legOn = false;
+    if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+    {
+        PChar->PAI->PathFind->Clear();
+    }
+    if (!bridge.retreatLogged)
+    {
+        bridge.retreatLogged = true;
+        const char* tag = bridgeLineTag(bridge);
+        ShowInfoFmt("{}", roadBridgeFailedLine(PChar->getName(), zoneLabel(PChar->getZone()), tag));
+    }
+}
+
+// Follow the samples. next stays on the first point not yet reached, including after the path is cleared.
+auto followBridgePts(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    auto& bridge = walk.bridge;
+    auto& path   = *PChar->PAI->PathFind;
+    std::vector<RoadVec> pts;
+    pts.reserve(bridge.pts.size());
+    for (const auto& pt : bridge.pts)
+    {
+        pts.push_back(roadVecOf(pt));
+    }
+    bridge.next = roadBridgeNextAfterClear(pts, bridge.next, pts.size(), roadVecOf(PChar->loc.p));
+    if (bridge.legOn && path.IsFollowingPath() && distance(path.GetDestination(), bridge.leg) < 1.0f)
+    {
+        followStep(PChar, tick);
+        return true;
+    }
+    if (bridge.next >= bridge.pts.size())
+    {
+        return false;
+    }
+    const auto               begin = bridge.next;
+    std::vector<pathpoint_t> leg;
+    for (auto i = begin; i < bridge.pts.size() && leg.size() < kFarLeg; ++i)
+    {
+        leg.push_back(pathpoint_t{ bridge.pts[i], {}, false });
+    }
+    if (leg.empty())
+    {
+        return false;
+    }
+    bridge.leg   = leg.back().position;
+    bridge.legOn = true;
+    path.PathThrough(std::move(leg), PATHFLAG_RUN);
+    followStep(PChar, tick);
+    return true;
+}
+
+// The partial final is not a chain link, so the normal resume refuses it. The bridge still walks it to the mouth.
+auto followBridgeRoute(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (walk.farRoute.empty() || distance(PChar->loc.p, walk.farRoute.back(), true) <= 2.0f)
+    {
+        return false;
+    }
+    auto& path = *PChar->PAI->PathFind;
+    if (walk.farLegOn && path.IsFollowingPath() && distance(path.GetDestination(), walk.farLeg) < 1.0f)
+    {
+        followStep(PChar, tick);
+        return true;
+    }
+    const auto at = farRouteResume(walk.farRoute, walk.farNext, PChar->loc.p, kFarResume, kFarResumeDy, !walk.farStarted);
+    if (at < 0)
+    {
+        return false;
+    }
+    std::vector<pathpoint_t> leg;
+    for (auto i = static_cast<std::size_t>(at); i < walk.farRoute.size() && leg.size() < kFarLeg; ++i)
+    {
+        leg.push_back(pathpoint_t{ walk.farRoute[i], {}, false });
+    }
+    if (leg.empty())
+    {
+        return false;
+    }
+    walk.farNext    = static_cast<std::size_t>(at);
+    walk.farLeg     = leg.back().position;
+    walk.farLegOn   = true;
+    walk.farStarted = true;
+    path.PathThrough(std::move(leg), PATHFLAG_RUN);
+    followStep(PChar, tick);
+    return true;
+}
+
+enum class BridgeTick : uint8
+{
+    Walking = 0,
+    Crossed,
+    Old, // the switch is off, the route was lost, or the walk back has reached the mesh
+};
+
+// To the mouth on the navmesh, then the sampled floors. A stop walks back along those floors.
+auto stepRoadBridge(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 lineIndex, const timer::time_point tick) -> BridgeTick
+{
+    auto&       bridge  = walk.bridge;
+    const auto* row     = roadBridgeAt(bridge.index);
+    const bool  engaged = PChar->PAI != nullptr && PChar->PAI->IsEngaged();
+    const auto  elapsed = foldBridgeClock(walk, tick, engaged);
+    const auto  pos     = roadVecOf(PChar->loc.p);
+    const auto  mouth   = roadVecOf(bridge.mouth);
+    const auto  land    = roadVecOf(bridge.land);
+    const auto  was     = bridge.phase;
+
+    RoadBridgeView view;
+    view.phase      = bridge.phase;
+    view.engaged    = engaged;
+    view.bridgesOn  = farRoadBridgesOn();
+    view.dryRun     = farRoadBridgesDryRun();
+    view.zoneOk     = row != nullptr && bridge.zone == static_cast<uint16>(PChar->getZone()) && row->zone == bridge.zone;
+    view.hopOk      = bridge.hop == walk.at;
+    view.lineOk     = bridge.line == lineIndex;
+    view.routeLeft  = !bridge.approach && !walk.farRoute.empty() && distance(PChar->loc.p, walk.farRoute.back(), true) > 2.0f;
+    view.offLine    = roadBridgeOffLine(mouth, land, pos);
+    view.elapsedMs  = elapsed;
+    view.atMouth    = roadBridgeArrived(pos, mouth);
+    view.atLand     = roadBridgeArrived(pos, land);
+    if (bridge.phase == RoadBridgePhase::Retreat && !bridge.pts.empty())
+    {
+        view.atRetreatEnd = roadBridgeArrived(pos, roadVecOf(bridge.pts.back()));
+    }
+    const auto decided = roadBridgeTick(view);
+    auto&      path    = *PChar->PAI->PathFind;
+
+    const auto dropOld = [&](const bool failed)
+    {
+        if (failed)
+        {
+            bridge.failed = true;
+        }
+        path.Clear();
+        dropBridgeRun(bridge);
+        walk.farLegOn = false;
+    };
+    const auto tooFar = [&]() -> bool
+    {
+        return distance(PChar->loc.p, bridge.mouth, true) > kRoadBridgeNear + 2.0f;
+    };
+
+    if (decided.act == RoadBridgeAct::Drop)
+    {
+        dropOld(!view.zoneOk || roadBridgeInGap(was));
+        return BridgeTick::Old;
+    }
+    if (decided.act == RoadBridgeAct::FollowRoute)
+    {
+        if (followBridgeRoute(walk, PChar, tick))
+        {
+            return BridgeTick::Walking;
+        }
+        bridge.approach = true;
+        if (tooFar())
+        {
+            dropOld(false);
+            return BridgeTick::Old;
+        }
+        moveToward(PChar, bridge.mouth, kRoadBridgeAt, tick);
+        return BridgeTick::Walking;
+    }
+    if (decided.act == RoadBridgeAct::PathMouth)
+    {
+        bridge.approach = true;
+        bridge.phase    = RoadBridgePhase::Mouth;
+        if (tooFar())
+        {
+            dropOld(false);
+            return BridgeTick::Old;
+        }
+        moveToward(PChar, bridge.mouth, kRoadBridgeAt, tick);
+        return BridgeTick::Walking;
+    }
+    if (decided.act == RoadBridgeAct::Fight)
+    {
+        bridge.phase = decided.phase;
+        if (bridge.legOn)
+        {
+            path.Clear();
+            bridge.legOn = false;
+        }
+        return BridgeTick::Walking;
+    }
+    if (decided.act == RoadBridgeAct::Hold)
+    {
+        if (was != RoadBridgePhase::Retreat)
+        {
+            beginBridgeRetreat(walk, PChar);
+        }
+        bridge.phase = RoadBridgePhase::Retreat;
+        if (bridge.legOn)
+        {
+            path.Clear();
+            bridge.legOn = false;
+        }
+        return BridgeTick::Walking;
+    }
+    if (decided.act == RoadBridgeAct::Cross)
+    {
+        bridge.phase = RoadBridgePhase::Crossing;
+        if (!bridge.noted && !beginBridgeCross(walk, PChar, hop, tick))
+        {
+            return BridgeTick::Old;
+        }
+        followBridgePts(walk, PChar, tick);
+        return BridgeTick::Walking;
+    }
+    if (decided.act == RoadBridgeAct::WalkBack)
+    {
+        if (was != RoadBridgePhase::Retreat)
+        {
+            beginBridgeRetreat(walk, PChar);
+        }
+        bridge.phase = RoadBridgePhase::Retreat;
+        followBridgePts(walk, PChar, tick);
+        return BridgeTick::Walking;
+    }
+    if (decided.act == RoadBridgeAct::Crossed)
+    {
+        const auto  seconds = elapsed / 1000;
+        const char* tag     = bridgeLineTag(bridge);
+        ShowInfoFmt("{}", roadBridgeCrossedLine(PChar->getName(), zoneLabel(PChar->getZone()), tag, seconds));
+        bridge.done = true;
+        path.Clear();
+        dropBridgeRun(bridge);
+        walk.farLegOn = false;
+        applyBridgeCross(walk, PChar, hop, tick);
+        return BridgeTick::Crossed;
+    }
+    if (decided.act == RoadBridgeAct::BackOnMesh)
+    {
+        bridge.failed = true;
+        path.Clear();
+        dropBridgeRun(bridge);
+        walk.farLegOn = false;
+        resetBridgeProgress(walk, PChar, hop, tick);
+        return BridgeTick::Old;
+    }
+    return BridgeTick::Walking;
+}
+
 
 // Walk the planned route in legs of up to kFarLeg points (PathThrough). A fresh route starts at its first point
 // (findPath drops the start, so that point can be far off); a fight, a pause or the end of a leg picks up on the
@@ -7967,10 +10156,45 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
     {
         return;
     }
-    auto&      path    = *PChar->PAI->PathFind;
+    auto& path = *PChar->PAI->PathFind;
+    // A bridge owns this tick. Crossed clears the chain first, so the plan below is the new one.
+    if (walk.bridge.on)
+    {
+        const auto stepped = stepRoadBridge(walk, PChar, hop, lineIndex, tick);
+        if (stepped == BridgeTick::Walking)
+        {
+            return;
+        }
+    }
+    // A forward pass starts a fresh plan. Any other aim change drops a queued plan and keeps the cap.
+    const auto moved = farViaAdvanceHere(walk, PChar, hop, lineIndex);
+    logFarViaMove(PChar, hop, moved);
+    if (moved.restart || moved.off)
+    {
+        dropFarAim(walk, moved.restart);
+        leaveFarSlice(PChar->id);
+    }
+    auto       viaChoice   = farViaLookHere(walk, PChar, hop, lineIndex);
+    const bool choiceVia   = viaChoice.aim == FarViaAim::Via;
+    int        choiceIndex = -1;
+    if (choiceVia)
+    {
+        choiceIndex = viaChoice.index;
+    }
+    const bool inFlight    = walk.farPend.on || walk.farPend.begun || gFarSlice.holds(PChar->id);
+    if (farViaDropPending(inFlight, walk.farPend.via, walk.farPend.viaIndex, choiceVia, choiceIndex))
+    {
+        const bool staleRoute = walk.vias.aim >= 0 && (!choiceVia || walk.vias.aim != choiceIndex);
+        walk.farPend          = {};
+        leaveFarSlice(PChar->id);
+        if (staleRoute)
+        {
+            dropFarAim(walk, false);
+        }
+    }
     const bool here    = walk.farLine == lineIndex && walk.farHop == walk.at;
     const bool planned = here && walk.farPlanAt != timer::time_point{};
-    if (planned && walk.farLegOn && path.IsFollowingPath() && distance(path.GetDestination(), walk.farLeg) < 1.0f)
+    if (planned && !walk.bridge.on && walk.farLegOn && path.IsFollowingPath() && distance(path.GetDestination(), walk.farLeg) < 1.0f)
     {
         followStep(PChar, tick);
         return;
@@ -8011,32 +10235,94 @@ void farLineWalk(Walk& walk, CCharEntity* PChar, const Edge& hop, const uint32 l
     }
     const bool pending = walk.farPend.on && walk.farPend.line == lineIndex && walk.farPend.hop == walk.at;
     const bool due     = !planned || tick - walk.farPlanAt >= kFarReplan || linkEnd();
-    if (tick >= walk.farRetryAt && (pending || farPlanAgain(planned, walk.farKind, walk.farChainOn, here ? walk.farPlans : 0, kFarMaxPlans, due)))
+    if (!walk.bridge.on && tick >= walk.farRetryAt && (pending || farPlanAgain(planned, walk.farKind, walk.farChainOn, here ? walk.farPlans : 0, kFarMaxPlans, due)))
     {
-        if (planFarRoute(walk, PChar, hop, lineIndex, tick) == FarPlan::Done && resume())
+        if (planFarRoute(walk, PChar, hop, lineIndex, tick) == FarPlan::Done)
         {
-            return;
+            // The plan just armed a bridge. Walk it this tick instead of the old move toward the line.
+            if (walk.bridge.on && stepRoadBridge(walk, PChar, hop, lineIndex, tick) == BridgeTick::Walking)
+            {
+                return;
+            }
+            if (resume())
+            {
+                return;
+            }
         }
     }
     walk.farLegOn = false;
     // S415 R5: the plain walk follows the path its last query gave to that path's end. moveToward re-asked the far
     // search every second (its destination, a partial end, is never within reach of the line), on top of the plans.
-    if (walk.farPlainOn && path.IsFollowingPath() && distance(path.GetDestination(), walk.farPlainDest) < 1.0f)
+    // A path queried for a different aim (the zone line, or the previous via) is not that path.
+    viaChoice          = farViaLookHere(walk, PChar, hop, lineIndex);
+    const int plainVia = viaChoice.aim == FarViaAim::Via ? viaChoice.index : -1;
+    if (walk.farPlainOn && walk.farPlainVia == plainVia && path.IsFollowingPath() && distance(path.GetDestination(), walk.farPlainDest) < 1.0f)
     {
         followStep(PChar, tick);
         return;
     }
     walk.farPlainOn = false;
-    if (moveToward(PChar, hop.origin, kLineRange, tick).queried && path.IsFollowingPath())
+    position_t toward = hop.origin;
+    auto       within = kLineRange;
+    if (viaChoice.aim == FarViaAim::Via)
+    {
+        toward.x = viaChoice.x;
+        toward.y = viaChoice.y;
+        toward.z = viaChoice.z;
+        within   = kFarViaPass;
+    }
+    if (moveToward(PChar, toward, within, tick).queried && path.IsFollowingPath())
     {
         walk.farPlainOn   = true;
+        walk.farPlainVia  = plainVia;
         walk.farPlainDest = path.GetDestination();
     }
 }
 
-// FAR_PROBE. Once an hour, on the Meriphataud map only: the fixed paths in bot_stall.h, one findPath a tick,
-// through farPath (the far slice and the far budget). Called after the tick's walks have asked, so a probe
-// does not take a walk's turn. The switch off returns before any of that.
+auto farProbeZoneLocal(const int index) -> bool
+{
+    if (index < 0 || static_cast<std::size_t>(index) >= farProbeZoneCount())
+    {
+        return false;
+    }
+    return zoneLocal(static_cast<xi::ZoneId>(kFarProbeSets[static_cast<std::size_t>(index)].zone));
+}
+
+auto farProbeNextLocal(const int from) -> int
+{
+    if (from < 0)
+    {
+        return -1;
+    }
+    for (int i = from; static_cast<std::size_t>(i) < farProbeZoneCount(); ++i)
+    {
+        if (farProbeZoneLocal(i))
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void farProbeBeginSet(const int index)
+{
+    gFarProbe.set    = index;
+    gFarProbe.step   = 0;
+    gFarProbe.aimSet = false;
+    gFarProbe.aimOk  = false;
+}
+
+void farProbeEndHour(const int64 nowMs)
+{
+    gFarProbe.active = false;
+    gFarSlice.leave(kFarProbeSliceId, nowMs);
+}
+
+// FAR_PROBE. Once an hour, one findPath a tick, for each probe row whose zone this map runs.
+// Through farPath (the far slice and the far budget). Called after the tick's walks have asked, so a probe
+// does not take a walk's turn. The switch off returns before any of that. A zone with no mesh is logged
+// once per row per hour and skipped. Those notes survive the restart when no local row had a mesh, so two
+// empty zones do not alternate the line. If none of the local rows have a mesh, the hour is not consumed.
 void stepFarProbe(const timer::time_point tick)
 {
     if (!farProbeRuns(farProbeOn()))
@@ -8052,49 +10338,40 @@ void stepFarProbe(const timer::time_point tick)
     {
         return;
     }
-    if (!zoneLocal(static_cast<xi::ZoneId>(kFarProbeMeriph)))
+    const auto nowMs = tickMs(tick);
+    if (farProbeNextLocal(0) < 0)
     {
         if (gFarProbe.active)
         {
-            gFarProbe.active = false;
-            gFarSlice.leave(kFarProbeSliceId, tickMs(tick));
+            farProbeEndHour(nowMs);
         }
         return;
     }
-    const auto* set = farProbeForZone(kFarProbeMeriph);
-    if (set == nullptr)
-    {
-        return;
-    }
-    const auto nowMs = tickMs(tick);
     if (!gFarProbe.active)
     {
         if (gFarProbe.hourSet && !farProbeHourDue(gFarProbe.hour, true, nowMs))
         {
             return;
         }
-        auto* area = zoneutils::GetZone(static_cast<xi::ZoneId>(kFarProbeMeriph));
-        if (area == nullptr || area->navMesh() == nullptr)
-        {
-            const auto hour = farProbeHour(nowMs);
-            if (!gFarProbe.meshNoted || gFarProbe.meshHour != hour)
-            {
-                gFarProbe.meshNoted = true;
-                gFarProbe.meshHour  = hour;
-                gFarProbe.touched   = true;
-                ShowInfoFmt("{}", farProbeNoMeshLine(set->zoneName));
-            }
-            return;
-        }
+        farProbeBeginSet(farProbeNextLocal(0));
         gFarProbe.touched = true;
         gFarProbe.active  = true;
+        gFarProbe.sawMesh = false;
         gFarProbe.hour    = farProbeHour(nowMs);
         gFarProbe.hourSet = true;
-        gFarProbe.step    = 0;
-        gFarProbe.aimSet  = false;
-        gFarProbe.aimOk   = false;
         gFarProbe.tick    = 0;
     }
+    if (!farProbeZoneLocal(gFarProbe.set))
+    {
+        const auto next = farProbeNextLocal(gFarProbe.set + 1);
+        if (next < 0)
+        {
+            farProbeEndHour(nowMs);
+            return;
+        }
+        farProbeBeginSet(next);
+    }
+    const auto* set = &kFarProbeSets[static_cast<std::size_t>(gFarProbe.set)];
     const auto key = tickKey(tick);
     if (gFarProbe.tick == key)
     {
@@ -8102,20 +10379,56 @@ void stepFarProbe(const timer::time_point tick)
     }
     gFarProbe.tick = key;
 
-    auto* area = zoneutils::GetZone(static_cast<xi::ZoneId>(kFarProbeMeriph));
+    auto* area = zoneutils::GetZone(static_cast<xi::ZoneId>(set->zone));
     auto* mesh = area != nullptr ? area->navMesh() : nullptr;
     if (area == nullptr || mesh == nullptr)
     {
-        gFarProbe.active = false;
-        gFarSlice.leave(kFarProbeSliceId, nowMs);
+        gFarProbe.meshNotes = farProbeMeshCurrent(gFarProbe.meshNotes, nowMs);
+        if (!farProbeMeshNoted(gFarProbe.meshNotes.mask, gFarProbe.set))
+        {
+            gFarProbe.meshNotes.mask = farProbeMeshNote(gFarProbe.meshNotes.mask, gFarProbe.set);
+            gFarProbe.touched        = true;
+            ShowInfoFmt("{}", farProbeNoMeshLine(set->zoneName));
+        }
+        const auto next = farProbeNextLocal(gFarProbe.set + 1);
+        if (next < 0)
+        {
+            if (!gFarProbe.sawMesh)
+            {
+                gFarProbe.active  = false;
+                gFarProbe.hourSet = false;
+            }
+            else
+            {
+                farProbeEndHour(nowMs);
+            }
+            return;
+        }
+        farProbeBeginSet(next);
         return;
     }
+    gFarProbe.sawMesh = true;
     if (!gFarProbe.aimSet)
     {
+        bool needsAim = false;
+        for (std::uint8_t i = 0; i < set->pointCount && i < kFarProbePointMax; ++i)
+        {
+            if (set->points[i].lineAim)
+            {
+                needsAim = true;
+                break;
+            }
+        }
+        if (!needsAim)
+        {
+            gFarProbe.aimSet = true;
+            gFarProbe.aimOk  = false;
+            return;
+        }
         position_t origin{};
         bool       haveLine = false;
-        loadZone(kFarProbeMeriph, true);
-        const auto zi = zoneIndex(static_cast<xi::ZoneId>(kFarProbeMeriph));
+        loadZone(set->zone, true);
+        const auto zi = zoneIndex(static_cast<xi::ZoneId>(set->zone));
         if (zi >= 0 && static_cast<std::size_t>(zi) < gExits.size())
         {
             for (const auto ei : gExits[static_cast<std::size_t>(zi)])
@@ -8151,8 +10464,13 @@ void stepFarProbe(const timer::time_point tick)
     }
     if (gFarProbe.step < 0 || gFarProbe.step >= static_cast<int>(set->hopCount))
     {
-        gFarProbe.active = false;
-        gFarSlice.leave(kFarProbeSliceId, nowMs);
+        const auto next = farProbeNextLocal(gFarProbe.set + 1);
+        if (next < 0)
+        {
+            farProbeEndHour(nowMs);
+            return;
+        }
+        farProbeBeginSet(next);
         return;
     }
     const auto  hop    = set->hops[gFarProbe.step];
@@ -8161,11 +10479,17 @@ void stepFarProbe(const timer::time_point tick)
     const auto  finish = [&]()
     {
         ++gFarProbe.step;
-        if (gFarProbe.step >= static_cast<int>(set->hopCount))
+        if (gFarProbe.step < static_cast<int>(set->hopCount))
         {
-            gFarProbe.active = false;
-            gFarSlice.leave(kFarProbeSliceId, nowMs);
+            return;
         }
+        const auto next = farProbeNextLocal(gFarProbe.set + 1);
+        if (next < 0)
+        {
+            farProbeEndHour(nowMs);
+            return;
+        }
+        farProbeBeginSet(next);
     };
     if (fromPt == nullptr || toPt == nullptr)
     {
@@ -8218,11 +10542,314 @@ void stepFarProbe(const timer::time_point tick)
     finish();
 }
 
+auto meetHeld(const CCharEntity* PChar, bool sitting) -> bool;
+
+auto farmHoldWhy(const CCharEntity* PChar, const bool rideWait, const bool exitService, const bool sitting) -> const char*
+{
+    if (rideWait)
+    {
+        return "ride";
+    }
+    if (exitService)
+    {
+        return "exit";
+    }
+    if (PChar != nullptr && PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        return "fight";
+    }
+    if (sitting || (PChar != nullptr && (PChar->animation == xi::Animation::Sit || PChar->animation == xi::Animation::Healing)))
+    {
+        return "rest";
+    }
+    if (PChar != nullptr && PChar->isInEvent())
+    {
+        return "event";
+    }
+    if (PChar != nullptr && (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear))
+    {
+        return "zoning";
+    }
+    return "hold";
+}
+
+// A ride wait, an exit service, a fight, or a rest. The gap is not walking time.
+void foldMeetHold(Walk& walk, const timer::time_point tick, const bool holding)
+{
+    if (walk.meetTripAt == timer::time_point{} && walk.hopClock == timer::time_point{})
+    {
+        return;
+    }
+    if (holding)
+    {
+        if (walk.meetPauseAt == timer::time_point{})
+        {
+            walk.meetPauseAt = tick;
+        }
+        if (walk.hopPauseAt == timer::time_point{})
+        {
+            walk.hopPauseAt = tick;
+        }
+        return;
+    }
+    if (walk.meetPauseAt != timer::time_point{})
+    {
+        if (tick > walk.meetPauseAt)
+        {
+            walk.meetPausedSec += std::chrono::duration<float>(tick - walk.meetPauseAt).count();
+        }
+        walk.meetPauseAt = {};
+    }
+    if (walk.hopPauseAt != timer::time_point{})
+    {
+        if (walk.hopClock != timer::time_point{})
+        {
+            walk.hopClock = farmwalk::foldHopStart(walk.hopClock, walk.hopPauseAt, tick);
+        }
+        walk.hopPauseAt = {};
+    }
+}
+
+// Once, when a farm hop's clock starts or stops standing still. The fold is the meet clock's.
+// A fight or a rest that ends in another zone, or a dead bot, does not claim the same walk resumed.
+// A ride, an exit, or a zone-out changes zone on purpose: the hops stay, and a real miss uses the
+// unexpected-zone path.
+void noteFarmHold(Walk& walk, const std::string_view name, const timer::time_point tick, const bool holding, const char* why, const uint16 zone, const bool dead)
+{
+    if (walk.tripWhat != "farm")
+    {
+        return;
+    }
+    const bool wasPaused = walk.hopPauseAt != timer::time_point{};
+    foldMeetHold(walk, tick, holding);
+    if (walk.hopClock == timer::time_point{} || name.empty() || walk.at >= walk.hops.size())
+    {
+        return;
+    }
+    const bool nowPaused = walk.hopPauseAt != timer::time_point{};
+    if (wasPaused == nowPaused)
+    {
+        return;
+    }
+    if (nowPaused)
+    {
+        walk.hopPauseZone = zone;
+        walk.hopPauseKind = farmloop::pauseKindOf(why);
+        const char* word = "hold";
+        if (why != nullptr && why[0] != '\0')
+        {
+            word = why;
+        }
+        ShowInfoFmt("bots: {} farmhop: hop {} of {} paused ({})", name, walk.at + 1, walk.hops.size(), word);
+        return;
+    }
+    const auto kind        = walk.hopPauseKind;
+    const bool zoneChanged = zone != 0 && walk.hopPauseZone != 0 && zone != walk.hopPauseZone;
+    const bool zoned       = farmWalkFixOn() && farmloop::pauseZoneDropsHops(kind) && zoneChanged;
+    const auto fate        = farmloop::farmAfterPause(dead, zoned, false);
+    walk.hopPauseZone      = 0;
+    walk.hopPauseKind      = farmloop::PauseKind::None;
+    if (!farmloop::pauseResumes(fate))
+    {
+        // The hop list was for the zone the fight started in. Plan again from here, after this
+        // clock check: the caller still holds a reference to the current hop.
+        if (fate == farmloop::AfterPause::Zoned && walk.search == nullptr)
+        {
+            walk.farmDropHops = true;
+        }
+        return;
+    }
+    ShowInfoFmt("bots: {} farmhop: hop {} of {} resumed", name, walk.at + 1, walk.hops.size());
+}
+
+auto meetWalkedSec(const Walk& walk, const timer::time_point tick) -> float
+{
+    if (walk.meetTripAt == timer::time_point{} || tick < walk.meetTripAt)
+    {
+        return 0.0f;
+    }
+    auto paused = walk.meetPausedSec;
+    if (walk.meetPauseAt != timer::time_point{} && tick > walk.meetPauseAt)
+    {
+        paused += std::chrono::duration<float>(tick - walk.meetPauseAt).count();
+    }
+    const auto wall = std::chrono::duration<float>(tick - walk.meetTripAt).count();
+    if (paused >= wall)
+    {
+        return 0.0f;
+    }
+    return wall - paused;
+}
+
+auto farmPlanEntry(const Walk& walk) -> uint32;
+
+// MEET_WALK_FIX. The current party-meet hop's clock, and the trip sum from the first start.
+// Empty while the hop is inside its budget. A ferry wait does not spend it. A party exit hop does not
+// either. A farm exit hop does, until the stand or the menu. Walking to the dock does, on the same
+// scaled budget as a zone-line hop.
+auto partyHopOver(Walk& walk, CCharEntity* PChar, const timer::time_point tick) -> std::string
+{
+    if (PChar == nullptr || walk.at >= walk.hops.size())
+    {
+        return {};
+    }
+    const auto& hop = walk.hops[walk.at];
+    const bool rideWait = walk.ride.boarded || walk.ride.phase == RidePhase::Waiting || walk.ride.phase == RidePhase::Aboard ||
+                          onAnyVoyage(static_cast<uint16>(PChar->getZone()));
+    const bool sitting = walk.routeBot != nullptr && walk.routeBot->sitting;
+    // Party and every other label hold the whole exit hop. A farm walk holds only the service.
+    const auto exitHold = [&]() -> bool
+    {
+        if (hop.kind != HopKind::Exit)
+        {
+            return false;
+        }
+        if (walk.tripWhat != "farm")
+        {
+            return farmwalk::exitHopHeld(false, 0.0f, false);
+        }
+        const auto flat = distance(PChar->loc.p, hop.warp.stand, true);
+        return farmwalk::exitHopHeld(true, flat, PChar->isInEvent());
+    }();
+    const bool holding = rideWait || exitHold || meetHeld(PChar, sitting);
+    // The entry door, once per change. Not the ban book: a walking bot must not open or refresh one.
+    if (farmWalkFixOn() && walk.tripWhat == "farm" && walk.routeBot != nullptr)
+    {
+        const auto entry = farmPlanEntry(walk);
+        const auto goal  = static_cast<uint16>(walk.goal);
+        const auto item  = walk.routeBot->farmItem;
+        if (entry != 0 && (walk.routeBot->farmApproachLine != entry || walk.routeBot->farmApproachZone != goal || walk.routeBot->farmApproachItem != item))
+        {
+            walk.routeBot->farmApproachItem = item;
+            walk.routeBot->farmApproachZone = goal;
+            walk.routeBot->farmApproachLine = entry;
+        }
+    }
+    if (walk.tripWhat == "farm")
+    {
+        noteFarmHold(walk, PChar->getName(), tick, holding, farmHoldWhy(PChar, rideWait, exitHold, sitting), static_cast<uint16>(PChar->getZone()), PChar->isDead());
+    }
+    else
+    {
+        foldMeetHold(walk, tick, holding);
+    }
+    if (holding)
+    {
+        return {};
+    }
+    // The trip sum is the party meet's. A farm walk keeps only the per-hop clock.
+    if (walk.tripWhat == "party" && walk.meetBudgetSec > 0.0f)
+    {
+        const auto walked = meetWalkedSec(walk, tick);
+        if (walked >= walk.meetBudgetSec)
+        {
+            const auto nMin = static_cast<int>(walked / 60.0f + 0.5f);
+            const auto mMin = static_cast<int>((walk.meetBudgetSec + 59.0f) / 60.0f);
+            return fmt::format("over the hop cap: {} min of {} planned, hop {} of {}", nMin, mMin, walk.at + 1, walk.hops.size());
+        }
+    }
+    const float speed    = yalmsPerSecond(PChar);
+    const float floorSec = static_cast<float>(moveHopMinutes()) * 60.0f;
+    position_t  aim{};
+    bool        have = false;
+    if (hop.kind == HopKind::Line && hop.line < gEdges.size())
+    {
+        aim  = gEdges[hop.line].origin;
+        have = true;
+    }
+    else if (hop.kind != HopKind::Line)
+    {
+        aim  = hop.warp.stand;
+        have = true;
+    }
+    if (!have)
+    {
+        return {};
+    }
+    const float yalms = distance(PChar->loc.p, aim, true);
+    if (walk.hopBudgetHop != walk.at)
+    {
+        walk.hopBudgetHop = walk.at;
+        walk.hopClock     = tick;
+        walk.hopPauseAt   = {};
+        walk.hopBudgetSec = meetwalk::scaledHopSeconds(yalms, speed, floorSec, false);
+        walk.hopFarAt     = {};
+        storeHopMark(walk, hopMarkOf(hop));
+        if (walk.tripWhat == "farm")
+        {
+            const auto mMin = static_cast<int>((walk.hopBudgetSec + 59.0f) / 60.0f);
+            ShowInfoFmt("bots: {} farmhop: hop {} of {} clock {} min (flat {:.0f})", PChar->getName(), walk.at + 1, walk.hops.size(), mMin, yalms);
+        }
+    }
+    if (walk.farHop == walk.at && !walk.farRoute.empty() && walk.hopFarAt != walk.farPlanAt)
+    {
+        std::vector<meetwalk::FlatPt> pts;
+        pts.reserve(walk.farRoute.size());
+        for (const auto& point : walk.farRoute)
+        {
+            pts.push_back(meetwalk::FlatPt{ point.x, point.z });
+        }
+        const float pathYalms = meetwalk::flatPathYalms(pts);
+        const float raised = meetwalk::scaledHopSeconds(pathYalms, speed, floorSec, false);
+        if (raised > walk.hopBudgetSec)
+        {
+            walk.hopBudgetSec = raised;
+            if (walk.tripWhat == "farm")
+            {
+                const auto mMin = static_cast<int>((walk.hopBudgetSec + 59.0f) / 60.0f);
+                ShowInfoFmt("bots: {} farmhop: hop {} of {} raised to {} min (path {:.0f})", PChar->getName(), walk.at + 1, walk.hops.size(), mMin,
+                            pathYalms);
+            }
+        }
+        walk.hopFarAt = walk.farPlanAt;
+    }
+    if (walk.hopClock == timer::time_point{})
+    {
+        return {};
+    }
+    const auto elapsedSec = std::chrono::duration<float>(tick - walk.hopClock).count();
+    if (elapsedSec < walk.hopBudgetSec)
+    {
+        return {};
+    }
+    const auto nMin = std::chrono::duration_cast<std::chrono::minutes>(tick - walk.hopClock).count();
+    const auto mMin = static_cast<int>((walk.hopBudgetSec + 59.0f) / 60.0f);
+    return fmt::format("over the hop cap: {} min of {} in {}, hop {} of {}", nMin, mMin, zoneLabel(PChar->getZone()), walk.at + 1, walk.hops.size());
+}
+
 } // namespace
+
+auto meetFailFlags() -> std::unordered_map<uint32, uint8>&
+{
+    static std::unordered_map<uint32, uint8> flags;
+    return flags;
+}
+
+void noteMeetWalkFailed(const uint32 charId)
+{
+    auto& flags = meetFailFlags();
+    if (flags.size() >= 4096 && !flags.contains(charId))
+    {
+        flags.clear();
+    }
+    flags[charId] = 1;
+}
+
+void clearMeetWalkFailed(const uint32 charId)
+{
+    meetFailFlags().erase(charId);
+}
+
+auto meetWalkFailed(const uint32 charId) -> bool
+{
+    return meetFailFlags().contains(charId);
+}
 
 void farProbeTick(const timer::time_point tick)
 {
     stepFarProbe(tick);
+    stepFarDeep(tick);
+    stepRoadGround(tick);
 }
 
 void stand(CCharEntity* PChar)
@@ -8287,7 +10914,7 @@ auto routeShopBlocked(const xi::ZoneId from, const xi::ZoneId to, const CCharEnt
     {
         return true;
     }
-    if (routeHopHeld(PChar->id, from, to, timer::now()))
+    if (routeHopHeld(PChar->id, from, to, timer::now()) || seaRefused(PChar, from, to, "shop"))
     {
         return true;
     }
@@ -8489,6 +11116,11 @@ void pruneHopDeny(const timer::time_point now)
     }
 }
 
+void noteFreeRoadFailed(const uint32 charId)
+{
+    noteFreeRoad(charId);
+}
+
 void clearHopDeny(const uint32 charId)
 {
     if (charId != 0)
@@ -8597,9 +11229,12 @@ struct FootKey
     bool   dungeons{};
     bool   pastOpen{};
     bool   toward{};
+    bool   meetFix{}; // MEET_WALK_FIX: the closed door pair is not a road. Off stays the old rows.
+    bool   fullCap{}; // trust price: keep a road up to the hop cap, not the last-fifth slack
     auto   operator<(const FootKey& other) const -> bool
     {
-        return std::tie(zone, minutes, dungeons, pastOpen, toward) < std::tie(other.zone, other.minutes, other.dungeons, other.pastOpen, other.toward);
+        return std::tie(zone, minutes, dungeons, pastOpen, toward, meetFix, fullCap) <
+               std::tie(other.zone, other.minutes, other.dungeons, other.pastOpen, other.toward, other.meetFix, other.fullCap);
     }
 };
 
@@ -8610,7 +11245,8 @@ auto footLineClosed(const Edge& edge, const uint16 anchor, const uint16 at, cons
 {
     const auto to   = static_cast<uint16>(edge.to);
     const bool dead = toward ? partylocal::deadBack(static_cast<uint16>(edge.from), to) : partylocal::deadLine(static_cast<uint16>(edge.from), edge.tag, edge.lineId);
-    return dead || partylocal::oldtonSealed(anchor, at, to);
+    // LINE_CROSS_FIX: priced as the walks that may not take it. The other line to that zone keeps the pair open.
+    return dead || (!toward && edge.cutOff) || partylocal::oldtonSealed(anchor, at, to);
 }
 
 auto footCache() -> std::map<FootKey, FootRows>&
@@ -8624,7 +11260,8 @@ auto footCache() -> std::map<FootKey, FootRows>&
 // pastOpen: [S] zones are walkable (a recruit for a camp that is itself in the past).
 // toward (S415 R34): the search runs from the GOAL outward (recruitFootHops / recruitRoadBlocked: walkers come to the camp),
 // so a line it crosses A -> B is walked B -> A. A one-way dead line (partylocal::kDeadLines) is judged that way round.
-auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pastOpen = false, const bool toward = false) -> const FootRows&
+auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pastOpen = false, const bool toward = false,
+               const bool fullCap = false) -> const FootRows&
 {
     using Key = FootKey;
     auto&                 cache = footCache();
@@ -8635,7 +11272,7 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     {
         return none;
     }
-    const Key key{ start, minutes, dungeons, pastOpen, toward };
+    const Key key{ start, minutes, dungeons, pastOpen, toward, meetWalkFixOn(), fullCap };
     if (const auto it = cache.find(key); it != cache.end())
     {
         return it->second;
@@ -8644,8 +11281,20 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
     const float             cap    = static_cast<float>(minutes) * 60.0f;
     // S415 R34c (R34b audit): the Jeuno citizen's 1.7 slack is a walk OUT of a Jeuno home; a search toward a camp in
     // Jeuno is a walk in, at the ordinary slack.
-    const bool              jeuno = !toward && jeunoHome(from);
-    const float             slack = jeuno ? kJeunoSlack : kFootSlack;
+    const bool jeuno = !toward && jeunoHome(from);
+    // fullCap is the hop cap the "over the hop cap" line uses. The shared table still turns back in the last fifth.
+    const float slack = [&]() -> float
+    {
+        if (fullCap)
+        {
+            return 1.0f;
+        }
+        if (jeuno)
+        {
+            return kJeunoSlack;
+        }
+        return kFootSlack;
+    }();
     const float             inf   = cap + 1.0f;
     // S415 R29: one node per zone plus North Gustaberg's terrace (the planner's split). A search that starts in North
     // Gustaberg has no stand to pick a level by: both its nodes start at 0, as the one node did before.
@@ -8729,6 +11378,21 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
         // S415 R34c: toward a camp the walker crosses each line INTO this node's zone: a counted dungeon (not the camp's
         // zone, nor one the camp lies behind) moves the line's far end up a tier.
         const bool enterCounted = counting && dungeonZone(static_cast<xi::ZoneId>(zoneId)).value_or(false) && !partylocal::dungeonFree(zoneId, start);
+        // MEET_WALK_FIX. A walker who entered one Sarutabaruta door cannot leave by the other.
+        // A search that starts inside the ruins keeps both doors. Switch off: enteredPair stays empty.
+        std::string enteredPair;
+        if (meetWalkFixOn() && zoneId != start)
+        {
+            const auto came = via[node];
+            if (came >= 0 && static_cast<std::size_t>(came) < gEdges.size())
+            {
+                enteredPair = gEdges[static_cast<std::size_t>(came)].tag;
+            }
+        }
+        const auto pairClosed = [&](const Edge& edge) -> bool
+        {
+            return !enteredPair.empty() && meetwalk::crossClosed(zoneId, enteredPair, edge.tag);
+        };
         int openExits = 0;
         for (const auto ei : gExits[zoneId])
         {
@@ -8747,6 +11411,10 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
                 continue;
             }
             if (footLineClosed(edge, start, zoneId, toward))
+            {
+                continue;
+            }
+            if (pairClosed(edge))
             {
                 continue;
             }
@@ -8779,6 +11447,10 @@ auto footReach(const xi::ZoneId from, const bool dungeons = false, const bool pa
                 continue;
             }
             if (footLineClosed(edge, start, zoneId, toward))
+            {
+                continue;
+            }
+            if (pairClosed(edge))
             {
                 continue;
             }
@@ -8928,6 +11600,41 @@ auto onFootWithinCap(const xi::ZoneId from, const xi::ZoneId to, const bool dung
     return id < dist.size() && dist[id] <= cap;
 }
 
+// CAMP_TABLE_WIKI (review round): the goal zones a party walks to on foot, dungeons open ([S] closed), each leg inside
+// the hop cap: from the starts, then on from every goal zone already reached (a party walks camp to camp). One footReach
+// per start or reached goal; each is cached for the planner too.
+auto footReachChain(const std::vector<xi::ZoneId>& starts, const std::vector<xi::ZoneId>& goals) -> std::set<xi::ZoneId>
+{
+    std::set<xi::ZoneId>    reached;
+    std::set<xi::ZoneId>    expanded;
+    std::vector<xi::ZoneId> queue(starts.begin(), starts.end());
+    const float             cap = static_cast<float>(moveHopMinutes()) * 60.0f;
+    while (!queue.empty())
+    {
+        const auto from = queue.back();
+        queue.pop_back();
+        if (!expanded.insert(from).second)
+        {
+            continue;
+        }
+        const auto& rows = footReach(from, true);
+        for (const auto goal : goals)
+        {
+            if (reached.contains(goal))
+            {
+                continue;
+            }
+            const auto id = static_cast<uint16>(goal);
+            if (goal == from || (id < rows.dist.size() && id < rows.hops.size() && rows.hops[id] >= 0 && rows.dist[id] <= cap))
+            {
+                reached.insert(goal);
+                queue.push_back(goal);
+            }
+        }
+    }
+    return reached;
+}
+
 auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at, const std::optional<float> atY) -> int
 {
     if (camp == at)
@@ -8956,12 +11663,38 @@ auto recruitFootHops(const xi::ZoneId camp, const xi::ZoneId at, const std::opti
     return rows.hops[id];
 }
 
+namespace
+{
+// PARTY_CAMP_ROAD_FIX: the old rule (every walk's stalls) would have closed this road; the party row keeps it.
+// Camp pick: "bots: <leader>'s party camp road kept: <zone> (from <zone>; line <tag> +<s>s from other walks, party walks +<p>s)".
+// Invite (round 2): "bots: <candidate> invite road kept: <meet zone> (from <zone>; line <tag> +<s>s from other walks, party walks +<p>s)".
+void noteCampRoadKept(const CCharEntity* PChar, const xi::ZoneId camp, const Edge& line, const float allPen, const float partyPen, const int64 nowMs,
+                      const bool campPick)
+{
+    static std::map<std::pair<uint32, uint16>, int64> saidCamp;
+    static std::map<std::pair<uint32, uint16>, int64> saidInvite;
+    auto& said = campPick ? saidCamp : saidInvite;
+    auto& last = said[{ PChar->id, static_cast<uint16>(camp) }];
+    if (!roadpen::keptSayDue(last, nowMs))
+    {
+        return;
+    }
+    last = nowMs;
+    ShowInfoFmt("bots: {}{} road kept: {} (from {}; line {} +{:.0f}s from other walks, party walks +{:.0f}s)", PChar->getName(),
+                campPick ? "'s party camp" : " invite", zoneLabel(camp), zoneLabel(PChar->getZone()), line.tag, allPen, partyPen);
+    if (said.size() > 4096)
+    {
+        std::erase_if(said, [&](const auto& row) { return !roadpen::keptSayDue(row.second, nowMs); });
+    }
+}
+} // namespace
+
 // S415 R15 PARTY_LOCAL_FIRST: a far candidate whose every line toward the meet (the exits of its node one foot hop
 // nearer, recruitFootHops from the meet) is penalised by LineStall. Empty: not blocked (also when the zone has no walk
 // to the meet inside the cap: the recruit gate already judges that). S415 R29: North Gustaberg is judged on the node
 // the candidate stands on (footReach's split, the planner's): its lowland's road to Konschtat is the one by South
 // Gustaberg's west line, not blocked (R28's "off the terrace" refusal is gone).
-auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std::string_view
+auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet, const bool campPick) -> std::string_view
 {
     if (PCand == nullptr || PCand->loc.zone == nullptr || static_cast<uint16>(meet) == 0)
     {
@@ -8985,6 +11718,14 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
     const float cap    = static_cast<float>(moveHopMinutes()) * 60.0f;
     const auto  nowMs  = tickMs(timer::now());
     int         toward = 0;
+    // PARTY_CAMP_ROAD_FIX: the camp pick and (round 2) the recruit/invite gate judge each line by its party-walk row;
+    // the first penalised line is named in the "road kept" line when only the old (all-walk) row would have closed it.
+    const bool  partyRow = roadpen::partyRowJudges(partyCampRoadFixOn(), campPick);
+    bool        oldOpen  = false;
+    bool        newOpen  = false;
+    const Edge* named    = nullptr;
+    float       namedAll = 0.0f;
+    float       namedPty = 0.0f;
     for (const auto ei : gExits[static_cast<std::size_t>(zone)])
     {
         if (ei >= gEdges.size())
@@ -9008,14 +11749,35 @@ auto recruitRoadBlocked(const CCharEntity* PCand, const xi::ZoneId meet) -> std:
             continue;
         }
         ++toward;
-        if (linePenalty(ei, nowMs) > 0.0f)
+        if (!partyRow)
         {
-            continue;
+            if (linePenalty(ei, nowMs) > 0.0f)
+            {
+                continue;
+            }
+            return {};
         }
-        return {};
+        const float all = linePenalty(ei, nowMs);
+        const float pty = partyLinePenalty(ei, nowMs);
+        if (all > 0.0f && named == nullptr)
+        {
+            named    = &edge;
+            namedAll = all;
+            namedPty = pty;
+        }
+        oldOpen = oldOpen || !(all > 0.0f);
+        newOpen = newOpen || !(roadpen::campLinePenalty(partyRow, all, pty) > 0.0f);
     }
     if (toward == 0)
     {
+        return {};
+    }
+    if (partyRow && newOpen)
+    {
+        if (!oldOpen && named != nullptr)
+        {
+            noteCampRoadKept(PCand, meet, *named, namedAll, namedPty, nowMs, campPick);
+        }
         return {};
     }
     return "only road crosses a penalised zone line";
@@ -9030,7 +11792,7 @@ auto footReachCached(const xi::ZoneId from) -> bool
         return true;
     }
     // The default key: the one ZONE_PRESENCE and warmFootReachFrom use.
-    return footCache().contains(FootKey{ start, moveHopMinutes(), false, false });
+    return footCache().contains(FootKey{ start, moveHopMinutes(), false, false, false, meetWalkFixOn() });
 }
 
 // S415 R51e: the dungeons-open key (farmZoneBlocked).
@@ -9041,7 +11803,309 @@ auto footReachCached(const xi::ZoneId from, const bool dungeons) -> bool
     {
         return true;
     }
-    return footCache().contains(FootKey{ start, moveHopMinutes(), dungeons, false });
+    return footCache().contains(FootKey{ start, moveHopMinutes(), dungeons, false, false, meetWalkFixOn() });
+}
+
+auto farmFootHops(const xi::ZoneId from, const xi::ZoneId to) -> int
+{
+    if (from == to)
+    {
+        return 0;
+    }
+    if (!footReachCached(from, true))
+    {
+        return -1;
+    }
+    const auto  id   = static_cast<uint16>(to);
+    const auto& rows = footReach(from, true);
+    const float cap  = static_cast<float>(moveHopMinutes()) * 60.0f;
+    if (id >= rows.dist.size() || id >= rows.hops.size() || rows.dist[id] > cap || rows.hops[id] < 0)
+    {
+        return -1;
+    }
+    return rows.hops[id];
+}
+
+auto farmStuckBans() -> farmloop::StuckBans<timer::time_point>&
+{
+    static farmloop::StuckBans<timer::time_point> book;
+    return book;
+}
+
+namespace
+{
+auto farmPlanEntry(const Walk& walk) -> uint32
+{
+    const auto goal = static_cast<uint16>(walk.goal);
+    for (const auto& hop : walk.hops)
+    {
+        if (hop.kind != HopKind::Line || hop.line >= gEdges.size())
+        {
+            continue;
+        }
+        const auto&             edge  = gEdges[hop.line];
+        const farmloop::PlanHop row{ .line = edge.lineId, .enters = static_cast<uint16>(edge.to) };
+        const auto              entry = farmloop::planEntryLine(std::span<const farmloop::PlanHop>(&row, 1), goal);
+        if (entry != 0)
+        {
+            return entry;
+        }
+    }
+    return 0;
+}
+} // namespace
+
+void clearFarmApproach(Bot& bot)
+{
+    if (!farmWalkFixOn())
+    {
+        return;
+    }
+    bot.farmApproachItem = 0;
+    bot.farmApproachZone = 0;
+    bot.farmApproachLine = 0;
+}
+
+auto farmLineBanned(const uint32 charId, const uint16 item, const uint16 zone, const uint32 line, const timer::time_point now) -> bool
+{
+    if (!farmWalkFixOn() || line == 0)
+    {
+        return false;
+    }
+    const auto row = farmloop::Ban{ .item = item, .zone = zone, .line = line };
+    return farmStuckBans().banned(charId, row, now);
+}
+
+auto farmZoneBanned(const uint32 charId, const uint16 item, const uint16 zone, const timer::time_point now) -> bool
+{
+    if (!farmWalkFixOn())
+    {
+        return false;
+    }
+    return farmStuckBans().bannedZone(charId, item, zone, now);
+}
+
+auto farmEntryLine(const xi::ZoneId from, const xi::ZoneId to, const position_t& at) -> uint32
+{
+    const auto start = static_cast<uint16>(from);
+    const auto goal  = static_cast<uint16>(to);
+    if (start >= MAX_ZONEID || goal >= MAX_ZONEID || start == goal)
+    {
+        return 0;
+    }
+    loadZone(start, true);
+    if (start >= gExits.size())
+    {
+        return 0;
+    }
+
+    uint32 closest = 0;
+    float  best    = 0.0f;
+    bool   have    = false;
+    for (const auto ei : gExits[start])
+    {
+        if (ei >= gEdges.size())
+        {
+            continue;
+        }
+        const auto& edge = gEdges[ei];
+        if (static_cast<uint16>(edge.to) != goal || pastZone(edge.to) || edge.cutOff)
+        {
+            continue;
+        }
+        const float away = distance(at, edge.origin, true);
+        if (!have || away < best)
+        {
+            have    = true;
+            best    = away;
+            closest = edge.lineId;
+        }
+    }
+    if (have)
+    {
+        return closest;
+    }
+
+    // No door in this zone. The line that first enters the goal, a few dozen zones out.
+    std::array<uint8, MAX_ZONEID>  seen{};
+    std::array<uint16, MAX_ZONEID> queue{};
+    seen[start] = 1;
+    int head    = 0;
+    int tail    = 0;
+    queue[tail] = start;
+    ++tail;
+    int expanded = 0;
+    while (head < tail && expanded < 64)
+    {
+        const auto zone = queue[head];
+        ++head;
+        ++expanded;
+        loadZone(zone, true);
+        if (zone >= gExits.size())
+        {
+            continue;
+        }
+        for (const auto ei : gExits[zone])
+        {
+            if (ei >= gEdges.size())
+            {
+                continue;
+            }
+            const auto& edge = gEdges[ei];
+            const auto  next = static_cast<uint16>(edge.to);
+            if (next >= MAX_ZONEID || seen[next] != 0 || pastZone(edge.to) || edge.cutOff)
+            {
+                continue;
+            }
+            seen[next] = 1;
+            if (next == goal)
+            {
+                return edge.lineId;
+            }
+            if (tail < static_cast<int>(queue.size()))
+            {
+                queue[tail] = next;
+                ++tail;
+            }
+        }
+    }
+    return 0;
+}
+
+// Direct doors from `from` into `to`. Empty when the bot is already in `to`, or this zone has none.
+// Does not search outward: that is farmEntryLine, and only a pick with no direct door calls it.
+auto farmDirectDoors(const xi::ZoneId from, const xi::ZoneId to, const position_t& at) -> std::vector<farmloop::Door>
+{
+    std::vector<farmloop::Door> doors;
+    const auto                  start = static_cast<uint16>(from);
+    const auto                  goal  = static_cast<uint16>(to);
+    if (start >= MAX_ZONEID || goal >= MAX_ZONEID || start == goal)
+    {
+        return doors;
+    }
+    loadZone(start, true);
+    if (start >= gExits.size())
+    {
+        return doors;
+    }
+    for (const auto ei : gExits[start])
+    {
+        if (ei >= gEdges.size())
+        {
+            continue;
+        }
+        const auto& edge = gEdges[ei];
+        if (static_cast<uint16>(edge.to) != goal || pastZone(edge.to) || edge.cutOff)
+        {
+            continue;
+        }
+        doors.push_back(farmloop::Door{ .line = edge.lineId, .away = distance(at, edge.origin, true) });
+    }
+    return doors;
+}
+
+auto farmZoneSkipped(const uint32 charId, const uint16 item, const xi::ZoneId from, const xi::ZoneId to, const position_t& at, const timer::time_point now) -> bool
+{
+    if (!farmWalkFixOn() || charId == 0 || item == 0)
+    {
+        return false;
+    }
+    auto& book = farmStuckBans();
+    if (!book.hasLive(charId, now))
+    {
+        return false;
+    }
+    book.notePick(charId, now);
+    const auto zone   = static_cast<uint16>(to);
+    const bool wide   = book.zoneWide(charId, item, zone, now);
+    const auto listed = book.linesOf(charId, item, zone, now);
+    const auto banned = std::span<const std::uint32_t>(listed.lines.data(), listed.n);
+    std::vector<farmloop::Door> doors;
+    uint32                      far = 0;
+    if (!wide && from != to)
+    {
+        doors = farmDirectDoors(from, to, at);
+        if (doors.empty())
+        {
+            far = farmEntryLine(from, to, at);
+        }
+    }
+    const bool any = book.bannedZone(charId, item, zone, now);
+    return farmloop::dropFarmZone(doors, banned, wide, far, any);
+}
+
+void noteFarmStuckBan(CCharEntity* PChar, const uint16 item, const uint16 zone, const uint16 approachItem, const uint16 approachZone, const uint32 approachLine,
+                      const timer::time_point tick)
+{
+    if (!farmWalkFixOn() || PChar == nullptr || item == 0 || zone == 0)
+    {
+        return;
+    }
+    uint32 planEntry = 0;
+    if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && it->second.used && it->second.tripWhat == "farm" && static_cast<uint16>(it->second.goal) == zone)
+    {
+        planEntry = farmPlanEntry(it->second);
+    }
+    uint32 stored = 0;
+    if (approachItem == item && approachZone == zone)
+    {
+        stored = approachLine;
+    }
+    const auto line = farmloop::stuckBanLine(planEntry, stored);
+    const auto row  = farmloop::Ban{ .item = item, .zone = zone, .line = line };
+    if (!farmStuckBans().ban(PChar->id, row, tick))
+    {
+        return;
+    }
+    if (line == 0)
+    {
+        ShowInfoFmt("bots: {} farm ban: item {} via any door in {} (2 h)", PChar->getName(), item, zoneLabel(static_cast<xi::ZoneId>(zone)));
+        return;
+    }
+    ShowInfoFmt("bots: {} farm ban: item {} via {} in {} (2 h)", PChar->getName(), item, tagOf(line), zoneLabel(static_cast<xi::ZoneId>(zone)));
+}
+
+auto trustFootPrice(const xi::ZoneId from, const xi::ZoneId to, const bool fill) -> TrustFootPrice
+{
+    TrustFootPrice out;
+    if (from == to)
+    {
+        out.known   = true;
+        out.minutes = 0;
+        return out;
+    }
+    const auto start = static_cast<uint16>(from);
+    const auto goal  = static_cast<uint16>(to);
+    if (start >= MAX_ZONEID || goal >= MAX_ZONEID)
+    {
+        return out;
+    }
+    const auto minutes = moveHopMinutes();
+    const bool warm    = footCache().contains(FootKey{ start, minutes, true, false, false, meetWalkFixOn(), true });
+    if (!warm && !fill)
+    {
+        return out;
+    }
+    if (!warm)
+    {
+        out.filled = true;
+    }
+    const auto& rows = footReach(from, true, false, false, true);
+    if (goal >= rows.dist.size() || goal >= rows.hops.size())
+    {
+        return out;
+    }
+    const float cap = static_cast<float>(minutes) * 60.0f;
+    const float sec = rows.dist[goal];
+    out.known       = true;
+    out.unreachable = rows.hops[goal] < 0;
+    out.over        = trustwalk::priceOverSec(sec, cap) || out.unreachable;
+    out.minutes     = trustwalk::priceMinutes(sec);
+    if (out.over && out.minutes < static_cast<int>(minutes))
+    {
+        out.minutes = static_cast<int>(minutes);
+    }
+    return out;
 }
 
 void warmFootReachFrom(const xi::ZoneId from)
@@ -9099,6 +12163,208 @@ void noteGapCensus(const timer::time_point tick)
     rideCensus(tick);
 }
 
+void forgetRideTrip(const uint32 charId)
+{
+    if (charId == 0)
+    {
+        return;
+    }
+    // Before endRoute. That call still sees the character, so it would file the trip as a walk the caller dropped
+    // and leave the row for the next plan. A logout or handoff closes it here instead.
+    if (const auto drop = gRideLedger.leave(charId, "walk ended by its caller (bot not on this map: logout or handoff)"))
+    {
+        logRideDrop(*drop);
+    }
+}
+
+void noteRideAshore(const uint32 charId, const uint16 zone, const bool dead)
+{
+    landRideAshore(charId, !onAnyVoyage(zone), dead);
+}
+
+auto onVoyageZone(const uint16 zone) -> bool
+{
+    return onAnyVoyage(zone);
+}
+
+namespace
+{
+
+struct FlipRow
+{
+    arbiter::FlipClock clock{};
+    timer::time_point  logged{};
+};
+
+uint32                              gArbiterRefused{};
+arbiter::RefusedPairs               gArbiterPairs;
+std::map<uint32, timer::time_point> gArbiterRefusedAt;
+std::map<uint32, timer::time_point> gArbiterHandoverAt;
+std::map<uint32, FlipRow>           gArbiterFlips;
+
+auto takeWalkId() -> uint32
+{
+    static uint32 next = 1;
+    const auto    id   = next;
+    if (next != 0xFFFFFFFFu)
+    {
+        ++next;
+    }
+    return id;
+}
+
+auto heldKind(const Walk& walk) -> arbiter::PlanKind
+{
+    if (walk.owner.kind != arbiter::PlanKind::None)
+    {
+        return walk.owner.kind;
+    }
+    return arbiter::kindOf(walk.tripWhat);
+}
+
+void stampOwner(Walk& walk)
+{
+    if (!walk.used)
+    {
+        return;
+    }
+    const auto kind = arbiter::kindOf(walk.tripWhat);
+    if (kind == arbiter::PlanKind::None)
+    {
+        return;
+    }
+    if (walk.owner.walkId != 0 && walk.owner.kind == kind)
+    {
+        return;
+    }
+    walk.owner.kind   = kind;
+    walk.owner.walkId = takeWalkId();
+}
+
+auto callerKind(const std::string_view what) -> arbiter::PlanKind
+{
+    if (what.empty())
+    {
+        return arbiter::PlanKind::None;
+    }
+    return arbiter::kindOf(what);
+}
+
+// A used walk this caller does not own. goalMismatch also requires the walk's goal is not `zone`.
+auto foreignWalk(const uint32 charId, const std::string_view what, const bool goalMismatch, const xi::ZoneId zone) -> bool
+{
+    if (!planArbiterA())
+    {
+        return false;
+    }
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        return false;
+    }
+    if (goalMismatch && it->second.goal == zone)
+    {
+        return false;
+    }
+    return !arbiter::sameFamily(heldKind(it->second), callerKind(what));
+}
+
+void noteHandover(CCharEntity* PChar, const arbiter::PlanKind from, const arbiter::PlanKind to, const std::string_view why)
+{
+    if (PChar == nullptr || from == to || from == arbiter::PlanKind::None || to == arbiter::PlanKind::None)
+    {
+        return;
+    }
+    const auto now = timer::now();
+    auto&      at  = gArbiterHandoverAt[PChar->id];
+    if (at != timer::time_point{} && now < at + std::chrono::minutes(10))
+    {
+        return;
+    }
+    at = now;
+    ShowInfoFmt("bots: {} owner {} -> {} ({})", PChar->getName(), arbiter::kindName(from), arbiter::kindName(to), why);
+}
+
+// True: more than 3 fresh restarts already landed this minute, so the walk stays.
+// The line is once per bot per 10 minutes.
+auto keepOwnerFlip(CCharEntity* PChar, const arbiter::PlanKind from, const arbiter::PlanKind to, const timer::time_point tick) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    auto&      row  = gArbiterFlips[PChar->id];
+    const bool keep = arbiter::noteFlip(row.clock, tickMs(tick));
+    if (!keep)
+    {
+        return false;
+    }
+    const auto now = timer::now();
+    if (row.logged != timer::time_point{} && now < row.logged + std::chrono::minutes(10))
+    {
+        return true;
+    }
+    row.logged = now;
+    ShowInfoFmt("bots: {} owner flip {}/{}", PChar->getName(), arbiter::kindName(from), arbiter::kindName(to));
+    return true;
+}
+
+void noteRefused(const uint32 charId, const arbiter::PlanKind asker, const arbiter::PlanKind holder)
+{
+    ++gArbiterRefused;
+    gArbiterPairs.note(charId, asker, holder);
+    const auto now = timer::now();
+    auto&      at  = gArbiterRefusedAt[charId];
+    if (at != timer::time_point{} && now < at + std::chrono::minutes(10))
+    {
+        return;
+    }
+    at = now;
+    if (const auto* PChar = zoneutils::GetChar(charId); PChar != nullptr)
+    {
+        ShowInfoFmt("bots: {} {} tried to end {}'s walk", PChar->getName(), arbiter::kindName(asker), arbiter::kindName(holder));
+        return;
+    }
+    ShowInfoFmt("bots: {} {} tried to end {}'s walk", charId, arbiter::kindName(asker), arbiter::kindName(holder));
+}
+
+auto liveOf(const Bot& bot) -> arbiter::OwnerLive
+{
+    arbiter::OwnerLive live;
+    live.mission   = bot.mission.has_value();
+    live.hourglass = bot.hourglass.has_value();
+    live.bag       = bot.bag.has_value();
+    live.party     = bot.partyMeet.has_value();
+    live.huntHelp  = huntHelpActive(bot.charId);
+    live.subhelp   = subhelpOnJob(bot.charId) || subhelpTaken(bot.charId);
+    live.farm      = bot.activity == Activity::Farm;
+    live.solo      = bot.activity == Activity::Solo;
+    live.seeking   = bot.activity == Activity::Seeking;
+    live.gather    = bot.gather.has_value() || bot.activity == Activity::Gather;
+    live.fish      = bot.fishing.has_value() || bot.activity == Activity::Fish;
+    live.craft     = bot.crafting.has_value() || bot.activity == Activity::Craft;
+    live.bazaar    = bot.bazaar.has_value() || bot.activity == Activity::Bazaar;
+    live.auction   = bot.auction.has_value() || bot.activity == Activity::Auction;
+    return live;
+}
+
+void pruneArbiterTimes(std::map<uint32, timer::time_point>& rows, const timer::time_point now)
+{
+    for (auto it = rows.begin(); it != rows.end();)
+    {
+        if (it->second == timer::time_point{} || now >= it->second + std::chrono::minutes(10))
+        {
+            it = rows.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+} // namespace
+
 void endRoute(const uint32 charId)
 {
     dropRoute(charId);
@@ -9138,6 +12404,198 @@ void endRoute(const uint32 charId)
     }
 }
 
+void endRoute(const uint32 charId, const arbiter::PlanKind kind)
+{
+    if (!planArbiterA())
+    {
+        endRoute(charId);
+        return;
+    }
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        endRoute(charId);
+        return;
+    }
+    auto& walk = it->second;
+    if (walk.owner.walkId == 0 || walk.owner.kind == arbiter::PlanKind::None)
+    {
+        auto labeled = arbiter::kindOf(walk.tripWhat);
+        if (labeled == arbiter::PlanKind::None)
+        {
+            labeled = arbiter::PlanKind::Other;
+        }
+        walk.owner.kind   = labeled;
+        walk.owner.walkId = takeWalkId();
+    }
+    arbiter::Owner asker;
+    asker.kind = kind;
+    if (arbiter::endAllowed(walk.owner, asker))
+    {
+        endRoute(charId);
+        return;
+    }
+    // No bot in this tick: treat the holder as live, so a real clash is not hidden.
+    bool holderLive = true;
+    if (const auto* who = missionBot(charId); who != nullptr)
+    {
+        holderLive = !arbiter::orphaned(walk.owner.kind, liveOf(*who));
+    }
+    if (arbiter::refusedClash(kind, walk.owner.kind, holderLive))
+    {
+        noteRefused(charId, kind, walk.owner.kind);
+    }
+}
+
+void endQuietWalk(const uint32 charId, const arbiter::PlanKind kind)
+{
+    if (!planArbiterA())
+    {
+        endRoute(charId);
+        return;
+    }
+    // No walk: the old endRoute(kind) still cleared the fallback, and it did not log.
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        endRoute(charId);
+        return;
+    }
+    endOwnedWalk(charId, kind);
+}
+
+void endOwnedWalk(const uint32 charId, const arbiter::PlanKind kind)
+{
+    if (!planArbiterA() || kind == arbiter::PlanKind::None || kind == arbiter::PlanKind::Other)
+    {
+        return;
+    }
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        return;
+    }
+    // Not a steal. Another owner's walk stays, and that is not a refused end.
+    if (heldKind(it->second) != kind)
+    {
+        return;
+    }
+    endRoute(charId);
+}
+
+void noteRouteCaller(CCharEntity* PChar, const std::string_view label)
+{
+    if (!planArbiterA() || PChar == nullptr || label.empty())
+    {
+        return;
+    }
+    // The walk lookup is the cheap check. kindOf is a label walk, and most calls have no unstamped walk.
+    const auto it = gWalks.find(PChar->id);
+    if (it == gWalks.end() || !it->second.used || it->second.owner.walkId != 0)
+    {
+        return;
+    }
+    const auto kind = arbiter::kindOf(label);
+    if (kind == arbiter::PlanKind::None || kind == arbiter::PlanKind::Other)
+    {
+        return;
+    }
+    if (arbiter::kindOf(it->second.tripWhat) != kind)
+    {
+        return;
+    }
+    stampOwner(it->second);
+}
+
+void noteArbiterCensus(const timer::time_point tick)
+{
+    static timer::time_point next{};
+    if (!planArbiterA())
+    {
+        // Off clears the clock, so the next time the switch is on it arms a fresh hour.
+        // The pair set and the refused count go too, or the next hour counts them again.
+        next = {};
+        arbiter::clearRefusedHour(gArbiterRefused, gArbiterPairs);
+        return;
+    }
+    if (next == timer::time_point{})
+    {
+        next = tick + std::chrono::hours(1);
+        return;
+    }
+    if (tick < next)
+    {
+        return;
+    }
+    next = tick + std::chrono::hours(1);
+    pruneArbiterTimes(gArbiterRefusedAt, tick);
+    pruneArbiterTimes(gArbiterHandoverAt, tick);
+    const auto nowMs = tickMs(tick);
+    for (auto flip = gArbiterFlips.begin(); flip != gArbiterFlips.end();)
+    {
+        const bool windowOld = flip->second.clock.windowStartMs < 0 || nowMs < flip->second.clock.windowStartMs ||
+                               nowMs - flip->second.clock.windowStartMs >= arbiter::kFlipWindowMs;
+        const bool logOld = flip->second.logged == timer::time_point{} || tick >= flip->second.logged + std::chrono::minutes(10);
+        if (windowOld && logOld)
+        {
+            flip = gArbiterFlips.erase(flip);
+        }
+        else
+        {
+            ++flip;
+        }
+    }
+
+    int counts[static_cast<int>(arbiter::PlanKind::Count)] = {};
+    int walks                                               = 0;
+    int orphans                                             = 0;
+    for (const auto& [id, walk] : gWalks)
+    {
+        if (!walk.used)
+        {
+            continue;
+        }
+        const auto kind = heldKind(walk);
+        const auto slot = static_cast<int>(kind);
+        if (slot <= 0 || slot >= static_cast<int>(arbiter::PlanKind::Count))
+        {
+            continue;
+        }
+        ++counts[slot];
+        ++walks;
+        if (const auto* bot = missionBot(id); bot != nullptr && arbiter::orphaned(kind, liveOf(*bot)))
+        {
+            ++orphans;
+        }
+    }
+    std::string body;
+    if (walks == 0)
+    {
+        body = "none";
+    }
+    for (int i = 1; i < static_cast<int>(arbiter::PlanKind::Count) && walks > 0; ++i)
+    {
+        if (counts[i] == 0)
+        {
+            continue;
+        }
+        if (!body.empty())
+        {
+            body += ", ";
+        }
+        body += arbiter::kindName(static_cast<arbiter::PlanKind>(i));
+        body += ' ';
+        body += std::to_string(counts[i]);
+    }
+    const auto refused   = gArbiterRefused;
+    const auto distinct = gArbiterPairs.distinct();
+    const auto top      = gArbiterPairs.formatTop(5);
+    gArbiterRefused     = 0;
+    gArbiterPairs.clear();
+    ShowInfoFmt("bots: arbiter: walks {}; orphans {}; refused ends {}", body, orphans, refused);
+    ShowInfoFmt("bots: arbiter hour: refused {} (distinct pairs {}); top: {}", refused, distinct, top);
+}
+
 void endFreeRoute(const uint32 charId, const std::string_view what)
 {
     const auto it = gWalks.find(charId);
@@ -9155,6 +12613,91 @@ void endFreeRoute(const uint32 charId, const std::string_view what)
 auto routeActive(const uint32 charId) -> bool
 {
     return gWalks.find(charId) != gWalks.end();
+}
+
+// Followers have no bridge of their own once the same-zone follow drops their route. The row keeps snaps off
+// while that leader is still on the gap.
+auto bridgeFollowers() -> std::unordered_map<uint32, uint32>&
+{
+    static std::unordered_map<uint32, uint32> rows;
+    return rows;
+}
+
+auto roadGapHolds(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    if (it != gWalks.end() && it->second.bridge.on && roadBridgeHoldsSnaps(true, it->second.bridge.phase))
+    {
+        return true;
+    }
+    auto&      followers = bridgeFollowers();
+    const auto followed  = followers.find(charId);
+    if (followed == followers.end())
+    {
+        return false;
+    }
+    if (!leaderBridgeOpen(followed->second))
+    {
+        followers.erase(followed);
+        return false;
+    }
+    return true;
+}
+
+auto leaderBridgeOpen(const uint32 leaderId) -> bool
+{
+    const auto it = gWalks.find(leaderId);
+    if (it == gWalks.end() || !it->second.bridge.on || it->second.bridge.pts.empty())
+    {
+        return false;
+    }
+    return roadBridgeInGap(it->second.bridge.phase);
+}
+
+// The leader's sampled steps. A follower on the gap walks those, and does not warp to the leader.
+void followLeaderBridge(CCharEntity* PChar, const uint32 leaderId, const timer::time_point tick)
+{
+    if (PChar == nullptr || PChar->PAI == nullptr || PChar->PAI->PathFind == nullptr || !leaderBridgeOpen(leaderId))
+    {
+        return;
+    }
+    bridgeFollowers()[PChar->id] = leaderId;
+    const auto& legs = gWalks.find(leaderId)->second.bridge.pts;
+    auto&       path = *PChar->PAI->PathFind;
+    if (path.IsFollowingPath())
+    {
+        const auto dest = path.GetDestination();
+        for (const auto& leg : legs)
+        {
+            if (distance(dest, leg) < 1.0f)
+            {
+                followStep(PChar, tick);
+                return;
+            }
+        }
+    }
+    std::size_t nearest = 0;
+    float       best    = distance(PChar->loc.p, legs[0], true);
+    for (std::size_t i = 1; i < legs.size(); ++i)
+    {
+        const float dist = distance(PChar->loc.p, legs[i], true);
+        if (dist < best)
+        {
+            best    = dist;
+            nearest = i;
+        }
+    }
+    std::vector<pathpoint_t> leg;
+    for (std::size_t i = nearest; i < legs.size() && leg.size() < kFarLeg; ++i)
+    {
+        leg.push_back(pathpoint_t{ legs[i], {}, false });
+    }
+    if (leg.empty())
+    {
+        return;
+    }
+    path.PathThrough(std::move(leg), PATHFLAG_RUN);
+    followStep(PChar, tick);
 }
 
 auto routeWalking(const uint32 charId) -> bool
@@ -9216,6 +12759,69 @@ auto routeDeckWait(const uint32 charId) -> bool
     // The deck wait clears the hop list on purpose. That is the voyage, not a stalled search.
     return it != gWalks.end() && it->second.used && it->second.deckZone != 0 && !it->second.deckGaveUp &&
            it->second.deckSince != timer::time_point{};
+}
+
+auto routeOwnerKind(const uint32 charId) -> arbiter::PlanKind
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        return arbiter::PlanKind::None;
+    }
+    return heldKind(it->second);
+}
+
+auto routeIdleExempt(const uint32 charId) -> bool
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        return false;
+    }
+    const auto kind = heldKind(it->second);
+    bool       orphan = false;
+    const auto* who = missionBot(charId);
+    if (who != nullptr)
+    {
+        orphan = arbiter::orphaned(kind, liveOf(*who));
+    }
+    bool recordLive = true;
+    if (arbiter::partyRecordKind(kind))
+    {
+        const auto* PChar = who != nullptr ? who->entity() : nullptr;
+        if (PChar == nullptr)
+        {
+            PChar = zoneutils::GetChar(charId);
+        }
+        const bool starterLive = who != nullptr && who->toStarter && kind == arbiter::PlanKind::Starter;
+        recordLive             = starterLive || partyRouteOn(PChar, timer::now());
+    }
+    return arbiter::tokenExempt(kind, orphan, recordLive);
+}
+
+auto routeMidCross(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    if (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear)
+    {
+        return true;
+    }
+    if (PChar->loc.zone != nullptr && onAnyVoyage(static_cast<uint16>(PChar->getZone())))
+    {
+        return true;
+    }
+    if (routeDeckWait(PChar->id))
+    {
+        return true;
+    }
+    if (rentalChocobo(PChar) && PChar->isMounted())
+    {
+        return true;
+    }
+    return arbiter::midZoneLine(routeLineNear(PChar).lineFlat);
 }
 
 auto routeClosedHeld(const uint32 charId, const timer::time_point tick) -> bool
@@ -9480,7 +13086,7 @@ auto routeRideHold(CCharEntity* PChar, const timer::time_point tick) -> bool
     {
         return false;
     }
-    moveToward(PChar, goal.point, kLineStand, tick);
+    moveToward(PChar, goal.point, goal.stop, tick);
     return PChar->loc.p.z >= kSelbinaLine;
 }
 
@@ -9665,6 +13271,394 @@ auto routeSupply(CCharEntity* PChar, Bot* bot, PacketSystem* packets, const time
     return walkSupplyNpc(PChar, bot, packets, tick, city->zone, city->npc, city->event, 65541u + want);
 }
 
+namespace
+{
+// RIDE_KEEP: the facts for bot_travel_plan.h keepRideOnGoalChange. Read only on a goal change with the switch on.
+// The zone-line counts are zoneReach's (cached per source zone), the test the chocobo and outpost wants use.
+auto keepsRide(const Walk& walk, const CCharEntity* PChar, const xi::ZoneId goal) -> bool
+{
+    travelplan::RideKeep facts;
+    facts.on = rideKeepOn();
+    if (!facts.on || walk.search != nullptr || walk.at >= walk.hops.size())
+    {
+        return false;
+    }
+    const auto* ride = rideRow(walk.hops[walk.at]);
+    if (ride == nullptr)
+    {
+        return false;
+    }
+    const auto here   = static_cast<uint16>(PChar->getZone());
+    facts.rideCurrent = true;
+    facts.boarded     = walk.ride.boarded || onVoyage(*ride, here);
+    facts.inDeparture = here == ride->from;
+    facts.landsInGoal = static_cast<uint16>(goal) == ride->to;
+    if (facts.inDeparture && !facts.boarded && !facts.landsInGoal)
+    {
+        if (const auto past = zoneReach(static_cast<xi::ZoneId>(ride->to), goal))
+        {
+            facts.fromLanding = past->hops;
+        }
+        if (const auto dock = zoneReach(static_cast<xi::ZoneId>(ride->from), goal))
+        {
+            facts.fromHere = dock->hops;
+        }
+    }
+    return travelplan::keepRideOnGoalChange(facts);
+}
+
+// 0 no used walk, 1 the party-meet walk, 2 some other walk.
+auto meetWalkKind(const uint32 charId) -> int
+{
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used)
+    {
+        return 0;
+    }
+    if (it->second.tripWhat == "party")
+    {
+        return 1;
+    }
+    return 2;
+}
+
+auto errandBit(const std::string_view errand) -> int
+{
+    if (errand == "bag")
+    {
+        return 0;
+    }
+    if (errand == "shop")
+    {
+        return 1;
+    }
+    if (errand == "bazaar")
+    {
+        return 2;
+    }
+    if (errand == "farm")
+    {
+        return 3;
+    }
+    if (errand == "gather")
+    {
+        return 4;
+    }
+    if (errand == "fish")
+    {
+        return 5;
+    }
+    if (errand == "craft")
+    {
+        return 6;
+    }
+    return -1;
+}
+
+struct MeetKeepRow
+{
+    uint32            gen{};
+    uint8             mask{};
+    uint16            zone{};
+    uint32            hop{};
+    bool              watched{};
+    bool              stallSaid{};
+    bool              anchorOn{};
+    float             anchorX{};
+    float             anchorZ{};
+    timer::time_point progressAt{};
+    timer::time_point heldSince{};
+};
+
+auto meetKeepRows() -> std::unordered_map<uint32, MeetKeepRow>&
+{
+    static std::unordered_map<uint32, MeetKeepRow> rows;
+    return rows;
+}
+
+auto syncMeetRow(const uint32 charId, const uint32 gen) -> MeetKeepRow&
+{
+    auto& rows = meetKeepRows();
+    if (rows.size() >= 4096 && !rows.contains(charId))
+    {
+        rows.clear();
+    }
+    auto& row = rows[charId];
+    if (row.gen != gen)
+    {
+        row     = {};
+        row.gen = gen;
+        clearMeetWalkFailed(charId);
+    }
+    return row;
+}
+
+// True the first time this errand is held on this meet assignment.
+auto noteMeetKept(const uint32 charId, const uint32 gen, const std::string_view errand) -> bool
+{
+    const auto bit = errandBit(errand);
+    if (bit < 0)
+    {
+        return false;
+    }
+    auto&      row  = syncMeetRow(charId, gen);
+    const auto flag = static_cast<uint8>(1u << static_cast<unsigned>(bit));
+    if ((row.mask & flag) != 0)
+    {
+        return false;
+    }
+    row.mask = static_cast<uint8>(row.mask | flag);
+    return true;
+}
+
+// Fighting, resting, an event, or a zone change in progress. That time is not part of the stall window.
+auto meetHeld(const CCharEntity* PChar, const bool sitting) -> bool
+{
+    if (PChar->PAI != nullptr && PChar->PAI->IsEngaged())
+    {
+        return true;
+    }
+    if (sitting || PChar->animation == xi::Animation::Sit || PChar->animation == xi::Animation::Healing)
+    {
+        return true;
+    }
+    if (PChar->isInEvent())
+    {
+        return true;
+    }
+    if (PChar->requestedZoneChange || PChar->status == xi::Status::Disappear)
+    {
+        return true;
+    }
+    return false;
+}
+
+// The window starts the first time a live meet is asked. A real hop change or a zone
+// change starts it over. A walk that disappeared is not a hop. No character: not a stall.
+auto sampleMeetProgress(Bot& bot) -> meetkeep::MeetMove
+{
+    meetkeep::MeetMove out;
+    auto*              PChar = bot.entity();
+    if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return out;
+    }
+    const auto it   = gWalks.find(bot.charId);
+    const bool live = it != gWalks.end() && it->second.used;
+    const auto zone = static_cast<uint16>(PChar->getZone());
+    const auto now  = timer::now();
+    auto&      row  = syncMeetRow(bot.charId, bot.meetTripGen);
+    out.walkFailed  = meetWalkFailed(bot.charId);
+    if (!row.watched)
+    {
+        row.watched    = true;
+        row.hop        = live ? static_cast<uint32>(it->second.at) : 0u;
+        row.zone       = zone;
+        row.progressAt = now;
+        row.anchorOn   = true;
+        row.anchorX    = PChar->loc.p.x;
+        row.anchorZ    = PChar->loc.p.z;
+        return out;
+    }
+    const bool hopAdvanced = live && row.hop != static_cast<uint32>(it->second.at);
+    const bool zoneChanged = row.zone != zone;
+    out.hopAdvanced        = hopAdvanced;
+    out.zoneChanged        = zoneChanged;
+    if (hopAdvanced || zoneChanged)
+    {
+        if (live)
+        {
+            row.hop = static_cast<uint32>(it->second.at);
+        }
+        row.zone       = zone;
+        row.progressAt = now;
+        row.anchorOn   = true;
+        row.anchorX    = PChar->loc.p.x;
+        row.anchorZ    = PChar->loc.p.z;
+        row.heldSince  = {};
+        clearMeetWalkFailed(bot.charId);
+        out.walkFailed = false;
+        return out;
+    }
+    const bool waiting = live && it->second.ride.phase == RidePhase::Waiting;
+    const bool aboard  = live && it->second.ride.phase == RidePhase::Aboard;
+    const bool boarded = live && it->second.ride.boarded;
+    const bool voyage  = onAnyVoyage(zone);
+    const bool atMeet  = bot.partyMeet.has_value() && PChar->getZone() == bot.partyMeet->zone;
+    if (meetHeld(PChar, bot.sitting) || meetkeep::dockWaitHeld(waiting, aboard, boarded, voyage) || meetkeep::meetPointHeld(atMeet))
+    {
+        if (row.heldSince == timer::time_point{})
+        {
+            row.heldSince = now;
+        }
+        out.held = true;
+        return out;
+    }
+    if (row.heldSince != timer::time_point{})
+    {
+        row.progressAt += now - row.heldSince;
+        row.heldSince = {};
+    }
+    if (!row.anchorOn)
+    {
+        row.anchorOn   = true;
+        row.anchorX    = PChar->loc.p.x;
+        row.anchorZ    = PChar->loc.p.z;
+        row.progressAt = now;
+        return out;
+    }
+    position_t anchor{};
+    anchor.x          = row.anchorX;
+    anchor.z          = row.anchorZ;
+    const float net   = distance(anchor, PChar->loc.p, true);
+    if (net >= meetkeep::kMeetMoveYalms)
+    {
+        row.anchorX    = PChar->loc.p.x;
+        row.anchorZ    = PChar->loc.p.z;
+        row.progressAt = now;
+        return out;
+    }
+    out.netYalms     = net;
+    out.minutesOpen  = static_cast<int>(std::chrono::duration_cast<std::chrono::minutes>(now - row.progressAt).count());
+    return out;
+}
+
+// True the first time this meet assignment is reported stalled.
+auto noteMeetStalled(const uint32 charId, const uint32 gen) -> bool
+{
+    auto& row = syncMeetRow(charId, gen);
+    if (row.stallSaid)
+    {
+        return false;
+    }
+    row.stallSaid = true;
+    return true;
+}
+
+} // namespace
+
+void watchMeetProgress(Bot& bot)
+{
+    if (!meetKeepsTripOn() || !bot.partyMeet.has_value())
+    {
+        return;
+    }
+    (void)sampleMeetProgress(bot);
+}
+
+void holdFarmWalkClock(const uint32 charId, const timer::time_point tick, const bool holding, const char* why)
+{
+    if (!farmWalkFixOn())
+    {
+        return;
+    }
+    const auto it = gWalks.find(charId);
+    if (it == gWalks.end() || !it->second.used || it->second.tripWhat != "farm")
+    {
+        return;
+    }
+    // By id, never walk.routeBot: that Bot* points into online_, which logouts and logins move. This runs from
+    // think() and rest(), outside routeToZone, so routeBot can be stale here (41.5.58 crash).
+    const auto* PWho = zoneutils::GetChar(charId);
+    const auto  name = PWho != nullptr ? std::string(PWho->getName()) : std::string();
+    const auto  zone = PWho != nullptr ? static_cast<uint16>(PWho->getZone()) : static_cast<uint16>(0);
+    const auto  dead = PWho != nullptr && PWho->isDead();
+    noteFarmHold(it->second, name, tick, holding, why, zone, dead);
+}
+
+void holdPartyMeetClocks(const uint32 charId, const timer::time_point tick, const bool holding, const char* why)
+{
+    if (meetWalkFixOn())
+    {
+        const auto it = gWalks.find(charId);
+        if (it != gWalks.end() && it->second.used && it->second.tripWhat == "party")
+        {
+            foldMeetHold(it->second, tick, holding);
+        }
+    }
+    holdFarmWalkClock(charId, tick, holding, why);
+}
+
+void holdRouteClocks(const uint32 charId, const timer::time_point tick, const bool holding)
+{
+    const auto found = gWalks.find(charId);
+    if (found == gWalks.end() || !found->second.used)
+    {
+        return;
+    }
+    // The release edge's gap is still the fight. Fold it as a pause, the same as each holding tick.
+    (void)holding;
+    foldBridgeClock(found->second, tick, true);
+    if (!partyWalkLabel(found->second.tripWhat))
+    {
+        return;
+    }
+    found->second.routeTick = tick;
+    if (!found->second.progressOn)
+    {
+        return;
+    }
+    found->second.progressAt      = tick;
+    found->second.progressCheck   = tick;
+    found->second.progressHasPrev = false;
+    if (const auto* PChar = zoneutils::GetChar(charId); PChar != nullptr)
+    {
+        found->second.progressPos = PChar->loc.p;
+    }
+}
+
+auto meetErrandWaits(Bot& bot, const std::string_view errand) -> bool
+{
+    if (!meetKeepsTripOn() || !meetkeep::soloErrand(errand))
+    {
+        return false;
+    }
+    if (meetkeep::missionClearsMeet(true, bot.goalSteer, bot.goalLeveling))
+    {
+        return false;
+    }
+    const auto kind = meetWalkKind(bot.charId);
+    if (!meetkeep::meetRouteHeld(bot.partyMeet.has_value(), kind))
+    {
+        return false;
+    }
+    const auto progress = sampleMeetProgress(bot);
+    if (meetkeep::meetTripStalled(progress))
+    {
+        if (noteMeetStalled(bot.charId, bot.meetTripGen))
+        {
+            auto* PChar = bot.entity();
+            if (PChar != nullptr && PChar->loc.zone != nullptr)
+            {
+                const auto& at = PChar->loc.p;
+                ShowInfoFmt("bots: {} meet trip stalled in {} at {:.1f},{:.1f},{:.1f}, errands resume", bot.name, zoneLabel(PChar->getZone()), at.x, at.y, at.z);
+            }
+            else
+            {
+                ShowInfoFmt("bots: {} meet trip stalled, errands resume", bot.name);
+            }
+        }
+        return false;
+    }
+    if (noteMeetKept(bot.charId, bot.meetTripGen, errand))
+    {
+        ShowInfoFmt("bots: {} keeps the meet trip ({} waits)", bot.name, errand);
+    }
+    return true;
+}
+
+void endPartyWalk(Bot& bot)
+{
+    if (!meetKeepsTripOn())
+    {
+        return;
+    }
+    if (routeNamed(bot.charId, "party"))
+    {
+        endRoute(bot.charId);
+    }
+}
+
 auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_point tick, const std::string_view what, Bot* bot, PacketSystem* packets, const position_t& goalAt) -> RouteMove
 {
     if (PChar == nullptr)
@@ -9678,6 +13672,15 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     noteCrystalZone(PChar);
     if (PChar->getZone() == zone)
     {
+        // Another owner's walk is leaving this zone. Do not drop it, and do not report Arrived:
+        // routeFree and a few callers end the route on Arrived.
+        if (foreignWalk(PChar->id, what, true, zone))
+        {
+            return RouteMove::Kept;
+        }
+        // In the goal, and not still on the voyage: a boarded trip lands here. The hop loop below is not reached.
+        const bool dead = PChar->PAI != nullptr && PChar->isDead();
+        landRideAshore(PChar->id, !onAnyVoyage(static_cast<uint16>(PChar->getZone())), dead);
         if (const auto it = gWalks.find(PChar->id); it != gWalks.end() && it->second.at < it->second.hops.size())
         {
             const auto& hop = it->second.hops[it->second.at];
@@ -9741,28 +13744,46 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         }
         if (pauseStep(seen) == PauseStep::Wait)
         {
-            // A real fight is not a stall, and the walk is still being driven (the idle-stand exemption
-            // reads routeTick). Without this, the first tick after a fight at the stand would count the
-            // whole fight against the walk.
-            if (const auto found = gWalks.find(PChar->id); found != gWalks.end() && found->second.used && partyWalkLabel(what) && found->second.tripWhat == what)
+            // B off: the old yield. B on: follow, camp, and any caller the pause does not own still stop.
+            // A crossing does not. A walker the pause skips does not yield again after the five-minute release.
+            bool yield = true;
+            if (planArbiterB())
             {
-                found->second.routeTick = tick;
-                if (found->second.progressOn)
-                {
-                    found->second.progressAt      = tick;
-                    found->second.progressCheck   = tick;
-                    found->second.progressPos     = PChar->loc.p;
-                    found->second.progressHasPrev = false;
-                }
+                yield = arbiter::routeYieldStops(true, routeMidCross(PChar), what);
             }
-            return RouteMove::Moving;
+            if (yield)
+            {
+                // A real fight is not a stall, and the walk is still being driven (the idle-stand exemption
+                // reads routeTick). Without this, the first tick after a fight at the stand would count the
+                // whole fight against the walk. A bridge in the gap pauses its own 60 s the same way.
+                if (const auto found = gWalks.find(PChar->id); found != gWalks.end() && found->second.used)
+                {
+                    foldBridgeClock(found->second, tick, true);
+                    if (partyWalkLabel(what) && found->second.tripWhat == what)
+                    {
+                        found->second.routeTick = tick;
+                        if (found->second.progressOn)
+                        {
+                            found->second.progressAt      = tick;
+                            found->second.progressCheck   = tick;
+                            found->second.progressPos     = PChar->loc.p;
+                            found->second.progressHasPrev = false;
+                        }
+                    }
+                    holdPartyMeetClocks(PChar->id, tick, true, "fight");
+                }
+                return RouteMove::Moving;
+            }
         }
-        // Not engaged, so there is no attack state to end: the leftover target is all that pauses the walk.
-        PChar->setBattleTarget(std::nullopt);
-        if (PChar->animation == xi::Animation::Attack)
+        else
         {
-            PChar->animation = xi::Animation::None;
-            PChar->updatemask |= UPDATE_HP;
+            // Not engaged, so there is no attack state to end: the leftover target is all that pauses the walk.
+            PChar->setBattleTarget(std::nullopt);
+            if (PChar->animation == xi::Animation::Attack)
+            {
+                PChar->animation = xi::Animation::None;
+                PChar->updatemask |= UPDATE_HP;
+            }
         }
     }
 
@@ -9776,6 +13797,12 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                               (static_cast<bool>(it->second.search) || !it->second.hops.empty());
         if (!underway)
         {
+            // Failed makes routeFree (and citizen, and the meet) end the route. A walk another
+            // owner still holds is not this refusal.
+            if (foreignWalk(PChar->id, what, false, zone))
+            {
+                return RouteMove::Kept;
+            }
             return RouteMove::Failed;
         }
     }
@@ -9796,12 +13823,79 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             keptGoal = true;
         }
     }
-    if (!walk.used || walk.goal != goal)
+    // MEET_KEEPS_TRIP: do not hand this party-meet walk to a solo errand. The hops stay.
+    if (bot != nullptr && walk.used && walk.tripWhat == "party")
     {
+        const bool newGoal = walk.goal != goal;
+        const bool relabel = !what.empty() && what != walk.tripWhat;
+        if ((newGoal || relabel) && meetErrandWaits(*bot, what))
+        {
+            return RouteMove::Kept;
+        }
+    }
+    // PLAN_ARBITER_A: a different owner starts a fresh walk. An unstamped walk's label is its owner.
+    // Off, both kinds stay None and the walk is not reset for ownership.
+    auto       heldNow      = arbiter::PlanKind::None;
+    auto       incomingKind = arbiter::PlanKind::None;
+    const bool ownerFresh   = [&]() -> bool
+    {
+        if (!planArbiterA())
+        {
+            return false;
+        }
+        if (walk.used)
+        {
+            heldNow = heldKind(walk);
+        }
+        if (!what.empty())
+        {
+            incomingKind = arbiter::kindOf(what);
+        }
+        return arbiter::relabelFresh(heldNow, incomingKind);
+    }();
+    // More than 3 fresh restarts in a minute: alternating owners would never finish the search.
+    const bool keepWalk = ownerFresh && keepOwnerFlip(PChar, heldNow, incomingKind, tick);
+    // RIDE_KEEP (default false): the bot is in the departure zone with the ride hop current (ticket, dock walk or wait)
+    // and the new goal lies across the same ride. The walk keeps its hops up to the ride and its ride state; the landing
+    // plans again toward the new goal. Off: the old path below (a new walk).
+    if (!ownerFresh && walk.used && walk.goal != goal && rideKeepOn() && keepsRide(walk, PChar, goal))
+    {
+        const std::string_view newWhat = what.empty() ? std::string_view(walk.tripWhat) : what;
+        ShowInfoFmt("bots: {} keeps the {} on a goal change ({} {} -> {} {})", PChar->getName(), rideNameOf(walk.hops[walk.at].warp.index), walk.tripWhat,
+                    zoneLabel(walk.goal), newWhat, zoneLabel(goal));
+        // Same as a replaced walk: a discarded free-time trip does not leave its fallback count.
+        if (moveFreeLabel(walk.tripWhat))
+        {
+            gFallback.erase(PChar->id);
+        }
+        walk.hops.resize(walk.at + 1);
+        walk.goal     = goal;
+        walk.goalAt   = position_t{}; // the old goal's spot; the caller's new spot is stored below
+        walk.rideKept = true;
+    }
+    if (!keepWalk && (!walk.used || walk.goal != goal || ownerFresh))
+    {
+        if (ownerFresh)
+        {
+            noteHandover(PChar, heldNow, incomingKind, what);
+        }
         // A discarded free-time walk must not leave its warp count for the next trip.
         if (walk.used)
         {
-            noteUnboardedRide(walk, PChar->getName(), "plan replaced");
+            // Log only: the trip label, old goal -> new goal (the ledger adds the ride phase). No line here: a next plan
+            // with the same ride is the same trip, any other plan logs the drop. A boarded trip lands only once ashore;
+            // still on the ship, the unloading zone-in lands it.
+            if (gRideLedger.aboard(PChar->id))
+            {
+                const bool dead = PChar->PAI != nullptr && PChar->isDead();
+                landRideAshore(PChar->id, !onAnyVoyage(static_cast<uint16>(PChar->getZone())), dead);
+            }
+            else if (gRideLedger.unboarded(PChar->id))
+            {
+                const std::string_view newWhat = what.empty() ? std::string_view(walk.tripWhat) : what;
+                noteUnboardedRide(walk, PChar->getName(),
+                                  fmt::format("plan replaced: {} {} -> {} {}", walk.tripWhat, zoneLabel(walk.goal), newWhat, zoneLabel(goal)));
+            }
             if (moveFreeLabel(walk.tripWhat))
             {
                 gFallback.erase(PChar->id);
@@ -9814,7 +13908,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         // never reaches the planner (a hold, the deck) does not age on the minute line.
         // Only a wait still queued (no slice yet) keeps its place: a search that was being served and is replaced
         // starts a new wait, so a follow goal that keeps moving does not carry one stamp forever.
-        const bool kept        = walk.used && planLive(walk, tick) && walk.planSlices == 0;
+        const bool kept        = !ownerFresh && walk.used && planLive(walk, tick) && walk.planSlices == 0;
         const auto waitedSince = kept ? walk.planSince : timer::time_point{};
         const auto waitedAsk   = kept ? walk.planAsk : timer::time_point{};
         if (walk.used && walk.search != nullptr)
@@ -9822,6 +13916,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             ++gMinuteAbandoned;
         }
         walk           = Walk{};
+        // A new walk must not reuse an hours-old farm door. The plan records its own entry once it has hops.
+        if (bot != nullptr)
+        {
+            clearFarmApproach(*bot);
+        }
         walk.id        = PChar->id; // S415 R7: Walk{} cleared it, and resetHop's far-slice leave needs it
         walk.used      = true;
         walk.goal      = goal;
@@ -9830,13 +13929,23 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         walk.planGate  = kept;
     }
     // The caller's spot is in the new zone. Keeping the old goal must not store those coordinates.
-    if (spotSet(goalAt) && !keptGoal)
+    // A capped owner flip keeps the walk that is already searching, label and spot included.
+    if (!keepWalk && spotSet(goalAt) && !keptGoal)
     {
         walk.goalAt = goalAt;
     }
+    // A fight that never reached routeToZone still must not spend the bridge's 60 s.
+    if (walk.bridge.on && walk.routeTick != timer::time_point{} && roadBridgeInGap(walk.bridge.phase) &&
+        stallResumeRestarts(true, std::chrono::duration_cast<std::chrono::milliseconds>(tick - walk.routeTick).count(), thinkCadenceMs()))
+    {
+        foldBridgeClock(walk, tick, true);
+    }
     // A party walk that was not driven for a while (a fight path that returns before routeToZone)
     // restarts its clock, or the first tick back would count that whole gap as standing still.
-    if (walk.progressOn && partyWalkLabel(what.empty() ? std::string_view(walk.tripWhat) : what) &&
+    // A farm walk restarts only when that gap was a fight or a rest, not a ride or a missed tick.
+    const auto drivenLabel = what.empty() ? std::string_view(walk.tripWhat) : what;
+    const bool farmGap     = farmloop::farmGapRestarts(farmWalkFixOn(), drivenLabel == "farm", walk.hopPauseKind);
+    if (walk.progressOn && (partyWalkLabel(drivenLabel) || farmGap) &&
         stallResumeRestarts(true, std::chrono::duration_cast<std::chrono::milliseconds>(tick - walk.routeTick).count(), thinkCadenceMs()))
     {
         walk.progressAt      = tick;
@@ -9847,9 +13956,22 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     walk.routeBot     = bot;
     walk.routePackets = packets;
     walk.routeTick    = tick;
-    if (!what.empty())
+    if (!keepWalk && !what.empty())
     {
-        walk.tripWhat = std::string(what);
+        const bool wasClock = perHopClock(walk);
+        const bool wasFarm  = walk.tripWhat == "farm";
+        walk.tripWhat       = std::string(what);
+        // The old trip start would fail the cap on this same tick once the per-hop clock is gone.
+        if (farmwalk::relabelResetsClock(farmWalkFixOn(), wasClock, perHopClock(walk), wasFarm, walk.tripWhat == "farm"))
+        {
+            walk.started      = tick;
+            walk.hopPauseAt   = {};
+            walk.hopBudgetHop = static_cast<std::size_t>(-1);
+        }
+    }
+    if (planArbiterA() && !keepWalk)
+    {
+        stampOwner(walk);
     }
     if (partyClosed(walk.tripWhat))
     {
@@ -9876,6 +13998,11 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 // The voyage is not the next walk's clock.
                 walk.started = tick;
             }
+            // Log only: a deck crossing ends here for the ride ledger.
+            if (walk.deckZone != 0)
+            {
+                gRideLedger.land(PChar->id);
+            }
             walk.deckZone   = 0;
             walk.deckSince  = {};
             walk.deckGaveUp = false;
@@ -9887,12 +14014,21 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 walk.deckZone   = here;
                 walk.deckSince  = tick;
                 walk.deckGaveUp = false;
+                // Log only: aboard with no ride hop current (the walk was replaced or its plan dropped as the ship came
+                // in). The hourly ride line counts it as boarded, once per trip.
+                if (gRideLedger.deck(PChar->id, PChar->getName(), tickMs(tick)))
+                {
+                    ShowInfoFmt("bots: {} is aboard in {} with no ride hop (deck crossing, counted as boarded)", PChar->getName(),
+                                zoneLabel(PChar->getZone()));
+                }
             }
             // A few voyage lengths, then the hop cap and the rest-of-trip fallback run again.
             if (!walk.deckGaveUp && tick - walk.deckSince < deckWaitLimit(here))
             {
                 // S415 R8: dropSearch also leaves the planner's FIFO (planSince stayed set here before, a ghost waiter).
                 dropSearch(walk);
+                // The farm hop log names this hop. Clearing first left it with nothing to name.
+                holdPartyMeetClocks(PChar->id, tick, true, "ride");
                 walk.hops.clear();
                 walk.at         = 0;
                 walk.announced  = false;
@@ -9947,7 +14083,16 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     const bool exitService = onService && walk.hops[walk.at].kind == HopKind::Exit;
     const bool rideWait    = walk.ride.boarded || walk.ride.phase == RidePhase::Waiting || walk.ride.phase == RidePhase::Aboard ||
                           onAnyVoyage(static_cast<uint16>(PChar->getZone()));
-    if (rideAhead && !rideWait && !exitService)
+    // FARM_WALK_FIX: a farm walk uses that same per-hop clock. The trip clock stays for every other label.
+    if (perHopClock(walk))
+    {
+        walk.dockApproach = {};
+        if (const auto why = partyHopOver(walk, PChar, tick); !why.empty())
+        {
+            return failRoute(PChar->id, PChar->getName(), why.c_str());
+        }
+    }
+    else if (rideAhead && !rideWait && !exitService)
     {
         if (walk.dockApproach == timer::time_point{})
         {
@@ -9962,11 +14107,30 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
     {
         walk.dockApproach = {};
     }
-    if (!onService && !rideAhead && walk.started != timer::time_point{} && tick - walk.started >= cap)
+    if (!perHopClock(walk) && !onService && !rideAhead && walk.started != timer::time_point{} && tick - walk.started >= cap)
     {
         return failRoute(PChar->id, PChar->getName(), "over the hop cap");
     }
+    if (walk.farmDropHops)
+    {
+        walk.farmDropHops = false;
+        walk.hops.clear();
+        walk.at           = 0;
+        walk.progressOn   = false;
+        walk.meshSet      = false;
+        walk.hopClock     = {};
+        walk.hopPauseAt   = {};
+        walk.hopBudgetHop = static_cast<std::size_t>(-1);
+    }
 
+    // It joined a party on the way: a free road chosen while nobody waited is planned again with the party's clock. Not on a ride.
+    if (walk.plannedAlone && PChar->PParty != nullptr && !rideWait && walk.warp.phase == WarpPhase::Idle &&
+        !onAnyVoyage(static_cast<uint16>(PChar->getZone())) && (walk.freeRoad || (walk.search && walk.search->fund.on)))
+    {
+        walk.plannedAlone = false;
+        walk.freeRoad     = false;
+        dropPaidPlan(walk, "joined a party");
+    }
     if (!walk.search && walk.hops.empty())
     {
         // Each member searches for itself. A goal that just changed still waits out the gap, and a full tick budget waits one tick.
@@ -10019,7 +14183,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 const auto overMin  = walk.overSec / 60.0f;
                 const auto from     = PChar->getZone();
                 const std::string what{ walk.tripWhat };
-                dropPaidPlan(walk);
+                dropPaidPlan(walk, "over the hop cap, unblock warp");
                 if (const auto moved = travelHop(walk, PChar, goalZone, goalSpot); moved == RouteMove::Zoning || moved == RouteMove::Failed)
                 {
                     if (moved == RouteMove::Zoning)
@@ -10032,9 +14196,20 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 return failRoute(PChar->id, PChar->getName(), fmt::format("over the hop cap ({} -> {}, warp refused)", zoneLabel(from), zoneLabel(goalZone)));
             }
             noteHopDeny(PChar->id, PChar->getZone(), walk.goal);
+            if (walk.meetPlanRefuse)
+            {
+                const auto nMin = static_cast<int>(walk.overSec / 60.0f + 0.5f);
+                const auto mMin = static_cast<int>((walk.meetBudgetSec + 59.0f) / 60.0f);
+                return failRoute(PChar->id, PChar->getName(),
+                                 fmt::format("over the hop cap: {} min of {} planned, hop 0 of {}", nMin, mMin, walk.meetHopCount));
+            }
             noteOverPair(PChar, walk);
             // S415 R52: the pair and the price (the evidence had no goal for the refusals). The prefix is unchanged.
-            const auto capMin = questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes());
+            auto capMin = questgroup::tripCapMinutes(questTripsOn(), walk.tripWhat, moveHopMinutes(), questTripMinutes());
+            if (meetWalkFixOn() && walk.tripWhat == "party")
+            {
+                capMin = static_cast<int>(meetTripMaxMinutes());
+            }
             // S415 R52c (review 11): overSec is the goal's price from this search (beginSearch clears it); 0 means the search
             // ended over the cap without reaching the goal, so the line says "> cap".
             const auto price = walk.overSec > 0.0f ? fmt::format("{:.0f} min > {} min", walk.overSec / 60.0f, capMin) : fmt::format("over {} min", capMin);
@@ -10079,6 +14254,22 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 {
                     ShowInfoFmt("bots: {} lands in {}", PChar->getName(), zoneLabel(PChar->getZone()));
                 }
+                if (planned.kind == HopKind::Ride)
+                {
+                    // Log only: the ledger's trip ends on the landing. In the landing zone without a boarding is a drop.
+                    if (!gRideLedger.land(PChar->id))
+                    {
+                        noteUnboardedRide(walk, PChar->getName(), "in the landing zone without boarding");
+                    }
+                    // RIDE_KEEP: the kept ride was this plan's last hop. Plan again from the landing toward the goal the
+                    // ride was kept for (the same steps as a landed fallback warp). `planned` is not read after this.
+                    if (walk.rideKept)
+                    {
+                        dropPaidPlan(walk, "kept ride landed");
+                        beginSearch(walk, PChar);
+                        return RouteMove::Moving;
+                    }
+                }
                 advanceHop(walk, HopClear{ .ride = true });
                 // The voyage is not the next walk's clock. Restart it so the cap does not fire for the walk already done.
                 walk.started = tick;
@@ -10100,7 +14291,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
             if (PChar->getZone() != link.from)
             {
-                dropPaidPlan(walk);
+                dropPaidPlan(walk, "in a zone the plan did not enter");
                 return RouteMove::Moving;
             }
             return runMenuHop(walk, PChar, bot, packets, planned, tick, "mission");
@@ -10127,7 +14318,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
             if (PChar->getZone() != link.from)
             {
-                dropPaidPlan(walk);
+                dropPaidPlan(walk, "in a zone the plan did not enter");
                 return RouteMove::Moving;
             }
             if (!walk.announced)
@@ -10182,8 +14373,20 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         if (PChar->getZone() != hop.from)
         {
             // Homepoint, or a zone this plan did not enter. A new plan from here, not the stuck replan.
-            dropPaidPlan(walk);
+            dropPaidPlan(walk, "in a zone the plan did not enter");
             return RouteMove::Moving;
+        }
+        if (farmWalkFixOn() && walk.tripWhat == "farm" && walk.routeBot != nullptr &&
+            farmLineBanned(PChar->id, walk.routeBot->farmItem, static_cast<uint16>(walk.goal), hop.lineId, tick))
+        {
+            // The same skip a shop or citizen uses when this door will not do. The trip ends only
+            // when no other door into this hop's zone is left.
+            if (takeNextLine(walk, PChar, hop, lineIndex))
+            {
+                walk.progressOn = false;
+                continue;
+            }
+            return failRoute(PChar->id, PChar->getName(), "banned line");
         }
 
         if (!walk.announced)
@@ -10254,6 +14457,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 {
                     walk.progressOn   = true;
                     walk.progressHop  = walk.at;
+                    walk.progressPlan = walk.stallLeg;
                     walk.progressAt   = tick;
                     walk.progressDist = distance(PChar->loc.p, hop.origin, true);
                     walk.progressPos  = PChar->loc.p;
@@ -10304,6 +14508,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             walk.progressHasPrev = false;
             walk.progressOn   = true;
             walk.progressHop  = walk.at;
+            walk.progressPlan = walk.stallLeg;
             // The line leaves this process. Land in the camp zone, not the first zone past the gate.
             if (campLeavesMap(walk, hop.to))
             {
@@ -10371,7 +14576,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 return RouteMove::Moving;
             }
             // This process is about to lose the bot. The next map plans again from the arrival.
-            noteLineCross(lineIndex, tick);
+            noteLineCross(walk.tripWhat, lineIndex, tick);
             gCityStuck.erase(PChar->id);
             if (splitMode() && !zoneLocal(hop.to))
             {
@@ -10394,6 +14599,12 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
         // S415 R2: a None judged from far away is judged again near the line too. From across the zone the bot's floor
         // is 12-27 yalms off the line's, so lineStandPoint answered None for 64 of 65 stalls. This re-judge is final
         // (meshFar is cleared): None again keeps the no-stand branch, now from within kMeshResnapNear.
+        // On the sampled gap the stall clock does not run, and the stand is not re-judged from off the mesh.
+        if (roadBridgeSkipsStall(walk.bridge.on, walk.bridge.phase))
+        {
+            farLineWalk(walk, PChar, hop, lineIndex, tick);
+            return RouteMove::Moving;
+        }
         if (noStandResnap(walk.meshSet && !walk.meshOk, walk.meshLine == lineIndex, walk.meshFar, distance(PChar->loc.p, hop.origin, true), kMeshResnapNear))
         {
             walk.meshSet   = false;
@@ -10413,6 +14624,10 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             else
             {
                 walk.resnapOld.reset();
+                if (walk.meshLine != lineIndex)
+                {
+                    walk.standBack = false;
+                }
                 walk.meshSet  = true;
                 walk.meshLine = lineIndex;
                 walk.stepOn   = false;
@@ -10430,7 +14645,16 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                                     distance(PChar->loc.p, hop.origin, true), PChar->loc.p.y - hop.origin.y);
                     }
                 }
-                if (at.take == MeshTake::Point)
+                // A via row with a goal (farViaBeforeStand): no stand from this far, so the via walk below runs. noStandResnap judges it
+                // again near the line. MOVE_FALLBACK 0 has no far walk, so it keeps the stand.
+                const auto viaZone   = static_cast<uint16>(PChar->getZone());
+                const bool viasFirst = moveFallbackSeconds() > 0 && farViaLive(viaZone) &&
+                                       farViaBeforeStand(farViaRow(viaZone, hop.tag), PChar->loc.p.x, PChar->loc.p.z,
+                                                         distance(PChar->loc.p, hop.origin, true), kMeshResnapFar);
+                // FAR_DEEP_SEARCH: the same from far away on any line, so the deeper plan is asked before the stand is walked to.
+                const bool deepFirst = moveFallbackSeconds() > 0 && !walk.standBack && fardeep::plannerBeforeStand(farDeepOn(), distance(PChar->loc.p, hop.origin, true));
+                walk.standPutOff     = deepFirst && !viasFirst && at.take == MeshTake::Point;
+                if (at.take == MeshTake::Point && !viasFirst && !deepFirst)
                 {
                     walk.meshOk = true;
                     walk.meshAt = at.point;
@@ -10473,9 +14697,9 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             if (moveFallbackSeconds() > 0 &&
                 noStandInRange(campWalkFromTownFixOn(), distance(PChar->loc.p, hop.origin, true), kLineRange) == NoStandStep::Walk)
             {
-                if (progressStalled(walk, PChar, hop.origin, tick))
+                if (progressStalled(walk, PChar, hop.origin, tick, false, farmRoutePocket(walk, PChar, lineIndex)))
                 {
-                    if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, false, false)) // WALKS2 C
+                    if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, farmDeadEnd(walk, PChar, hop), false)) // WALKS2 C
                     {
                         return *crossed;
                     }
@@ -10483,6 +14707,15 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                     if (anotherExit())
                     {
                         continue;
+                    }
+                    const auto farmAct = applyFarmStall(walk, PChar, hop, lineIndex);
+                    if (farmAct == FarmStallDone::Retry)
+                    {
+                        continue;
+                    }
+                    if (farmAct == FarmStallDone::Fail)
+                    {
+                        return RouteMove::Failed;
                     }
                     logPartyStall(walk, PChar, hop, "no stand");
                     if (partyStallRetry(walk, PChar, hop, lineIndex))
@@ -10495,6 +14728,16 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
                 if (walk.meshFar)
                 {
                     farLineWalk(walk, PChar, hop, lineIndex, tick);
+                    const bool planned = walk.farLine == lineIndex && walk.farHop == walk.at && walk.farPlanAt != timer::time_point{};
+                    if (fardeep::backToStand(walk.standPutOff, planned, farRouteFollowed(walk.farKind, walk.farChainOn), walk.farPend.on || walk.farPend.begun))
+                    {
+                        // Judged again next tick, from here: the stand walk, as with the switch off.
+                        walk.standPutOff = false;
+                        walk.standBack   = true;
+                        walk.meshSet     = false;
+                        walk.meshFar     = false;
+                        ShowInfoFmt("bots: {} far plan to zone line {} failed, back to its stand", PChar->getName(), hop.tag);
+                    }
                     return RouteMove::Moving;
                 }
                 moveToward(PChar, hop.origin, noStandStepWithin(lineFlat, kLineRange, kLineStand), tick);
@@ -10538,9 +14781,9 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             walk.stepOnHop  = walk.at;
         }
         const bool stepOnLine = walk.stepOn && walk.stepOnLine == lineIndex && walk.stepOnHop == walk.at;
-        if (progressStalled(walk, PChar, stepOnLine ? hop.origin : walk.meshAt, tick, true))
+        if (progressStalled(walk, PChar, stepOnLine ? hop.origin : walk.meshAt, tick, true, farmRoutePocket(walk, PChar, lineIndex)))
         {
-            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, atStand || stepOnLine, false)) // WALKS2 C
+            if (const auto crossed = deadLineCross(walk, PChar, hop, lineIndex, tick, atStand || stepOnLine || farmDeadEnd(walk, PChar, hop), false)) // WALKS2 C
             {
                 return *crossed;
             }
@@ -10548,6 +14791,15 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             if (anotherExit())
             {
                 continue;
+            }
+            const auto farmAct = applyFarmStall(walk, PChar, hop, lineIndex);
+            if (farmAct == FarmStallDone::Retry)
+            {
+                continue;
+            }
+            if (farmAct == FarmStallDone::Fail)
+            {
+                return RouteMove::Failed;
             }
             logPartyStall(walk, PChar, hop, stepOnLine ? "step-on" : "stand");
             if (partyStallRetry(walk, PChar, hop, lineIndex))
@@ -10583,7 +14835,7 @@ auto routeToZone(CCharEntity* PChar, const xi::ZoneId zone, const timer::time_po
             }
             return replan(PChar->id, PChar->getName(), hop.origin, HopKind::Line, lineIndex);
         }
-        moveToward(PChar, goal.point, kLineStand, tick);
+        moveToward(PChar, goal.point, goal.stop, tick);
         return RouteMove::Moving;
     }
 
@@ -10638,7 +14890,8 @@ auto routeFree(CCharEntity* PChar, const xi::ZoneId zone, const position_t& pos,
     }
     const auto step = routeToZone(PChar, zone, tick, what, bot, packets, pos);
     // Arrival only drops the walk. The fallback count has to go too, or the next errand inherits it.
-    if (step == RouteMove::Arrived || step == RouteMove::Failed)
+    // A walk another owner still holds is not this arrival or this hop-cap refusal.
+    if ((step == RouteMove::Arrived || step == RouteMove::Failed) && !foreignWalk(PChar->id, what, false, zone))
     {
         endRoute(PChar->id);
     }

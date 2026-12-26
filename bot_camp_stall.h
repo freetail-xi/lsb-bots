@@ -1,8 +1,9 @@
 #pragma once
 
-// CAMP_STALL_GUARD (default false). A camp's clock steps only while its named puller is inside pull().
-// These decisions are the guard's: a puller who cannot look, a look that has gone quiet, and a head-out
-// that ran out of time inside the camp zone. The header compiles alone (tests/camp_stall_test.cc).
+// A camp's clock steps only while its named puller is inside pull() (always on since 41.5.57).
+// These decisions are the guard's: a puller who cannot look, a look that has gone
+// quiet, and a head-out that ran out of time inside the camp zone. The header compiles alone
+// (tests/camp_stall_test.cc).
 
 #include <cstdint>
 #include <span>
@@ -80,10 +81,10 @@ inline auto lookWhy(const std::uint32_t pullerId, const std::span<const Member> 
 // True when the stall guard should drop the camp. lookAt is the last stage stamp (0: none). since is the
 // anchor when lookAt is 0 (the camp gathered, or when the puller was named); 0 with lookAt 0 is not stale.
 // since < 0: a pull is out, which is never a stalled look. Exactly kNoLookMs is not stale (the drop is
-// "last look > 10 min"). Off is never stale.
-inline auto lookStale(const std::int64_t now, const std::int64_t lookAt, const std::int64_t since, const bool on) -> bool
+// "last look > 10 min").
+inline auto lookStale(const std::int64_t now, const std::int64_t lookAt, const std::int64_t since) -> bool
 {
-    if (!on || since < 0)
+    if (since < 0)
     {
         return false;
     }
@@ -99,22 +100,17 @@ inline auto lookStale(const std::int64_t now, const std::int64_t lookAt, const s
     return now - at > kNoLookMs;
 }
 
-// A head-out that hits its cap inside the camp zone, short of the spot. Off: that cap was counted as
-// arrived, so the two-failure re-pick never saw it. On: it is a failed walk.
-inline auto inZoneCapFails(const bool on, const bool capped, const bool arrived, const bool inZone) -> bool
+// A head-out that hits its cap inside the camp zone, short of the spot, is a failed walk.
+inline auto inZoneCapFails(const bool capped, const bool arrived, const bool inZone) -> bool
 {
-    if (!on)
-    {
-        return false;
-    }
     return capped && !arrived && inZone;
 }
 
 // A stale puller is renamed only for a bot-only party whose camp was not ordered. A real player's
 // puller, and a set_camp pull, stay as they are.
-inline auto replaceStalePuller(const bool on, const bool stale, const bool realPlayer, const bool ordered) -> bool
+inline auto replaceStalePuller(const bool stale, const bool realPlayer, const bool ordered) -> bool
 {
-    if (!on || !stale || realPlayer || ordered)
+    if (!stale || realPlayer || ordered)
     {
         return false;
     }
@@ -122,14 +118,14 @@ inline auto replaceStalePuller(const bool on, const bool stale, const bool realP
 }
 
 // Fighting, raising or resting refreshes the look, so the 10 minutes start when the party is free.
-inline auto refreshLook(const bool on, const bool busy) -> bool
+inline auto refreshLook(const bool busy) -> bool
 {
-    return on && busy;
+    return busy;
 }
 
-inline auto lookStampWhileBusy(const std::int64_t now, const std::int64_t lookAt, const bool busy, const bool on) -> std::int64_t
+inline auto lookStampWhileBusy(const std::int64_t now, const std::int64_t lookAt, const bool busy) -> std::int64_t
 {
-    if (refreshLook(on, busy))
+    if (refreshLook(busy))
     {
         return now;
     }

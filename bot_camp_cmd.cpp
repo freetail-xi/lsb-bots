@@ -17,6 +17,7 @@
 //
 
 #include "bots.h"
+#include "bot_band_camps.h"
 
 #include "common/database.h"
 #include "common/enum_traits.h"
@@ -486,18 +487,19 @@ auto markAt(const uint32 dbId) -> std::optional<std::size_t>
 
 auto optionalCampHidden(const camps::Spot& spot) -> bool
 {
-    if (campsGusgenOn() || spot.row >= camps::kCamps.size())
+    if (campsGusgenOn() || spot.row >= camps::kAllCamps.size())
     {
         return false;
     }
-    return camps::optionalRow(camps::kCamps[spot.row]);
+    return camps::optionalRow(camps::kAllCamps[spot.row]);
 }
 
+// CAMP_TABLE_WIKI (review round): the kWikiCamps bands count too (kAllCamps), so a mark on a wiki-only band is kept.
 auto overlapsBand(const uint16 zone, const uint8 lo, const uint8 hi) -> bool
 {
-    for (const auto& row : camps::kCamps)
+    for (const auto& row : camps::kAllCamps)
     {
-        if (camps::optionalRow(row) && !campsGusgenOn())
+        if ((camps::optionalRow(row) && !campsGusgenOn()) || !bandcamps::rowOn(row, qufimBandCampsOn(), delkfuttBandCampsOn(), delkfuttTough26On()))
         {
             continue;
         }
@@ -694,8 +696,8 @@ auto lineFromMark(const Mark& mark, const std::string& op, const uint16 here, co
 
 auto lineFromBuilt(const camps::Spot& spot, const std::string& op, const uint16 here, const float x, const float y, const float z) -> SpotLine
 {
-    const auto lo = spot.row < camps::kCamps.size() ? camps::kCamps[spot.row].lo : 0;
-    const auto hi = spot.row < camps::kCamps.size() ? camps::kCamps[spot.row].hi : 0;
+    const auto lo = spot.row < camps::kAllCamps.size() ? camps::kAllCamps[spot.row].lo : 0;
+    const auto hi = spot.row < camps::kAllCamps.size() ? camps::kAllCamps[spot.row].hi : 0;
     SpotLine   line;
     line.op   = op;
     line.id   = fmt::format("{}", spot.id);

@@ -937,4 +937,59 @@ inline auto syncOf(const SyncFacts& facts) -> SyncChoice
     return SyncChoice{ SyncStep::Apply, SyncFail::None, facts.block };
 }
 
+// FILLER_HEAL_FIX. Level Sync caps the max MP and clamps the MP left to it, so a drop from the cap is full.
+// A rise (a re-sync to a higher designee, or CParty::RefreshSync when the designee levels) keeps the old MP
+// number in a bigger pool and never refills it; a bot that levels up is refilled. lastLevel 0: first landing.
+inline auto mpTopUp(const int lastLevel, const int level, const int mp, const int maxMp) -> bool
+{
+    if (level <= 0 || maxMp <= 0 || mp >= maxMp)
+    {
+        return false;
+    }
+    return lastLevel == 0 || level > lastLevel;
+}
+
+// FILLER_HEAL_FIX (FILLERMP). Setup teaches a filler every WHM spell to 75 (learnSpells), so synced to 22-28 it keeps
+// Protect, Shell and Regen up on the party (support), which a NATURAL_MAGIC WHM of that level has not bought (no enhancing
+// skill row at all on the test server). That MP goes before the cures. A filler buffs only with this much MP left.
+inline constexpr int kBuffMPP = 80;
+
+inline auto buffMpOk(const int mpp) -> bool
+{
+    return mpp >= kBuffMPP;
+}
+
+// "skips Cure (...)" when no cure goes. reserveHeld: some cure is paid for and only the in-fight reserve holds it.
+inline auto cureSkipText(const bool fixOn, const bool reserveHeld) -> const char*
+{
+    return fixOn && reserveHeld ? "MP reserve" : "no MP";
+}
+
+// The hour's heal counts. Index 0 is fillers, 1 everyone else. Skips are the logged lines.
+struct HealNums
+{
+    std::int64_t mpSum{};
+    int          mpSamples{};
+    int          noMp[2]{};
+    int          reserve[2]{};
+    int          topUps{};
+};
+
+// The text after "bots: ".
+inline auto healLine(const HealNums& nums) -> std::string
+{
+    std::string line = "filler heal: filler MP at camp ";
+    if (nums.mpSamples > 0)
+    {
+        line += "avg " + std::to_string(nums.mpSum / nums.mpSamples) + "% (" + std::to_string(nums.mpSamples) + " looks)";
+    }
+    else
+    {
+        line += "n/a";
+    }
+    line += ", no-MP skips filler " + std::to_string(nums.noMp[0]) + " / other " + std::to_string(nums.noMp[1]) + ", MP-reserve skips filler " +
+            std::to_string(nums.reserve[0]) + " / other " + std::to_string(nums.reserve[1]) + ", top-ups " + std::to_string(nums.topUps);
+    return line;
+}
+
 } // namespace bots::filler

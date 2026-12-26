@@ -21,17 +21,25 @@
 //
 
 #include "bots.h"
+#include "bot_trust_walk.h"
 
 #include "bot_artifact.h"
 #include "bot_qlog.h"
 #include "bot_job_data.h"
 #include "bot_mission_data.h"
+#include "bot_npc_reach.h"
 #include "bot_party_ready.h"
 #include "bot_prey_window.h"
 #include "bot_quest_group.h"
+#include "bot_quest_fight.h"
 #include "bot_route.h"
+#include "bot_trust_pick.h"
 #include "bot_subjob.h"
+#include "bot_shard.h"
 #include "bot_solo_pick.h"
+#include "bot_farm_unplaced.h"
+#include "bot_turnin_first.h"
+#include "bot_job_nopath.h"
 
 #include "common/logging.h"
 #include "common/utils.h"
@@ -51,6 +59,7 @@
 #include "map/entities/char_entity.h"
 #include "map/entities/mob_entity.h"
 #include "map/entities/npc_entity.h"
+#include "map/entities/trust_entity.h"
 #include "map/item_container.h"
 #include "map/items/item.h"
 #include "map/items/exdata/worn_item.h"
@@ -59,6 +68,7 @@
 #include "map/packet_system.h"
 #include "map/status_effect.h"
 #include "map/packets/c2s/0x01a_action.h"
+#include "map/packets/c2s/0x0dc_config.h"
 #include "map/packets/c2s/0x036_item_transfer.h"
 #include "map/packets/c2s/0x041_trophy_entry.h"
 #include "map/packets/c2s/0x042_trophy_absence.h"
@@ -70,13 +80,17 @@
 #include "map/packets/c2s/0x05c_eventendxzy.h"
 #include "map/packets/c2s/0x05e_maprect.h"
 #include "map/packets/c2s/0x0e8_camp.h"
+#include "map/alliance.h"
 #include "map/party.h"
 #include "map/status_effect_container.h"
 #include "map/treasure_pool.h"
 #include "map/ability.h"
 #include "map/lua/luautils.h"
 #include "map/merit.h"
+#include "map/notoriety_container.h"
 #include "map/recast_container.h"
+#include "map/roe.h"
+#include "map/spell.h"
 #include "map/utils/charutils.h"
 #include "map/utils/itemutils.h"
 #include "map/utils/zoneutils.h"
@@ -92,6 +106,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -99,6 +114,9 @@ namespace bots
 {
 
 auto npcQueuePlace(CCharEntity* self, const position_t& at) -> int;
+
+// Defined with the licence walker, outside the block below.
+void holdLicence(uint32 id, timer::time_point until);
 
 namespace
 {
@@ -288,6 +306,70 @@ auto usable(const CCharEntity* PChar) -> bool
     return PChar != nullptr && PChar->loc.zone != nullptr && !PChar->isDead() && !zoning(PChar) && PChar->status == xi::Status::Normal && !PChar->inMogHouse();
 }
 
+// QUEST_FIGHT_FIX: the park rows (bounded, erased at logout) and the hourly census (bot_quest_fight.h).
+auto questFightBook() -> questfight::Book&
+{
+    static questfight::Book book;
+    return book;
+}
+
+// Other PCs in the party or alliance, alive or KO'd. Trusts are not PCs; a party of one PC is solo for QUEST_FIGHT_FIX.
+auto otherPcs(const CCharEntity* PChar) -> int
+{
+    if (PChar == nullptr || PChar->PParty == nullptr)
+    {
+        return 0;
+    }
+    int  count = 0;
+    auto add   = [&](const CParty* party)
+    {
+        for (const auto* member : party->members)
+        {
+            if (member != nullptr && member != PChar && member->objtype == TYPE_PC) // a KO'd real player is still a party
+            {
+                ++count;
+            }
+        }
+    };
+    if (PChar->PParty->m_PAlliance != nullptr)
+    {
+        for (const auto* party : PChar->PParty->m_PAlliance->partyList)
+        {
+            if (party != nullptr)
+            {
+                add(party);
+            }
+        }
+        return count;
+    }
+    add(PChar->PParty);
+    return count;
+}
+
+// One line an hour while the switch is on, from whichever bot's mission tick looks first after the hour.
+void questFightCensusTick(const timer::time_point tick)
+{
+    static timer::time_point start{};
+    if (!questFightFixOn())
+    {
+        start = {};
+        return;
+    }
+    if (start == timer::time_point{})
+    {
+        start = tick;
+        return;
+    }
+    if (tick - start < std::chrono::hours(1))
+    {
+        return;
+    }
+    auto& book = questFightBook();
+    ShowInfoFmt("bots: {}", questfight::censusText(book.count));
+    book.count = {};
+    start      = tick;
+}
+
 void dropFocus(Bot& bot)
 {
     // A wounds farm that ends here still clears the want and the marker. dropFocus alone used to zero
@@ -301,18 +383,131 @@ void dropFocus(Bot& bot)
     bot.farmGoal    = 0;
 }
 
+// The fight a quest group or a trust call started. One line, then the trusts are released on a later tick.
+void noteQuestGroupEnd(Bot& bot, const questgroup::GroupEnd end, const std::string_view why)
+{
+    if (bot.questAttempt == 0)
+    {
+        return;
+    }
+    std::string names;
+    if (bot.questAttempt >= 2)
+    {
+        for (uint8 i = 0; i < bot.trustListN && i < 5; ++i)
+        {
+            const char* name = trustpick::nameOf(bot.trustList[i]);
+            if (name == nullptr)
+            {
+                continue;
+            }
+            if (!names.empty())
+            {
+                names += ", ";
+            }
+            names += name;
+        }
+    }
+    std::string trusts;
+    if (!names.empty())
+    {
+        trusts = " trusts ";
+        trusts += names;
+    }
+    ShowInfoFmt("bots: {} quest group: {} {} {} ({}){}", bot.name, nationWord(bot.questAttemptNation), bot.questAttemptMission,
+                questgroup::groupEndWord(end), why, trusts);
+    if (questFightFixOn())
+    {
+        auto& count = questFightBook().count;
+        if (end == questgroup::GroupEnd::Won)
+        {
+            ++count.won;
+        }
+        else if (end == questgroup::GroupEnd::Lost)
+        {
+            ++count.lost;
+        }
+        else
+        {
+            ++count.gaveUp;
+        }
+    }
+    bot.questAttempt        = 0;
+    bot.questAttemptNation  = 0;
+    bot.questAttemptMission = 0;
+    bot.questAttemptFact    = 0xFFFF;
+    bot.trustListN          = 0;
+    bot.trustListAt         = 0;
+    bot.trustTried          = false;
+    bot.trustSaid           = false;
+    bot.trustRelease        = true;
+}
+
+void markQuestAttempt(Bot& bot, const uint8 nation, const uint16 mission, const uint16 fact, const bool trusts)
+{
+    if (bot.questAttempt == 0 && questFightFixOn())
+    {
+        ++questFightBook().count.started;
+    }
+    if (trusts)
+    {
+        if (bot.questAttempt == 1)
+        {
+            bot.questAttempt = 3;
+        }
+        else if (bot.questAttempt == 0)
+        {
+            bot.questAttempt = 2;
+        }
+    }
+    else if (bot.questAttempt == 0)
+    {
+        bot.questAttempt = 1;
+    }
+    else if (bot.questAttempt == 2)
+    {
+        bot.questAttempt = 3;
+    }
+    bot.questAttemptNation  = nation;
+    bot.questAttemptMission = mission;
+    bot.questAttemptFact    = fact;
+}
+
+// The client's Release: talk to the trust. The server drops it a couple of seconds later.
+void releaseQuestTrusts(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar == nullptr)
+    {
+        return;
+    }
+    for (auto* trust : PChar->PTrusts)
+    {
+        if (trust != nullptr && !trust->released())
+        {
+            sendTalk(bot, packets, trust->id, trust->targid);
+        }
+    }
+}
+
 void dropTrip(Bot& bot)
 {
     // The Horlais door clock belongs to the limit-break trip. A drop (the leader left the
     // field, the goal changed, a homepoint) has to start the next wait from zero. Leaving
     // the old timestamp makes the next wait look already expired.
+    if (bot.questAttempt != 0)
+    {
+        noteQuestGroupEnd(bot, questgroup::GroupEnd::GaveUp, "trip dropped");
+    }
     if (bot.mission && bot.mission->lb)
     {
         bot.lbDoorAt = {};
     }
-    endRoute(bot.charId);
+    endRoute(bot.charId, arbiter::PlanKind::Mission);
     dropFocus(bot);
     bot.mission.reset();
+    bot.trustTried  = false;
+    bot.trustListN  = 0;
+    bot.trustListAt = 0;
+    bot.trustSaid   = false;
 }
 
 // A failed Walk, Farm, or Bcnm step waits 5, 10, 20, then 40 minutes. Follow and rank keep the short gap.
@@ -422,8 +617,69 @@ void armMissionWait(Bot& bot, const timer::time_point tick)
     ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, waited(bot.missionNext));
 }
 
+// JOBQUEST_NOPATH_FIX (bot_job_nopath.h). Main thread only.
+auto jobNopathBook() -> jobnopath::Book&
+{
+    static jobnopath::Book book;
+    return book;
+}
+
+auto jobNopathMs(const timer::time_point tick) -> std::int64_t
+{
+    return static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(tick.time_since_epoch()).count());
+}
+
+auto jobName(uint8 job) -> const char*;
+
+// JOBQUEST_NOPATH_FIX: a job-quest step that stopped "no path". The step waits on the per-(bot, step) ladder instead
+// of the 30 s gap, and a missing pass, permit or ticket the route named parks that unlock 6 h for this bot.
+// FAMCAP: a "cutscene N unknown" stop waits on the same ladder under its own key (jobnopath::cutsceneKey) and parks nothing.
+void stopJobNoPath(Bot& bot, const timer::time_point tick, const bool cutscene)
+{
+    auto&      book  = jobNopathBook();
+    const auto nowMs = jobNopathMs(tick);
+    auto&      row   = book.bots[bot.charId];
+    const auto job   = row.job; // 0: the licence walk
+    // Outlives `what`, which points into it.
+    std::string need;
+    if (!cutscene)
+    {
+        need = std::move(row.need);
+        row.need.clear();
+    }
+    const auto what = jobnopath::missingFrom(need);
+    if (!what.empty() && job != 0 && jobnopath::park(book, bot.charId, job, what, nowMs))
+    {
+        ShowInfoFmt("bots: {} unlock {} parked {} h: needs {}", bot.name, jobName(job), jobnopath::parkMs(what) / 3'600'000, what);
+    }
+    const auto key    = cutscene ? jobnopath::cutsceneKey(bot.mission->fact) : bot.mission->fact;
+    const auto gapMs  = static_cast<std::int64_t>(std::chrono::milliseconds(checkGap()).count());
+    const auto waits  = jobnopath::stopWaits(book, bot.charId, key, job == 0, what, gapMs);
+    const auto own    = tick + std::chrono::milliseconds(waits.jobMs);
+    if (bot.jobNext < own)
+    {
+        bot.jobNext = own;
+    }
+    // missionNext keeps the short gap: it holds the nation walk too, and only has to stop the next tick restarting.
+    if (bot.missionNext < tick + checkGap())
+    {
+        bot.missionNext = tick + checkGap();
+    }
+    auto seconds = std::chrono::duration_cast<std::chrono::seconds>(bot.jobNext - tick).count();
+    if (waits.licenceMs > 0)
+    {
+        holdLicence(bot.charId, tick + std::chrono::milliseconds(waits.licenceMs));
+        seconds = waits.licenceMs / 1000;
+    }
+    ShowInfoFmt("bots: {} backoff {} seconds before this mission step", bot.name, seconds);
+}
+
 void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why)
 {
+    if (bot.questAttempt != 0)
+    {
+        noteQuestGroupEnd(bot, questgroup::GroupEnd::GaveUp, why);
+    }
     if (bot.mission && bot.mission->lb)
     {
         bot.lbStop = std::string(why);
@@ -446,7 +702,21 @@ void stopTrip(Bot& bot, const timer::time_point tick, const std::string_view why
         what = "subjob quest";
     }
     ShowInfoFmt("bots: {} {} stopped: {}", bot.name, what, why);
-    armMissionWait(bot, tick);
+    const bool cutscene = jobnopath::cutsceneStop(why);
+    if (jobquestNopathFixOn() && (why == "no path" || cutscene) && bot.mission && bot.mission->job && !bot.mission->lb && !bot.mission->af &&
+        !bot.mission->subjob)
+    {
+        stopJobNoPath(bot, tick, cutscene);
+    }
+    else
+    {
+        armMissionWait(bot, tick);
+        // MISSION_TURNIN_FIRST: a stopped nation trip (a farm park is already on missionNext) is a failure, not a start delay.
+        if (bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && !bot.mission->af)
+        {
+            bot.missionFailUntil = bot.missionNext;
+        }
+    }
     dropTrip(bot);
 }
 
@@ -1240,6 +1510,14 @@ void noteMission(Bot& bot, CCharEntity* PChar)
     if (!bot.mission || bot.mission->act == MissionAct::Follow || bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af)
     {
         return;
+    }
+    if (bot.questAttempt != 0 && bot.questAttemptFact != 0xFFFF)
+    {
+        const auto* step = nextFact(PChar, bot.questAttemptNation);
+        if (step == nullptr || factIndex(step) != bot.questAttemptFact)
+        {
+            noteQuestGroupEnd(bot, questgroup::GroupEnd::Won, "step moved on");
+        }
     }
     auto&      trip = *bot.mission;
     const auto cur  = missionLog(PChar, trip.nation).current;
@@ -2137,7 +2415,12 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
                 {
                     // An artifact hop waits on afNext. missionNext would hold the nation walk for the hop window.
                     auto& slot = trip.af ? bot.afNext : trip.subjob ? bot.subjobNext : (trip.job ? bot.jobNext : bot.missionNext);
-                    if (slot < until)
+                    // JOBQUEST_NOPATH_FIX: the licence walk does not read jobNext. Its window goes on its own hold.
+                    if (jobquestNopathFixOn() && trip.job && !trip.lb && !trip.af && !trip.subjob && jobNopathBook().bots[bot.charId].job == 0)
+                    {
+                        holdLicence(bot.charId, until);
+                    }
+                    else if (slot < until)
                     {
                         slot = until;
                     }
@@ -2156,6 +2439,11 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
                     {
                         return Step::Stopped;
                     }
+                }
+                // JOBQUEST_NOPATH_FIX: the pass, permit or ticket the failed route needed, for stopTrip's park.
+                if (jobquestNopathFixOn() && trip.job && !trip.lb && !trip.af && !trip.subjob)
+                {
+                    jobNopathBook().bots[bot.charId].need = std::string(shipDenied(PChar->getZone(), zone, PChar));
                 }
                 stopTrip(bot, tick, "no path");
                 return Step::Stopped;
@@ -2195,6 +2483,11 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
     }
     trip.leftAt = {};
     trip.hops   = 0;
+    // JOBQUEST_NOPATH_FIX: the step's zone is reached, so its no-path ladder starts again at 30 s.
+    if (jobquestNopathFixOn() && trip.job && !trip.lb && !trip.af && !trip.subjob)
+    {
+        jobnopath::succeeded(jobNopathBook(), bot.charId, trip.fact);
+    }
     if (distance(PChar->loc.p, pos) > within)
     {
         // routeToZone reports arrival at the zone line. The walk to the NPC then dies on one blocked
@@ -2226,6 +2519,11 @@ auto goTo(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time
             const auto stalled = trip.walkAt != timer::time_point{} && tick - trip.walkAt >= std::chrono::seconds(fallback);
             if (!trip.walkHop && (walkBlocked(PChar->id, pos) || stalled))
             {
+                if (farProbeOn() || npcReachFixOn())
+                {
+                    ShowInfoFmt("bots: {} mission walk instant in {}: {} ({:.1f} from the goal)", bot.name, prettyName(PChar->loc.zone->getName()),
+                                stalled ? "no gain" : "stuck", distance(PChar->loc.p, pos));
+                }
                 travel(PChar, zone, pos, routeLabel);
                 // A refused travel used to return here, so the bot never walked and the clock never moved.
                 trip.walkHop = true;
@@ -2329,6 +2627,7 @@ void retarget(MissionTrip& trip, const ms::Fact& fact)
     trip.option     = fact.option;
     trip.hops           = 0;
     trip.talkTries      = 0;
+    trip.defaultRetalks = 0;
     trip.talkWaitLogged = false;
     trip.farmNoted      = false;
     trip.bcnmLogged = false;
@@ -3354,6 +3653,18 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
                 ShowInfoFmt("bots: {} {} {}", lead != nullptr ? lead->getName() : PChar->getName(), eventId == ms::kWinEvent ? "won" : "lost", circle->name);
                 bot.mission->bcnmLogged = true;
                 stampParty(PChar, circle->bcnmId, tick, eventId == ms::kWinEvent);
+                if (bot.questAttempt != 0)
+                {
+                    if (eventId == ms::kWinEvent)
+                    {
+                        noteQuestGroupEnd(bot, questgroup::GroupEnd::Won, "battlefield");
+                    }
+                    else
+                    {
+                        noteQuestGroupEnd(bot, questgroup::GroupEnd::Lost, "battlefield");
+                    }
+                    releaseQuestTrusts(bot, packets, PChar);
+                }
             }
         }
         const auto winOpt = eventId == ms::kWinEvent && bot.mission && bot.mission->job && bot.mission->jobWin != 0 ? bot.mission->jobWin : ms::kWinOption;
@@ -3489,6 +3800,22 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         {
             return finishKnown(bot, packets, PChar, 0);
         }
+        // FAMCAP (JOBQUEST_NOPATH_FIX): Morjean's first talk plays his DefaultActions greeting 601 (no finish handler),
+        // the next one the Holy Crest cs 65 or 62 (bot_job_nopath.h). The greeting is cancelled as before and the same
+        // talk is sent once more instead of stopping the trip.
+        if (jobquestNopathFixOn() && !trip.lb && !trip.af && !trip.subjob && PChar->currentEvent->targetEntity != nullptr &&
+            jobnopath::defaultGreetingRetalk(static_cast<uint16>(PChar->getZone()), PChar->currentEvent->targetEntity->id, static_cast<uint16>(eventId),
+                                             trip.expectCsid, trip.defaultRetalks))
+        {
+            ++trip.defaultRetalks;
+            ShowInfoFmt("bots: {} talks again: cutscene {} is {}'s greeting", bot.name, eventId, PChar->currentEvent->targetEntity->getName());
+            endCutscene(bot, packets, PChar, kCancelOption);
+            trip.acted          = false;
+            trip.actedAt        = {};
+            trip.looked         = false;
+            trip.talkWaitLogged = false;
+            return true;
+        }
         if (eventId == 601 && trip.expectCsid != 601 &&
             (PChar->getZone() == xi::ZoneId::Selbina || PChar->getZone() == xi::ZoneId::PortSanDoria ||
              PChar->getZone() == xi::ZoneId::SouthernSanDoria))
@@ -3538,6 +3865,16 @@ auto missionFinish(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const ti
         return true;
     }
     return false;
+}
+
+void noteTrustrc(Bot& bot, const uint8 state, const char* what)
+{
+    if (!questTrustsOn() || what == nullptr || what[0] == '\0' || bot.trustRc == state)
+    {
+        return;
+    }
+    bot.trustRc = state;
+    ShowInfoFmt("bots: trustrc {} {}", bot.name, what);
 }
 
 namespace
@@ -3731,7 +4068,7 @@ auto talkAt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::ti
     return true;
 }
 
-auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const uint16 zone, const position_t& at, const uint32 npc, const bool trade) -> bool
+auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const uint16 zone, const position_t& npcAt, const uint32 npc, const bool trade) -> bool
 {
     auto& trip = *bot.mission;
     // The Aurastone is behind the Qulun door. travel() onto it would skip the door, so stop here
@@ -3761,7 +4098,13 @@ auto walkNpc(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::t
     }
     trip.expectCsid = fact.csid;
     trip.option     = fact.option;
-    const auto within = fact.stand > 0.f ? fact.stand : (fact.gate == 6 ? 0.8f : kStand);
+    auto        within = fact.stand > 0.f ? fact.stand : (fact.gate == 6 ? 0.8f : kStand);
+    position_t  at     = npcAt;
+    if (const auto* spot = npcReachFixOn() ? npcreach::standFor(npc) : nullptr; spot != nullptr)
+    {
+        at     = spotAt(spot->x, spot->y, spot->z);
+        within = spot->within;
+    }
     const auto* map   = mapFor(zone);
     const auto  step  = map != nullptr ? approachMap(bot, packets, PChar, tick, *map, at) : goTo(bot, packets, PChar, tick, zone, at, within);
     if (step != Step::Arrived)
@@ -3798,14 +4141,48 @@ auto walkGuard(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
     return walkNpc(bot, packets, PChar, tick, asNpc, guard->zone, spotAt(guard->x, guard->y, guard->z), guard->npc, trade);
 }
 
+// GEYSER_STEP_FIX: a trigger area's approach point on the mesh of the zone PChar is in. One search per area, then kept: the
+// mesh does not change. No mesh near it: the point as it is. Empty: the search waits for the path budget.
+auto areaApproach(CCharEntity* PChar, const ms::Fact& fact, const position_t& raw) -> std::optional<position_t>
+{
+    static std::map<std::tuple<uint16, float, float>, position_t> known;
+    const auto key = std::make_tuple(fact.zone, fact.x, fact.z);
+    if (const auto it = known.find(key); it != known.end())
+    {
+        return it->second;
+    }
+    const auto snap = snapToMesh(PChar->loc.zone, raw, MeshSnapOpt{
+        .maxFlat = questgroup::kAreaSnap,
+        .maxY    = 4.0f,
+    });
+    if (snap.take == MeshSnapTake::Later)
+    {
+        return std::nullopt;
+    }
+    const auto at = snap.take == MeshSnapTake::Point ? snap.point : raw;
+    known.emplace(key, at);
+    return at;
+}
+
 auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
 {
     auto& trip = *bot.mission;
     trip.expectCsid = fact.csid;
     trip.option     = fact.option;
-    auto outside = spotAt(fact.x, fact.y, fact.z + 12.0f);
+    const bool fix     = geyserStepFixOn();
+    const bool inZone  = PChar->loc.zone != nullptr && !zoning(PChar) && PChar->getZone() == static_cast<xi::ZoneId>(fact.zone);
+    auto       outside = spotAt(fact.x, fact.y, fact.z + questgroup::kAreaBack);
     if (!trip.registered)
     {
+        if (fix && inZone)
+        {
+            const auto at = areaApproach(PChar, fact, outside);
+            if (!at)
+            {
+                return true;
+            }
+            outside = *at;
+        }
         const auto step = goTo(bot, packets, PChar, tick, fact.zone, outside, kStand);
         if (step == Step::Arrived)
         {
@@ -3814,8 +4191,8 @@ auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         }
         return true;
     }
-    const auto step = goTo(bot, packets, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand);
-    if (step != Step::Arrived)
+    const bool walksIn = questgroup::areaWalksIn(fix, inZone, distance(PChar->loc.p, spotAt(fact.x, fact.y, fact.z)));
+    if (!walksIn && goTo(bot, packets, PChar, tick, fact.zone, spotAt(fact.x, fact.y, fact.z), kStand) != Step::Arrived)
     {
         return true;
     }
@@ -3829,7 +4206,14 @@ auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     // the point itself (flat); the retry clock below still bounds the attempt.
     if (const auto point = spotAt(fact.x, fact.y, fact.z); distance(PChar->loc.p, point, true) > questgroup::kAreaStand)
     {
-        walkTo(PChar, point, questgroup::kAreaStep, tick, "mission");
+        if (walksIn)
+        {
+            moveToward(PChar, point, questgroup::kAreaStep, tick); // no guardWalk: no ring slot. The clock below bounds this leg
+        }
+        else
+        {
+            walkTo(PChar, point, questgroup::kAreaStep, tick, "mission");
+        }
     }
     if (trip.actedAt == timer::time_point{})
     {
@@ -3840,6 +4224,11 @@ auto walkArea(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         // S415 R52 (4): a retry walks back out to the approach point and in again (the zone starts the event on entry
         // only). Cleared before eventMissed: its stop resets the trip.
+        if (fix)
+        {
+            ShowInfoFmt("bots: {} area step {}: no event, stood at {:.1f},{:.1f},{:.1f} ({:.2f} from the point)", bot.name, fact.name, PChar->loc.p.x,
+                        PChar->loc.p.y, PChar->loc.p.z, distance(PChar->loc.p, spotAt(fact.x, fact.y, fact.z), true));
+        }
         trip.registered = false;
         return eventMissed(bot, tick, trip);
     }
@@ -4095,6 +4484,38 @@ auto walkExit(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     return talkAt(bot, packets, PChar, tick, trip.at, trip.npcId, trip.targid, menu, false);
 }
 
+auto partyFormedByTrusts(const CCharEntity* PChar) -> bool
+{
+    return PChar != nullptr && PChar->PParty != nullptr && PChar->PParty->IsFormedByTrusts();
+}
+
+// A real party counts. A party of trusts does not, unless a trust is actually out: that body is the help.
+auto trustBodies(const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    const bool realParty = !questgroup::partyCountsAsSolo(questTrustsOn(), PChar->PParty != nullptr, partyFormedByTrusts(PChar));
+    return realParty || (questTrustsOn() && !PChar->PTrusts.empty());
+}
+
+auto battlefieldIdOf(const CCharEntity* PChar) -> uint16
+{
+    if (PChar == nullptr || PChar->PBattlefield == nullptr)
+    {
+        return 0;
+    }
+    return PChar->PBattlefield->GetID();
+}
+
+auto advanceTrustCasts(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool;
+
+auto knowsTrustSpell(CCharEntity* PChar) -> bool;
+
+auto beginTrustCall(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const bool inBattlefield,
+                    const uint16 bcnmId, const uint16 zone, const bool startQuest) -> bool;
+
 auto fightCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const std::vector<Peer>& peers, const Circle& circle) -> bool
 {
     auto& trip   = *bot.mission;
@@ -4113,6 +4534,34 @@ auto fightCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const time
     if (field->GetStatus() != BATTLEFIELD_STATUS_WON && stillAtDoor(peers, PChar, circle) && trip.actedAt != timer::time_point{} && tick - trip.actedAt < kEntryGrace)
     {
         return true;
+    }
+    // The cast is inside the battlefield. A summon outside is cleared on entry, and a deny out there must not stick.
+    if (questTrustsOn())
+    {
+        if (advanceTrustCasts(bot, packets, PChar, tick, fact))
+        {
+            return true;
+        }
+        const auto bcnm   = field->GetID();
+        const auto zone   = static_cast<uint16>(PChar->getZone());
+        const int  floor  = soloBattlefieldFloor(bcnm, zone);
+        const bool runner = trip.job || trip.subjob || trip.lb;
+        if (soloBattlefieldRefused(trustBodies(PChar), runner, static_cast<int>(PChar->GetMLevel()), floor))
+        {
+            if (!bot.trustTried && trustpick::battlefieldAllows(bcnm, zone) &&
+                beginTrustCall(bot, packets, PChar, tick, fact, true, bcnm, zone, false))
+            {
+                return true;
+            }
+            // A filled cast list is this entry's fight. Trusts dying empties PTrusts and the floor
+            // refuses again; walking out then records a loss. Hate or the party-join delay leaves
+            // trustTried clear and the spell known, so the next tick tries the cast again.
+            const bool engaged = fighting(PChar) || bot.focusTarget != 0 || field->GetStatus() == BATTLEFIELD_STATUS_WON || PChar->isInEvent();
+            if (!engaged && bot.trustListN == 0 && (bot.trustTried || !knowsTrustSpell(PChar)))
+            {
+                return walkExit(bot, packets, PChar, tick, fact, circle);
+            }
+        }
     }
     if (fighting(PChar) || bot.focusTarget != 0)
     {
@@ -4171,6 +4620,7 @@ void reopenStep(Bot& bot, const timer::time_point tick)
         }
     }
     bot.missionNext = questgroup::reopenAt(msOf(tick), msOf(held)) != 0 ? held : timer::time_point{};
+    bot.missionFailUntil = bot.missionNext; // only the death hold is left
 }
 
 void clearQuestGate(Bot& bot)
@@ -4180,11 +4630,22 @@ void clearQuestGate(Bot& bot)
     bot.gateFact   = 0xFFFF;
     bot.gateSince  = {};
     bot.gateLookAt = {};
+    bot.gateZone   = 0;
+    bot.gateTarget = 0;
 }
 
-void armQuestGate(Bot& bot, CCharEntity* PChar, const ms::Fact& fact, const questgroup::GateKind kind, const int floorOrMob, const timer::time_point tick)
+void armQuestGate(Bot& bot, CCharEntity* PChar, const ms::Fact& fact, const questgroup::GateKind kind, const int floorOrMob, const timer::time_point tick,
+                  const uint16 zone, const uint32 target)
 {
-    if (!questGroupsOn() || !bot.mission || !poolErrandBot(bot) || PChar == nullptr || PChar->PParty != nullptr)
+    if (!questGroupsOn() || !bot.mission || !poolErrandBot(bot) || PChar == nullptr)
+    {
+        return;
+    }
+    // A party of trusts is still solo. Switch off: any party skips the gate, as before.
+    // QUEST_FIGHT_FIX: a party with no other PC (a leftover one, trusts joined later) is solo too.
+    const bool soloGate = questFightFixOn() ? otherPcs(PChar) == 0
+                                            : questgroup::partyCountsAsSolo(questTrustsOn(), PChar->PParty != nullptr, partyFormedByTrusts(PChar));
+    if (!soloGate)
     {
         return;
     }
@@ -4206,10 +4667,18 @@ void armQuestGate(Bot& bot, CCharEntity* PChar, const ms::Fact& fact, const ques
     bot.gateNation   = trip.nation;
     bot.gateFact     = index;
     bot.gateLookAt   = {};
+    bot.gateZone     = zone;
+    bot.gateTarget   = target;
     if (!same)
     {
         bot.gateSince = tick;
-        ShowInfoFmt("bots: {} quest gate: {} {} {} needs lv {} (now {}): levels first or groups up", bot.name, nationWord(trip.nation), trip.mission,
+        // trip.mission is never written (it stays 0). The fact's mission is the one the invite line already prints.
+        uint8 missionNo = trip.mission;
+        if (questGroupsFixOn())
+        {
+            missionNo = fact.mission;
+        }
+        ShowInfoFmt("bots: {} quest gate: {} {} {} needs lv {} (now {}): levels first or groups up", bot.name, nationWord(trip.nation), missionNo,
                     questgroup::gateWord(kind), need, level);
     }
 }
@@ -4313,7 +4782,22 @@ auto groupSearchRows(const Bot& bot, const CCharEntity* PChar, const timer::time
     const auto here = PChar->getZone();
     for (const auto& other : *online)
     {
-        if (other.gateNeed == 0 || other.gateFact != bot.gateFact || other.gateNation != bot.gateNation || other.haremBot || !poolErrandBot(other))
+        const bool stuck = questGroupsFixOn() && (bot.gateKind == static_cast<uint8>(questgroup::GateKind::Battlefield) ||
+                                                  bot.gateKind == static_cast<uint8>(questgroup::GateKind::Fight));
+        const auto selfKey = questgroup::fightKey(bot.gateKind, bot.gateZone, bot.gateTarget);
+        const auto otherKey = questgroup::fightKey(other.gateKind, other.gateZone, other.gateTarget);
+        if (other.gateNeed == 0 || other.haremBot || !poolErrandBot(other))
+        {
+            continue;
+        }
+        if (stuck)
+        {
+            if (selfKey == 0 || otherKey != selfKey)
+            {
+                continue;
+            }
+        }
+        else if (other.gateFact != bot.gateFact || other.gateNation != bot.gateNation)
         {
             continue;
         }
@@ -4336,9 +4820,25 @@ auto groupSearchRows(const Bot& bot, const CCharEntity* PChar, const timer::time
         row.nation = other.gateNation;
         row.fact   = other.gateFact;
         row.level  = static_cast<int>(ch->GetMLevel());
+        row.fight  = otherKey;
+        row.entry  = 0;
+        if (other.gateKind == static_cast<uint8>(questgroup::GateKind::Battlefield))
+        {
+            row.entry = questgroup::battlefieldEntryLevel(static_cast<uint16>(other.gateTarget), other.gateZone);
+        }
         const auto held = other.charId != bot.charId && inviteHeld(bot.charId, other.charId, tick, bot.gateSince);
-        row.free        = ch->PParty == nullptr && ch->InvitePending.entity.UniqueNo == 0 && !other.withPlayer && !charZoning(ch) && !cohortErrand(other) &&
-                   !other.mission && walkable && !held;
+        // A stuck fight counts a bot that is still on the retry, wherever it is standing. A farm keeps the old free row.
+        if (stuck)
+        {
+            // Inside a battlefield or a cutscene is not free to invite. A trust party is still a party until it disbands.
+            row.free = ch->PParty == nullptr && ch->InvitePending.entity.UniqueNo == 0 && !other.withPlayer && !charZoning(ch) && !cohortErrand(other) && !held &&
+                       ch->PBattlefield == nullptr && !ch->isInEvent();
+        }
+        else
+        {
+            row.free = ch->PParty == nullptr && ch->InvitePending.entity.UniqueNo == 0 && !other.withPlayer && !charZoning(ch) && !cohortErrand(other) &&
+                       !other.mission && walkable && !held;
+        }
         rows.push_back(row);
     }
     return rows;
@@ -4364,17 +4864,29 @@ auto groupWouldInviteNow(const Bot& bot, const CCharEntity* PChar, const timer::
         return false;
     }
     const int level = static_cast<int>(PChar->GetMLevel());
-    if (!questgroup::gateHolds(PChar->PParty != nullptr, level, static_cast<int>(bot.gateNeed)))
+    const bool partied = !questgroup::partyCountsAsSolo(questTrustsOn(), PChar->PParty != nullptr, partyFormedByTrusts(PChar));
+    if (!questgroup::gateHolds(partied, level, static_cast<int>(bot.gateNeed)))
     {
         return false;
     }
     const auto kind = static_cast<questgroup::GateKind>(bot.gateKind);
-    const questgroup::GateRow self{ bot.charId, bot.gateNation, bot.gateFact, level, true };
-    return !questgroup::pickGroup(self, groupSearchRows(bot, PChar, tick, loadFoot), kind, static_cast<int>(bot.gateNeed), questgroup::kGroupCap).empty();
+    questgroup::GateRow self{ bot.charId, bot.gateNation, bot.gateFact, level, true };
+    self.fight = questgroup::fightKey(bot.gateKind, bot.gateZone, bot.gateTarget);
+    if (kind == questgroup::GateKind::Battlefield)
+    {
+        self.entry = questgroup::battlefieldEntryLevel(static_cast<uint16>(bot.gateTarget), bot.gateZone);
+    }
+    const bool stuck = questGroupsFixOn() && (kind == questgroup::GateKind::Battlefield || kind == questgroup::GateKind::Fight);
+    const auto rows  = groupSearchRows(bot, PChar, tick, loadFoot);
+    if (stuck)
+    {
+        return !questgroup::pickStuck(self, rows, kind, static_cast<int>(bot.gateNeed), questgroup::kGroupCap).empty();
+    }
+    return !questgroup::pickGroup(self, rows, kind, static_cast<int>(bot.gateNeed), questgroup::kGroupCap).empty();
 }
 
 // True: the gated step is held this check (missionNext set). Runs only for a bot with no trip.
-auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) -> bool
+auto questGroupTick(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
 {
     if (bot.gateNeed == 0)
     {
@@ -4402,9 +4914,16 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         clock       = GateClock{};
         clock.since = bot.gateSince;
     }
-    if (clock.nextRun != timer::time_point{} && tick < clock.nextRun)
+    const bool throttled = clock.nextRun != timer::time_point{} && tick < clock.nextRun;
+    // Off: a throttled tick does not hold, so once the 5/10/20 backoff has expired the solo retry starts.
+    // On: the gate holds on that tick too, and the unthrottled run is still the one that searches.
+    if (!questgroup::gateTickHolds(true, throttled, questGroupsFixOn()))
     {
         return false;
+    }
+    if (throttled)
+    {
+        return true;
     }
     clock.nextRun = tick + std::chrono::milliseconds(questgroup::kGateTickMs);
     if (questGateStop(bot, PChar, tick, true) != GateStop::None)
@@ -4417,11 +4936,22 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     const auto* step = nextFact(PChar, bot.gateNation);
     const int  level = static_cast<int>(PChar->GetMLevel());
     const auto kind  = static_cast<questgroup::GateKind>(bot.gateKind);
-    if (PChar->PParty != nullptr)
+    const bool stuckFight = questGroupsFixOn() && (kind == questgroup::GateKind::Battlefield || kind == questgroup::GateKind::Fight);
+    const auto selfKey    = questgroup::fightKey(bot.gateKind, bot.gateZone, bot.gateTarget);
+    bool       countsSolo = questgroup::partyCountsAsSolo(questTrustsOn(), PChar->PParty != nullptr, partyFormedByTrusts(PChar));
+    if (questFightFixOn())
+    {
+        countsSolo = otherPcs(PChar) == 0; // QUEST_FIGHT_FIX: a party of one PC holds like solo
+    }
+    bool        fillParty = false;
+    std::size_t fillSeats = 0;
+    if (PChar->PParty != nullptr && !countsSolo)
     {
         // A recruit row is a camp party forming. recruitFor follows a lead handover; recruitByLeader still names the
         // previous leader until the row is rekeyed, and that used to let this tick turn the camp into a quest group.
-        if (PChar->PParty->GetLeader() == PChar && recruitFor(PChar) != nullptr)
+        // A stuck fight with no real player does not take this return: the leader has to leave or invite.
+        const bool campLeader = PChar->PParty->GetLeader() == PChar && recruitFor(PChar) != nullptr;
+        if (campLeader && !stuckFight)
         {
             return false;
         }
@@ -4439,30 +4969,106 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
                 continue;
             }
             const auto* other = missionBot(ch->id);
-            if (other == nullptr || !poolErrandBot(*other) || nationId(ch) != bot.gateNation)
+            if (other == nullptr || !poolErrandBot(*other))
             {
                 continue;
             }
-            if (const auto* theirs = nextFact(ch, bot.gateNation); theirs == nullptr || factIndex(theirs) != bot.gateFact)
+            if (stuckFight)
+            {
+                const auto key = questgroup::fightKey(other->gateKind, other->gateZone, other->gateTarget);
+                if (other->gateNeed == 0 || key != selfKey)
+                {
+                    continue;
+                }
+            }
+            else if (nationId(ch) != bot.gateNation)
+            {
+                continue;
+            }
+            else if (const auto* theirs = nextFact(ch, bot.gateNation); theirs == nullptr || factIndex(theirs) != bot.gateFact)
             {
                 continue;
             }
             ++mates;
             minLevel = std::min(minLevel, static_cast<int>(ch->GetMLevel()));
         }
+        bool realMember = bot.withPlayer;
+        if (!realMember && PChar->PParty->m_PAlliance == nullptr)
+        {
+            for (const auto* member : PChar->PParty->members)
+            {
+                if (member == nullptr || member->objtype != TYPE_PC)
+                {
+                    continue;
+                }
+                if (missionBot(member->id) == nullptr && !isPoolChar(member->id))
+                {
+                    realMember = true;
+                }
+            }
+        }
+        else if (PChar->PParty->m_PAlliance != nullptr)
+        {
+            realMember = true;
+        }
+        if (campLeader && realMember)
+        {
+            return false;
+        }
         if (mates > 0 && !bot.withPlayer && questgroup::partyTakes(kind, mates + 1, minLevel, bot.gateNeed))
         {
             ShowInfoFmt("bots: {} quest group: tries {} {} with {} more", bot.name, nationWord(step->nation), step->mission, mates);
+            if (questGroupsFixOn() || bot.trustListN > 0)
+            {
+                markQuestAttempt(bot, step->nation, step->mission, bot.gateFact, bot.trustListN > 0);
+            }
             bot.questGroupFact  = bot.gateFact; // read before clearQuestGate wipes it
             bot.questGroupParty = PChar->PParty->GetPartyID();
             bot.questGrouped    = true; // the camp hold must not drop this step, including a pause or a retry
             clearQuestGate(bot);
             gateClocks().erase(bot.charId);
             reopenStep(bot, tick);
+            return false;
         }
-        return false;
+        if (stuckFight && !realMember)
+        {
+            int entry = 0;
+            if (kind == questgroup::GateKind::Battlefield)
+            {
+                entry = questgroup::battlefieldEntryLevel(static_cast<uint16>(bot.gateTarget), bot.gateZone);
+            }
+            const bool fits = questgroup::withinGroupSlack(kind, level, entry, static_cast<int>(bot.gateNeed));
+            if (mates == 0)
+            {
+                // Under the slack this camp is how the bot levels. Leaving every tick pulls that level away.
+                if (fits)
+                {
+                    leaveParty(bot, packets);
+                }
+                return true;
+            }
+            // Still short. The solo retry must not start, or the missing bot stays invite-held for 30 minutes.
+            if (PChar->PParty->GetLeader() == PChar)
+            {
+                const auto partySize = PChar->PParty->members.size();
+                fillSeats            = 0;
+                if (partySize < questgroup::kGroupCap)
+                {
+                    fillSeats = questgroup::kGroupCap - partySize;
+                }
+                fillParty = true;
+            }
+            else
+            {
+                return true;
+            }
+        }
+        else
+        {
+            return false;
+        }
     }
-    if (!questgroup::gateHolds(false, level, bot.gateNeed))
+    if (!fillParty && !questgroup::gateHolds(false, level, bot.gateNeed))
     {
         ShowInfoFmt("bots: {} quest gate open: {} {} (lv {})", bot.name, nationWord(step->nation), step->mission, level);
         clearQuestGate(bot);
@@ -4471,9 +5077,10 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
         return false;
     }
     // UNBLOCK_GRANTS (owner rule, Dec 8): a farm step gated this long with no group gets its missing item, then runs.
+    // A party that is still short skips this: clearing the gate here would start the solo retry.
     // S415 R52c (review 5, agy R52 #4): nothing short any more (the items came another way): the gate clears and the step
     // runs. A grant that cannot be made is tried again after kGrantRetryMs; a full inventory is logged once per gate.
-    if (kind == questgroup::GateKind::Farm && step->kind == ms::Kind::Farm)
+    if (!fillParty && kind == questgroup::GateKind::Farm && step->kind == ms::Kind::Farm)
     {
         uint8 missing = 0;
         for (uint8 i = 0; i < step->nItems; ++i)
@@ -4558,7 +5165,24 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     std::erase_if(clock.invited, [&](const auto& row) { return tick - row.second >= std::chrono::milliseconds(questgroup::kReinviteMs); });
     const auto rows = groupSearchRows(bot, PChar, tick, true);
     questgroup::GateRow self{ bot.charId, bot.gateNation, bot.gateFact, level, true };
-    const auto ids = questgroup::pickGroup(self, rows, kind, bot.gateNeed, questgroup::kGroupCap);
+    self.fight = selfKey;
+    if (kind == questgroup::GateKind::Battlefield)
+    {
+        self.entry = questgroup::battlefieldEntryLevel(static_cast<uint16>(bot.gateTarget), bot.gateZone);
+    }
+    std::vector<uint32> ids;
+    if (fillParty)
+    {
+        ids = questgroup::pickFill(self, rows, kind, bot.gateNeed, fillSeats);
+    }
+    else if (stuckFight)
+    {
+        ids = questgroup::pickStuck(self, rows, kind, bot.gateNeed, questgroup::kGroupCap);
+    }
+    else
+    {
+        ids = questgroup::pickGroup(self, rows, kind, bot.gateNeed, questgroup::kGroupCap);
+    }
     if (ids.empty())
     {
         return true;
@@ -4581,6 +5205,966 @@ auto questGroupTick(Bot& bot, CCharEntity* PChar, const timer::time_point tick) 
     ShowInfoFmt("bots: {} quest group: invites {} for {} {} {} (needs lv {})", bot.name, names, nationWord(step->nation), step->mission,
                 questgroup::gateWord(kind), static_cast<int>(bot.gateNeed));
     return true;
+}
+
+// QUEST_TRUSTS. The server's canCast has no level curve: 3 trusts, 4 with Rhapsody in White, 5 with Crimson.
+// A trust spell is cast on the bot. The client releases one by talking to it.
+
+struct TrustStep
+{
+    uint8  nation{};
+    uint8  log{};
+    uint16 quest{};
+    uint16 spell{};
+    uint16 regZone{};
+    uint32 regNpc{};
+    float  regX{};
+    float  regY{};
+    float  regZ{};
+    uint16 regEvent{};
+    uint16 regEvent2{};
+    uint16 teaZone{};
+    uint32 teaNpc{};
+    float  teaX{};
+    float  teaY{};
+    float  teaZ{};
+};
+
+constexpr TrustStep kTrustSteps[] = {
+    { 0, 0, 119, 899, 230, 17719985u, 123.754f, 0.f, 92.125f, 3500, 3504, 231, 17723601u, -229.344f, 7.999f, 22.976f },
+    { 1, 1, 92, 897, 236, 17744189u, 81.478f, 7.5f, -24.169f, 434, 438, 237, 17748013u, 66.865f, -13.999f, -4.562f },
+    { 2, 2, 96, 898, 241, 17764794u, -23.825f, 2.533f, -44.567f, 863, 867, 242, 17768467u, 2.050f, 0.f, 32.400f },
+};
+
+// 912 Naja Salaheem, 922 Lehko Habhoka: the login-campaign cipher trusts (TRUST_UNLOCK). Known ones are called too.
+constexpr uint16 kTrustSpells[] = { 896, 897, 898, 899, 900, 901, 902, 903, 905, 909, 910, 912, 916, 917, 922, 968 };
+
+auto trustStepFor(const uint8 nation) -> const TrustStep*
+{
+    for (const auto& step : kTrustSteps)
+    {
+        if (step.nation == nation)
+        {
+            return &step;
+        }
+    }
+    return nullptr;
+}
+
+auto trustCastingEnabled() -> bool
+{
+    return settings::get<uint8>("main.ENABLE_TRUST_CASTING") != 0;
+}
+
+auto trustQuestsEnabled() -> bool
+{
+    return settings::get<uint8>("main.ENABLE_TRUST_QUESTS") != 0;
+}
+
+void trustStopSeeking(Bot& bot, PacketSystem& packets, CCharEntity* PChar)
+{
+    if (PChar == nullptr || !PChar->isSeekingParty())
+    {
+        return;
+    }
+    auto  packet      = makePacket<GP_CLI_COMMAND_CONFIG>();
+    auto* config      = packet->as<GP_CLI_COMMAND_CONFIG>();
+    config->InviteFlg = 1;
+    config->SetFlg    = static_cast<uint8_t>(GP_CLI_COMMAND_CONFIG_SETFLG::Off);
+    send(bot, packets, *packet);
+    bot.seeking         = false;
+    bot.seekingApplied  = false;
+}
+
+auto trustPartyReal(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (bot.withPlayer || PChar == nullptr)
+    {
+        return bot.withPlayer;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    if (PChar->PParty->m_PAlliance != nullptr)
+    {
+        return true;
+    }
+    for (const auto* member : PChar->PParty->members)
+    {
+        if (member == nullptr || member->objtype != TYPE_PC)
+        {
+            continue;
+        }
+        if (missionBot(member->id) == nullptr && !isPoolChar(member->id))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+auto trustRoom(const CCharEntity* PChar) -> int
+{
+    int seats = 1;
+    if (PChar->PParty != nullptr)
+    {
+        seats = 0;
+        for (const auto* member : PChar->PParty->members)
+        {
+            auto* ch = dynamic_cast<const CCharEntity*>(member);
+            if (ch != nullptr && ch->PAI != nullptr && !ch->isDead())
+            {
+                ++seats;
+            }
+        }
+    }
+    seats += static_cast<int>(PChar->PTrusts.size());
+    return 6 - seats;
+}
+
+auto trustAlreadyOut(const CCharEntity* PChar, const uint16 spell) -> bool
+{
+    for (const auto* trust : PChar->PTrusts)
+    {
+        if (trust != nullptr && trust->trustID() == spell)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// QUEST_FIGHT_FIX: the trusts this bot could still call now (known, not out, under trustCap and the party room), and
+// whether one of them is a healer. Reads the spell list only; casts nothing.
+void callableTrusts(CCharEntity* PChar, int& count, bool& healer)
+{
+    count  = 0;
+    healer = false;
+    if (PChar == nullptr || !questTrustsOn())
+    {
+        return;
+    }
+    const bool white   = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInWhite);
+    const bool crimson = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInCrimson);
+    const int  cap     = std::min(trustpick::trustCap(white, crimson) - static_cast<int>(PChar->PTrusts.size()), trustRoom(PChar));
+    for (const auto spell : kTrustSpells)
+    {
+        if (count >= cap)
+        {
+            break;
+        }
+        if (charutils::hasSpell(PChar, spell) == 0 || trustAlreadyOut(PChar, spell))
+        {
+            continue;
+        }
+        ++count;
+        healer = healer || trustpick::roleOf(spell) == trustpick::Role::Healer;
+    }
+}
+
+// QUEST_FIGHT_FIX: one give-up of a mission fight; the third with no change parks it for this bot.
+void noteQuestFightGiveUp(Bot& bot, const uint8 nation, const uint16 mission, const questfight::Shape& shape, const int need)
+{
+    if (const int until = questfight::noteGiveUp(questFightBook(), bot.charId, nation, mission, shape, need); until != 0)
+    {
+        ShowInfoFmt("bots: {} parks {} {} until level {} or a party (gave up {} times at lv {}, {} PC, {} trusts)", bot.name, nationWord(nation), mission, until,
+                    questfight::kParkAfter, shape.level, shape.pcs, shape.trusts);
+    }
+}
+
+void trustAddBodies(const CCharEntity* PChar, int& size, bool& healer)
+{
+    if (!questTrustsOn() || PChar == nullptr)
+    {
+        return;
+    }
+    for (auto* trust : PChar->PTrusts)
+    {
+        if (trust == nullptr || trust->PAI == nullptr || trust->isDead())
+        {
+            continue;
+        }
+        ++size;
+        const auto job = trust->GetMJob();
+        if (job == xi::Job::WHM || job == xi::Job::RDM || job == xi::Job::SCH)
+        {
+            healer = true;
+        }
+    }
+}
+
+auto trustDeny(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const bool inBattlefield, const uint16 bcnmId, const uint16 zone) -> trustpick::Deny
+{
+    const bool casting = trustCastingEnabled();
+    const bool real    = trustPartyReal(bot, PChar);
+    const bool alliance = PChar->PParty != nullptr && PChar->PParty->m_PAlliance != nullptr;
+    const bool zoneAllows = PChar->loc.zone != nullptr && PChar->loc.zone->CanUseMisc(xi::ZoneMisc::Trust);
+    const bool allows = trustpick::battlefieldAllows(bcnmId, zone);
+    const bool leader = PChar->PParty == nullptr || PChar->PParty->GetLeader() == PChar;
+    const bool seeking = PChar->isSeekingParty();
+    bool enmity = false;
+    if (PChar->PNotorietyContainer != nullptr)
+    {
+        enmity = PChar->PNotorietyContainer->hasEnmity();
+    }
+    bool delay = false;
+    if (PChar->PParty != nullptr)
+    {
+        const auto joined = PChar->PParty->GetTimeLastMemberJoined();
+        if (joined != timer::time_point{} && tick >= joined && tick - joined < std::chrono::seconds(120))
+        {
+            delay = true;
+        }
+    }
+    const int room = trustRoom(PChar);
+    const auto deny = trustpick::denied(casting, real, alliance, zoneAllows, inBattlefield, allows, leader, seeking, enmity, delay, room);
+    // Seeking is the only deny the off-packet clears. Rank the rest again with seeking off,
+    // so enmity, the party-join delay, or a full party still blocks the cast.
+    if (deny == trustpick::Deny::Seeking)
+    {
+        trustStopSeeking(bot, packets, PChar);
+        return trustpick::denied(casting, real, alliance, zoneAllows, inBattlefield, allows, leader, false, enmity, delay, room);
+    }
+    return deny;
+}
+
+void trustLogCall(Bot& bot, const ms::Fact& fact)
+{
+    if (bot.trustSaid)
+    {
+        return;
+    }
+    std::string names;
+    for (uint8 i = 0; i < bot.trustListN && i < 5; ++i)
+    {
+        const char* name = trustpick::nameOf(bot.trustList[i]);
+        if (name == nullptr)
+        {
+            continue;
+        }
+        if (!names.empty())
+        {
+            names += ", ";
+        }
+        names += name;
+    }
+    ShowInfoFmt("bots: {} calls trusts {} for {} {}", bot.name, names, nationWord(fact.nation), fact.mission);
+    bot.trustSaid = true;
+    markQuestAttempt(bot, fact.nation, fact.mission, factIndex(&fact), true);
+}
+
+// True while a cast is still owed, or the last one has not had time to appear.
+auto trustCastPending(const Bot& bot, const CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (bot.trustListN == 0 || bot.trustFact == 0xFFFF)
+    {
+        return false;
+    }
+    if (bot.trustListAt < bot.trustListN)
+    {
+        return true;
+    }
+    if (PChar != nullptr && PChar->PTrusts.empty() && bot.trustWait != timer::time_point{} && tick < bot.trustWait)
+    {
+        return true;
+    }
+    return false;
+}
+
+auto advanceTrustCasts(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact) -> bool
+{
+    if (!trustCastPending(bot, PChar, tick))
+    {
+        return false;
+    }
+    if (bot.trustListAt >= bot.trustListN)
+    {
+        return true;
+    }
+    if (bot.trustWait != timer::time_point{} && tick < bot.trustWait)
+    {
+        return true;
+    }
+    trustStopSeeking(bot, packets, PChar);
+    const auto spell = bot.trustList[bot.trustListAt];
+    trustLogCall(bot, fact);
+    castSpell(bot, packets, static_cast<xi::Spell>(spell), PChar);
+    bot.trustListAt = static_cast<uint8>(bot.trustListAt + 1);
+    // The last cast has to spawn before the fight is judged again. Eight seconds is the gap between casts.
+    int wait = 8;
+    if (bot.trustListAt >= bot.trustListN)
+    {
+        wait = 20;
+    }
+    bot.trustWait = tick + std::chrono::seconds(wait);
+    return true;
+}
+
+constexpr auto kTrustQuestLimit = std::chrono::minutes(30);
+
+auto trustSolo(const Bot& bot, const CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr || trustPartyReal(bot, PChar))
+    {
+        return false;
+    }
+    return questgroup::partyCountsAsSolo(questTrustsOn(), PChar->PParty != nullptr, partyFormedByTrusts(PChar));
+}
+
+auto trustQuestCanWalk(CCharEntity* PChar, const TrustStep& step) -> bool
+{
+    return PChar != nullptr && PChar->GetMLevel() >= 5 && trustQuestsEnabled() &&
+           charutils::getQuestStatus(PChar, step.log, static_cast<uint8>(step.quest)) != 2;
+}
+
+auto knowsTrustSpell(CCharEntity* PChar) -> bool
+{
+    if (PChar == nullptr)
+    {
+        return false;
+    }
+    for (const auto spell : kTrustSpells)
+    {
+        if (charutils::hasSpell(PChar, spell) != 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void clearTrustQuest(Bot& bot)
+{
+    bot.trustQuest      = 0;
+    bot.trustTalks      = 0;
+    bot.trustRouteFails = 0;
+    bot.trustWait       = {};
+    bot.trustQuestSince = {};
+    bot.trustZoneAt     = {};
+    bot.trustZone       = 0;
+}
+
+void armTrustQuest(Bot& bot, const timer::time_point tick)
+{
+    bot.trustQuest      = 1;
+    bot.trustTalks      = 0;
+    bot.trustRouteFails = 0;
+    bot.trustWait       = {};
+    bot.trustQuestSince = tick;
+    bot.trustZoneAt     = tick;
+    bot.trustZone       = 0;
+}
+
+// Learning a trust is not a failed fight. stopTrip would climb the 5/10/20 ladder.
+void dropForTrustQuest(Bot& bot)
+{
+    ShowInfoFmt("bots: {} mission stopped: learning a trust", bot.name);
+    dropTrip(bot);
+}
+
+// Quest status of the two nations that are not this character's. The registrar reads both.
+auto trustBlockOf(CCharEntity* PChar) -> trustwalk::Block
+{
+    if (PChar == nullptr)
+    {
+        return trustwalk::Block::Registrar;
+    }
+    const auto* step = trustStepFor(nationId(PChar));
+    if (step == nullptr)
+    {
+        return trustwalk::Block::Registrar;
+    }
+    int otherA = trustwalk::kQuestAvailable;
+    int otherB = trustwalk::kQuestAvailable;
+    int seen   = 0;
+    for (const auto& row : kTrustSteps)
+    {
+        if (row.nation == step->nation)
+        {
+            continue;
+        }
+        const int status = charutils::getQuestStatus(PChar, row.log, static_cast<uint8>(row.quest));
+        if (seen == 0)
+        {
+            otherA = status;
+        }
+        else
+        {
+            otherB = status;
+        }
+        ++seen;
+    }
+    const int own = charutils::getQuestStatus(PChar, step->log, static_cast<uint8>(step->quest));
+    return trustwalk::trustBlock(static_cast<int>(PChar->GetMLevel()), trustQuestsEnabled(), own, otherA, otherB);
+}
+
+// True: the mission is dropped and the walk is armed. False: the server will not offer the quest,
+// this same mission was stopped for a trust inside 6 hours, or the registrar is over the hop cap.
+// The caller keeps the trip and the quest group.
+// noWalk (TRUST_UNLOCK cover walks): set when the walk will not start for a lasting reason; nullptr for a skipped price.
+auto startTrustWalk(Bot& bot, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const char** noWalk = nullptr) -> bool
+{
+    const auto block   = trustBlockOf(PChar);
+    const bool stopped = bot.trustStopAt != timer::time_point{};
+    const bool same    = stopped && bot.trustStopNation == fact.nation && bot.trustStopMission == fact.mission;
+    auto       since   = std::int64_t{ -1 };
+    if (same)
+    {
+        since = std::chrono::duration_cast<std::chrono::seconds>(tick - bot.trustStopAt).count();
+    }
+    const auto decision = trustwalk::trustStop(block, same, since);
+    if (decision == trustwalk::Stop::Prerequisite)
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::blockRc(block)), trustwalk::blockLine(block));
+        if (noWalk != nullptr)
+        {
+            *noWalk = "not offered";
+        }
+        return false;
+    }
+    if (decision == trustwalk::Stop::Cooldown)
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Cooldown), "same mission stopped for a trust within 6 hours; trip stopped, quest gate armed");
+        if (noWalk != nullptr)
+        {
+            *noWalk = "cooldown";
+        }
+        return false;
+    }
+    const auto* step = trustStepFor(nationId(PChar));
+    if (step == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const auto here  = PChar->getZone();
+    const auto goal  = static_cast<xi::ZoneId>(step->regZone);
+    auto       priced = std::int64_t{ -1 };
+    if (bot.trustPriceAt != timer::time_point{})
+    {
+        priced = std::chrono::duration_cast<std::chrono::seconds>(tick - bot.trustPriceAt).count();
+    }
+    const bool near  = trustwalk::nearNation(step->nation, static_cast<uint16>(here));
+    bool fill = trustwalk::trustMayFill(priced, near);
+    // A login wave refuses many missions on one tick: at most two cold fills per tick, the rest retry on their next refusal.
+    static timer::time_point fillTick{};
+    static int               fillsThisTick = 0;
+    if (fillTick != tick)
+    {
+        fillTick      = tick;
+        fillsThisTick = 0;
+    }
+    if (fill && fillsThisTick >= 2)
+    {
+        fill = false;
+    }
+    const auto price = trustFootPrice(here, goal, fill);
+    if (price.filled)
+    {
+        bot.trustPriceAt = tick;
+        ++fillsThisTick;
+    }
+    const auto act = trustwalk::trustArmFromPrice(price.known, price.over);
+    if (act == trustwalk::Arm::TooFar)
+    {
+        if (trustwalk::trustLogTooFar(bot.trustFarZone, static_cast<uint16>(here)))
+        {
+            if (price.unreachable)
+            {
+                ShowInfoFmt("bots: {} trust walk unreachable on foot", bot.name);
+            }
+            else
+            {
+                ShowInfoFmt("bots: {} trust walk too far ({} min)", bot.name, price.minutes);
+            }
+            bot.trustFarZone = static_cast<uint16>(here);
+        }
+        if (noWalk != nullptr)
+        {
+            *noWalk = price.unreachable ? "unreachable" : "too far";
+        }
+        return false;
+    }
+    if (act != trustwalk::Arm::Walk)
+    {
+        return false;
+    }
+    bot.trustFarZone = 0xFFFF;
+    armTrustQuest(bot, tick);
+    bot.trustStopNation  = fact.nation;
+    bot.trustStopMission = fact.mission;
+    bot.trustStopAt      = tick;
+    noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Armed), "walk armed");
+    dropForTrustQuest(bot);
+    return true;
+}
+
+auto unlockTrustSpell(Bot& bot, CCharEntity* PChar, const TrustStep& step, const char* how, bool cover) -> bool;
+
+// how: TRUST_UNLOCK's name for this end of a cover walk. The switch off reads nothing new.
+void failTrustQuest(Bot& bot, const timer::time_point tick, const char* questName, const char* how = "gave up")
+{
+    // fix64: where it gave up. 41.5.63: four San d'Oria walkers went 15 min with no line in East Ronfaure.
+    if (const auto* PChar = bot.entity(); PChar != nullptr && PChar->loc.zone != nullptr)
+    {
+        ShowInfoFmt("bots: {} trust quest {} gave up in zone {} at {:.1f},{:.1f},{:.1f}", bot.name, questName, static_cast<uint16>(PChar->getZone()), PChar->loc.p.x,
+                    PChar->loc.p.y, PChar->loc.p.z);
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} trust quest {} gave up", bot.name, questName);
+    }
+    noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::GaveUp), "gave up");
+    clearTrustQuest(bot);
+    bot.missionNext = tick + kTrustQuestLimit;
+    // TRUST_UNLOCK: only cover walks are armed, and no cover walk ends without the spell.
+    if (trustUnlockOn())
+    {
+        if (auto* PChar = bot.entity(); PChar != nullptr)
+        {
+            // Learned, not failed: no give-up backoff, as "done".
+            if (const auto* step = trustStepFor(nationId(PChar)); step != nullptr && unlockTrustSpell(bot, PChar, *step, how, true))
+            {
+                bot.missionNext = tick;
+            }
+        }
+    }
+}
+
+// The spell is saved. UNBLOCK_GRANTS off: the caller keeps walking the quest.
+auto grantTrustSpell(Bot& bot, CCharEntity* PChar, const uint16 spell, const char* questName) -> bool
+{
+    if (!unblockGrantsOn() || PChar == nullptr)
+    {
+        return false;
+    }
+    charutils::addSpell(PChar, spell);
+    charutils::SaveSpell(PChar, spell);
+    const char* who = trustpick::nameOf(spell);
+    if (who == nullptr)
+    {
+        who = "trust";
+    }
+    ShowInfoFmt("bots: {} granted trust spell {} (unblock: {} cannot run, review later)", bot.name, who, questName);
+    return true;
+}
+
+// TRUST_UNLOCK. Key items by nation 0/1/2 (key_item.codegen.lua): the institute card the registrar gives, the permit
+// the quest rewards. xi.title.THE_TRUSTWORTHY is 894.
+constexpr uint16 kInstituteCard[] = { 2500, 2498, 2496 };
+constexpr uint16 kTrustPermit[]   = { 2501, 2499, 2497 };
+constexpr uint16 kTrustworthy     = 894;
+
+auto hasTrustPermit(CCharEntity* PChar) -> bool
+{
+    for (const auto ki : kTrustPermit)
+    {
+        if (charutils::hasKeyItem(PChar, static_cast<xi::KeyItem>(ki)))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The quest ends the way its last cutscene ends it: Excenmille 895/897 (Northern San d'Oria), Naji 982/984 (Metalworks,
+// Quest:complete), Kupipi 437/439 (Heavens Tower). completeQuest moves the bit from current to complete, sends both log
+// halves and saves (CLuaBaseEntity::completeQuest, ROE event included); the card is taken, the permit given; the title
+// only on the first nation's trust (895/982/437; 897/984/439 give none); the quest var is cleared.
+void completeTrustQuest(CCharEntity* PChar, const TrustStep& step)
+{
+    bool otherDone = false;
+    for (const auto& row : kTrustSteps)
+    {
+        if (row.nation != step.nation && charutils::getQuestStatus(PChar, row.log, static_cast<uint8>(row.quest)) == trustwalk::kQuestCompleted)
+        {
+            otherDone = true;
+        }
+    }
+    auto&       entry = PChar->m_questLog[step.log];
+    const auto  slot  = static_cast<std::size_t>(step.quest / 8);
+    const auto  bit   = static_cast<uint8>(1u << (step.quest % 8));
+    const bool  done  = (entry.complete[slot] & bit) != 0;
+    if (!done)
+    {
+        const auto log = static_cast<xi::QuestLog>(step.log);
+        entry.current[slot] &= static_cast<uint8>(~bit);
+        entry.complete[slot] |= bit;
+        charutils::SendPartialQuestLog(PChar, log, false);
+        charutils::SendPartialQuestLog(PChar, log, true);
+        charutils::SaveQuestsList(PChar);
+        roeutils::event(ROE_QUEST_COMPLETE, PChar, RoeDatagramList{});
+    }
+    bool keys = false;
+    if (const auto card = static_cast<xi::KeyItem>(kInstituteCard[step.nation]); charutils::hasKeyItem(PChar, card))
+    {
+        charutils::delKeyItem(PChar, card);
+        keys = true;
+    }
+    if (const auto permit = static_cast<xi::KeyItem>(kTrustPermit[step.nation]); !charutils::hasKeyItem(PChar, permit))
+    {
+        charutils::addKeyItem(PChar, permit);
+        keys = true;
+    }
+    if (keys)
+    {
+        charutils::SaveKeyItems(PChar);
+    }
+    if (!done && !otherDone)
+    {
+        charutils::setTitle(PChar, static_cast<xi::Title>(kTrustworthy));
+    }
+    switch (step.nation)
+    {
+        case 0:
+            PChar->setCharVar("SandoriaFirstTrust", 0);
+            break;
+        case 1:
+            charutils::ClearCharVarsWithPrefix(PChar, fmt::format("Quest[{}][{}]", step.log, step.quest));
+            break;
+        case 2:
+            PChar->setCharVar("WindurstFirstTrust", 0);
+            break;
+        default:
+            break;
+    }
+}
+
+// how nullptr: nothing to unlock (a price not known yet). The spell is learned only when missing, the quest completed,
+// one line logged. cover false: "(direct)".
+auto unlockTrustSpell(Bot& bot, CCharEntity* PChar, const TrustStep& step, const char* how, const bool cover) -> bool
+{
+    if (PChar == nullptr || how == nullptr)
+    {
+        return false;
+    }
+    if (charutils::hasSpell(PChar, step.spell) == 0)
+    {
+        charutils::addSpell(PChar, step.spell);
+        charutils::SaveSpell(PChar, step.spell);
+    }
+    completeTrustQuest(PChar, step);
+    const char* who = trustpick::nameOf(step.spell);
+    if (who == nullptr)
+    {
+        who = "trust";
+    }
+    if (cover)
+    {
+        ShowInfoFmt("bots: {} trust unlocked {} (after cover walk: {})", bot.name, who, how);
+    }
+    else
+    {
+        ShowInfoFmt("bots: {} trust unlocked {} (direct)", bot.name, who);
+    }
+    return true;
+}
+
+// True when this tick is the walk. A party with another bot is left alone. think() calls this at the mission rank;
+// onMission still calls it after the camp hold, for a tick the mission rank did not take.
+auto walkTrustQuest(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (bot.trustQuest == 0 || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    const auto* step = trustStepFor(nationId(PChar));
+    if (step == nullptr)
+    {
+        clearTrustQuest(bot);
+        return false;
+    }
+    const char* questName = trustpick::starterName(step->nation);
+    const bool hasSpell = charutils::hasSpell(PChar, step->spell) != 0;
+    // Already known, and this walk has not spoken. Logging done here was the trust that was already out.
+    if (hasSpell && bot.trustTalks == 0)
+    {
+        clearTrustQuest(bot);
+        return false;
+    }
+    // A zone-in restarts the still clock. Past 30 min the walk gives up only when it stopped entering zones, and at 60.
+    if (const auto here = static_cast<uint16>(PChar->getZone()); here != bot.trustZone)
+    {
+        bot.trustZone   = here;
+        bot.trustZoneAt = tick;
+    }
+    const auto minutesSince = [&](const timer::time_point at)
+    {
+        return static_cast<int>(std::chrono::duration_cast<std::chrono::minutes>(tick - at).count());
+    };
+    const bool expired = bot.trustQuestSince != timer::time_point{} &&
+                         trustwalk::questExpired(minutesSince(bot.trustQuestSince), minutesSince(bot.trustZoneAt));
+    const bool canWalk = trustQuestCanWalk(PChar, *step);
+    if (hasSpell)
+    {
+        ShowInfoFmt("bots: {} trust quest {} done", bot.name, questName);
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Done), "spell learned");
+        bot.missionNext = tick;
+        clearTrustQuest(bot);
+        if (trustUnlockOn())
+        {
+            unlockTrustSpell(bot, PChar, *step, "done", true);
+        }
+        return true;
+    }
+    // The give-up (questExpired: 30 min and still, or 60) counts time yielded in a camp too. It does not grant the spell.
+    if (expired)
+    {
+        failTrustQuest(bot, tick, questName);
+        return true;
+    }
+    const auto stuck = trustwalk::trustStuck(bot.trustTalks, bot.trustRouteFails);
+    if (stuck == trustwalk::Stuck::RouteGiveUp)
+    {
+        failTrustQuest(bot, tick, questName, "route give-up");
+        return true;
+    }
+    if (stuck == trustwalk::Stuck::Grant)
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Talks), "eight talks did not accept the quest");
+        // TRUST_UNLOCK: a cover walk ends here with the spell and the quest completed, not with an UNBLOCK_GRANTS grant.
+        if (trustUnlockOn())
+        {
+            bot.missionNext = tick;
+            clearTrustQuest(bot);
+            unlockTrustSpell(bot, PChar, *step, "eight talks", true);
+            return true;
+        }
+        if (grantTrustSpell(bot, PChar, step->spell, questName))
+        {
+            bot.missionNext = tick;
+            clearTrustQuest(bot);
+            return true;
+        }
+        failTrustQuest(bot, tick, questName, "eight talks");
+        return true;
+    }
+    if (!canWalk)
+    {
+        failTrustQuest(bot, tick, questName, "quest not walkable");
+        return true;
+    }
+    // Engaged or already under attack: do not walk. This tick falls through to the fight.
+    if (!planArbiterB() && trustwalk::fightYieldsWalk(underAttack(PChar), fighting(PChar)))
+    {
+        if (PChar->PAI != nullptr && PChar->PAI->PathFind != nullptr)
+        {
+            PChar->PAI->PathFind->Clear();
+        }
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::YieldFight), "yields (fight)");
+        return false;
+    }
+    // Not solo, or still inside a battlefield: yield. Never leave a camp or another bot's party.
+    if (!trustSolo(bot, PChar) || PChar->PBattlefield != nullptr)
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Yield), "yields (not solo or in a battlefield)");
+        return false;
+    }
+    if (bot.mission && !bot.mission->job && !bot.mission->subjob && !bot.mission->lb && !bot.mission->af)
+    {
+        dropTrip(bot);
+    }
+    const bool teacher = charutils::getQuestStatus(PChar, step->log, static_cast<uint8>(step->quest)) == 1;
+    uint16 zone = step->regZone;
+    uint32 npc  = step->regNpc;
+    float  x    = step->regX;
+    float  y    = step->regY;
+    float  z    = step->regZ;
+    if (teacher)
+    {
+        zone = step->teaZone;
+        npc  = step->teaNpc;
+        x    = step->teaX;
+        y    = step->teaY;
+        z    = step->teaZ;
+    }
+    const auto goal = spotAt(x, y, z);
+    if (PChar->getZone() != static_cast<xi::ZoneId>(zone))
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Routing), "routing to the trust npc");
+        const auto move = routeToZone(PChar, static_cast<xi::ZoneId>(zone), tick, "trust", &bot, &packets, goal);
+        if (move == RouteMove::Failed && (bot.trustWait == timer::time_point{} || tick >= bot.trustWait))
+        {
+            bot.trustRouteFails = static_cast<uint8>(bot.trustRouteFails + 1);
+            bot.trustWait       = tick + std::chrono::seconds(30);
+            ShowInfoFmt("bots: {} route to the trust npc failed {}", bot.name, bot.trustRouteFails);
+            if (trustwalk::trustStuck(bot.trustTalks, bot.trustRouteFails) == trustwalk::Stuck::RouteGiveUp)
+            {
+                failTrustQuest(bot, tick, questName, "route give-up");
+            }
+        }
+        return true;
+    }
+    if (distance(PChar->loc.p, goal) > 6.0f)
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Walking), "walking to the trust npc");
+        walkTo(PChar, goal, 6.0f, tick, "trust", &bot, &packets);
+        return true;
+    }
+    if (PChar->isInEvent() && PChar->currentEvent != nullptr && PChar->currentEvent->targetEntity != nullptr && PChar->currentEvent->targetEntity->id == npc)
+    {
+        const auto eventId = static_cast<uint16>(PChar->currentEvent->eventId);
+        const auto option  = trustwalk::registerOption(eventId, step->regEvent, step->regEvent2);
+        if (option == 2)
+        {
+            noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Register), "registrar cutscene option 2");
+        }
+        else
+        {
+            noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Teacher), "teacher cutscene option 0");
+        }
+        endCutscene(bot, packets, PChar, option);
+        return true;
+    }
+    if (PChar->isInEvent())
+    {
+        return true;
+    }
+    if (bot.trustWait != timer::time_point{} && tick < bot.trustWait)
+    {
+        return true;
+    }
+    auto* entity = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(npc, TYPE_NPC));
+    if (entity == nullptr || entity->loc.zone == nullptr || entity->getZone() != PChar->getZone() || entity->PAI == nullptr || !entity->PAI->IsSpawned())
+    {
+        // Not a talk, but not a reason to stand here for the whole 30 minutes either: it counts with the route
+        // failures, so three misses give up (no grant).
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Missing), "trust npc not spawned");
+        bot.trustRouteFails = static_cast<uint8>(bot.trustRouteFails + 1);
+        bot.trustWait       = tick + std::chrono::seconds(30);
+        if (trustwalk::trustStuck(bot.trustTalks, bot.trustRouteFails) == trustwalk::Stuck::RouteGiveUp)
+        {
+            failTrustQuest(bot, tick, questName, "npc missing");
+        }
+        return true;
+    }
+    if (bot.trustTalks == 0)
+    {
+        ShowInfoFmt("bots: {} trust quest {} started", bot.name, questName);
+    }
+    noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Talking), "talks to the trust npc");
+    sendTalk(bot, packets, entity->id, entity->targid);
+    bot.trustTalks = static_cast<uint8>(bot.trustTalks + 1);
+    bot.trustWait  = tick + std::chrono::seconds(4);
+    return true;
+}
+
+// True: the trip stays (a cast, or the trust quest). False: this fight is not getting a trust.
+// startQuest false: inside a battlefield. No spell there walks back out; the door starts the quest.
+auto beginTrustCall(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const bool inBattlefield, const uint16 bcnmId,
+                    const uint16 zone, const bool startQuest) -> bool
+{
+    // A deny or a quest detour must not look like a committed cast. The success path fills the list below.
+    bot.trustListN  = 0;
+    bot.trustListAt = 0;
+    if (charutils::hasKeyItem(PChar, xi::KeyItem::GladiatorialWritOfSummons))
+    {
+        bot.trustTried = true;
+        return false;
+    }
+    const auto deny = trustDeny(bot, packets, PChar, tick, inBattlefield, bcnmId, zone);
+    if (deny != trustpick::Deny::None)
+    {
+        // Hate and the party-join delay clear. Stick the rest so this fight does not ask again.
+        if (deny != trustpick::Deny::Enmity && deny != trustpick::Deny::PartyDelay)
+        {
+            bot.trustTried = true;
+        }
+        return false;
+    }
+    const auto* step = trustStepFor(fact.nation);
+    std::vector<trustpick::Known> known;
+    bool hasAny = false;
+    for (const auto spell : kTrustSpells)
+    {
+        if (charutils::hasSpell(PChar, spell) == 0)
+        {
+            continue;
+        }
+        hasAny = true;
+        if (trustAlreadyOut(PChar, spell))
+        {
+            continue;
+        }
+        trustpick::Known row;
+        row.spell = spell;
+        row.role  = trustpick::roleOf(spell);
+        known.push_back(row);
+    }
+    const bool white   = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInWhite);
+    const bool crimson = charutils::hasKeyItem(PChar, xi::KeyItem::RhapsodyInCrimson);
+    int cap = trustpick::trustCap(white, crimson) - static_cast<int>(PChar->PTrusts.size());
+    if (cap < 0)
+    {
+        cap = 0;
+    }
+    auto ids = trustpick::pick(known, cap, trustRoom(PChar));
+    if (ids.empty() && !hasAny)
+    {
+        // Inside a battlefield with nothing to cast: the door starts the quest. Do not stick trustTried.
+        if (!startQuest)
+        {
+            return false;
+        }
+        if (trustSolo(bot, PChar) && step != nullptr && trustQuestCanWalk(PChar, *step))
+        {
+            bool unlocked = false;
+            if (trustUnlockOn() && !trustwalk::coverWalk(bot.charId))
+            {
+                unlocked = unlockTrustSpell(bot, PChar, *step, "direct", false);
+            }
+            else
+            {
+                const char* noWalk = nullptr;
+                if (startTrustWalk(bot, PChar, tick, fact, &noWalk))
+                {
+                    return true;
+                }
+                // TRUST_UNLOCK: a cover walk that will not start still ends with the spell.
+                unlocked = trustUnlockOn() && unlockTrustSpell(bot, PChar, *step, noWalk, true);
+            }
+            if (!unlocked)
+            {
+                // The registrar will not offer it, or this mission was stopped for a trust inside 6 hours.
+                // Do not grant, and do not stick trustTried: the caller keeps the trip and arms the quest group.
+                return false;
+            }
+            trustpick::Known row;
+            row.spell = step->spell;
+            row.role  = trustpick::roleOf(step->spell);
+            known.push_back(row);
+            ids = trustpick::pick(known, 1, trustRoom(PChar));
+        }
+        else if (trustSolo(bot, PChar) && step != nullptr && grantTrustSpell(bot, PChar, step->spell, trustpick::starterName(step->nation)))
+        {
+            trustpick::Known row;
+            row.spell = step->spell;
+            row.role  = trustpick::roleOf(step->spell);
+            known.push_back(row);
+            ids = trustpick::pick(known, 1, trustRoom(PChar));
+        }
+    }
+    if (ids.empty())
+    {
+        bot.trustTried = true;
+        return false;
+    }
+    bot.trustListN = 0;
+    for (const auto spell : ids)
+    {
+        if (bot.trustListN >= 5)
+        {
+            break;
+        }
+        bot.trustList[bot.trustListN] = spell;
+        bot.trustListN                = static_cast<uint8>(bot.trustListN + 1);
+    }
+    bot.trustListAt = 0;
+    bot.trustFact   = factIndex(&fact);
+    bot.trustTried  = true;
+    bot.trustSaid   = false;
+    bot.trustWait   = {};
+    return advanceTrustCasts(bot, packets, PChar, tick, fact);
 }
 
 auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, const std::vector<Peer>& peers) -> bool
@@ -4616,22 +6200,82 @@ auto walkCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer
     {
         return false;
     }
-    // SAFE_SOLO_PICKS (S415 R2): an unpartied nation-mission bot does not walk into a battlefield below its solo
+    // S415 R2: an unpartied nation-mission bot does not walk into a battlefield below its solo
     // floor (Save the Children: three orc NMs lv 6-8 at once). The step fails like a farm too hard solo: stopTrip
     // and the 5/10/20/40-minute backoff, so the bot levels or joins a party and comes back.
-    if (const int floor = soloBattlefieldFloor(circle->bcnmId, circle->zone);
-        soloBattlefieldRefused(safeSoloPicksOn(), PChar->PParty != nullptr, trip.job || trip.subjob || trip.lb, static_cast<int>(PChar->GetMLevel()), floor))
+    // QUEST_TRUSTS: a battlefield that allows trusts is entered first. The cast is inside, after arrival.
+    const bool runner = trip.job || trip.subjob || trip.lb;
+    // QUEST_FIGHT_FIX (QUESTFIGHTS2): a real player in the party (alive or KO'd) enters as before; a bot-only party needs
+    // the bot's own level >= floor - 3; solo, the floor. Trusts never lower it, and none is walked, unlocked or granted for
+    // it (41.5.86: every win in a party lv 19+, every loss lv 10-13 with trusts, bot parties among them).
+    const bool fieldFix = questFightFixOn() && !runner && !trip.af;
+    const int  floor    = soloBattlefieldFloor(circle->bcnmId, circle->zone);
+    const int  level    = static_cast<int>(PChar->GetMLevel());
+    const int  pcs      = otherPcs(PChar);
+    const bool realPc   = fieldFix && partyHasRealPlayer(PChar->PParty);
+    const int  need     = fieldFix ? questfight::battlefieldEntryNeed(floor, realPc, pcs) : floor;
+    const bool refused  = fieldFix ? need > 0 && level < need : soloBattlefieldRefused(trustBodies(PChar), runner, level, floor);
+    if (refused)
     {
-        static std::map<uint32, uint16> floorSaid;
-        if (const auto said = floorSaid.find(bot.charId); said == floorSaid.end() || said->second != circle->bcnmId + 1)
+        bool enterForTrusts = false;
+        int  callable       = 0;
+        if (fieldFix)
         {
-            floorSaid[bot.charId] = static_cast<uint16>(circle->bcnmId + 1);
-            ShowInfoFmt("bots: {} mission battlefield too hard solo: {} (lv {} < {}, needs a party)", bot.name, circle->name, static_cast<int>(PChar->GetMLevel()), floor);
+            bool callHealer = false;
+            callableTrusts(PChar, callable, callHealer);
+            ShowInfoFmt("{}", questfight::battlefieldSkipText(bot.name, nationWord(fact.nation), static_cast<int>(fact.mission), circle->name, level,
+                                                              callable, need, pcs > 0));
         }
-        noteRescueStuck(bot, rescueStepKey(bot), "mission battlefield too hard solo", false);
-        armQuestGate(bot, PChar, fact, questgroup::GateKind::Battlefield, floor, tick); // S415 R52 (3)
-        stopTrip(bot, tick, "battlefield too hard solo");
-        return true;
+        else if (questTrustsOn() && !bot.trustTried && !runner && trustpick::battlefieldAllows(circle->bcnmId, circle->zone))
+        {
+            const auto* step = trustStepFor(nationId(PChar));
+            if (knowsTrustSpell(PChar))
+            {
+                enterForTrusts = true;
+            }
+            else if (step != nullptr && trustSolo(bot, PChar) && trustQuestCanWalk(PChar, *step))
+            {
+                if (trustUnlockOn() && !trustwalk::coverWalk(bot.charId))
+                {
+                    enterForTrusts = unlockTrustSpell(bot, PChar, *step, "direct", false);
+                }
+                else
+                {
+                    const char* noWalk = nullptr;
+                    if (startTrustWalk(bot, PChar, tick, fact, &noWalk))
+                    {
+                        return true;
+                    }
+                    enterForTrusts = trustUnlockOn() && unlockTrustSpell(bot, PChar, *step, noWalk, true);
+                }
+            }
+            else if (step != nullptr && trustSolo(bot, PChar) && grantTrustSpell(bot, PChar, step->spell, trustpick::starterName(step->nation)))
+            {
+                enterForTrusts = true;
+            }
+        }
+        if (!enterForTrusts)
+        {
+            if (fieldFix)
+            {
+                if (bot.questAttempt == 0)
+                {
+                    ++questFightBook().count.skipped; // never entered: not a started try
+                }
+                noteQuestFightGiveUp(bot, fact.nation, fact.mission, questfight::Shape{ level, 1 + pcs, callable }, need);
+            }
+            const auto row = rescueRowSuffix(bot, rescueStepKey(bot), "mission battlefield too hard solo", 0, static_cast<uint8>(shard::FightKind::None));
+            static std::map<uint32, uint16> floorSaid;
+            if (const auto said = floorSaid.find(bot.charId); said == floorSaid.end() || said->second != circle->bcnmId + 1)
+            {
+                floorSaid[bot.charId] = static_cast<uint16>(circle->bcnmId + 1);
+                ShowInfoFmt("bots: {} mission battlefield too hard solo: {} (lv {} < {}, needs a party{})", bot.name, circle->name, level, need, row);
+            }
+            // QUEST_FIGHT_FIX: the gate waits for the same level the entry rule and the park use. Off: the floor.
+            armQuestGate(bot, PChar, fact, questgroup::GateKind::Battlefield, need, tick, circle->zone, circle->bcnmId); // S415 R52 (3)
+            stopTrip(bot, tick, "battlefield too hard solo");
+            return true;
+        }
     }
     if (lossesFull(bot, circle->bcnmId, tick))
     {
@@ -4723,12 +6367,36 @@ auto shadowCircle(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const tim
     return false;
 }
 
+// SAND1_FARM_FIX: per bot, the item whose farm stopped on the no-source cap, and the 6-hour park after the second stop.
+auto farmParkBook() -> farmunplaced::ParkBook&
+{
+    static farmunplaced::ParkBook book;
+    return book;
+}
+
+// SAND1_FARM_FIX: a nation mission's park holds the nation walk too; other trips keep their own backoff ladder.
+void holdFarmPark(Bot& bot, const timer::time_point until)
+{
+    const auto& trip = *bot.mission;
+    if (!trip.af && !trip.subjob && !trip.job && !trip.lb && bot.missionNext < until)
+    {
+        bot.missionNext = until;
+    }
+}
+
 auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const ms::Fact& fact, CCharEntity* needy) -> bool
 {
     auto& trip = *bot.mission;
     const auto item = missingItem(needy != nullptr ? needy : PChar, fact);
     if (item == 0)
     {
+        return true;
+    }
+    if (sand1FarmFixOn() && farmunplaced::parked(farmParkBook(), bot.charId, item, tick))
+    {
+        const auto until = farmParkBook().bots[bot.charId].until;
+        holdFarmPark(bot, until); // before stopTrip, which drops the trip
+        stopTrip(bot, tick, "farm parked: no source");
         return true;
     }
     if (shortOf(PChar, item))
@@ -4756,9 +6424,9 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     {
         return false;
     }
-    // SAFE_SOLO_PICKS (S4142R): an unpartied nation-mission bot farms only Even Match or easier droppers.
-    // A party, a job/subjob/limit-break runner, or the switch off: no cap, and nothing below reads it.
-    const bool capped = missionFarmCapped(safeSoloPicksOn(), PChar->PParty != nullptr, trip.job || trip.subjob || trip.lb);
+    // S4142R: an unpartied nation-mission bot farms only Even Match or easier droppers.
+    // A party, or a job/subjob/limit-break runner: no cap, and nothing below reads it.
+    const bool capped = missionFarmCapped(PChar->PParty != nullptr, trip.job || trip.subjob || trip.lb);
     // The spawn list is walked at most once per MISSION_CHECK_SECONDS, or when that mob is gone.
     // The walk to the saved spot still happens every tick. Only the lookup is gated.
     const bool cached = trip.mobId != 0 && trip.farmScan != timer::time_point{};
@@ -4780,14 +6448,24 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
         {
             // Every loaded dropper is Tough or worse for this unpartied bot. Not a wait forever: the step
             // fails, backs off 5/10/20/40 minutes, and the bot levels or joins a party meanwhile.
+            uint32 blocker = 0;
+            if (look.hardId != 0)
+            {
+                blocker = look.hardId;
+            }
+            else if (spot)
+            {
+                blocker = spot->mobId;
+            }
+            const auto row = rescueRowSuffix(bot, rescueStepKey(bot), "mission farm too hard solo", blocker,
+                                             static_cast<uint8>(shard::FightKind::MissionFarm));
             static std::map<uint32, std::string> hardSaid;
             if (missionFarmHardSayDue(hardSaid[bot.charId], look.tooHard))
             {
-                ShowInfoFmt("bots: {} mission farm too hard solo: {}", bot.name, look.tooHard);
+                ShowInfoFmt("bots: {} mission farm too hard solo: {}{}", bot.name, look.tooHard, row);
             }
-            noteRescueStuck(bot, rescueStepKey(bot), "mission farm too hard solo", false);
             trip.mobId = 0;
-            armQuestGate(bot, PChar, fact, questgroup::GateKind::Farm, look.hardLevel, tick); // S415 R52 (3)
+            armQuestGate(bot, PChar, fact, questgroup::GateKind::Farm, look.hardLevel, tick, fact.zone, 0); // S415 R52 (3)
             stopTrip(bot, tick, "farm too hard solo");
             return true;
         }
@@ -4799,8 +6477,36 @@ auto walkFarm(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                 ShowInfoFmt("bots: {} mission waiting on farm {}", bot.name, item);
                 trip.farmNoted = true;
             }
+            // SAND1_FARM_FIX: a wait with no source is capped; the trip stops and the mission backoff retries it later.
+            if (sand1FarmFixOn())
+            {
+                if (trip.farmWaitSince == timer::time_point{})
+                {
+                    trip.farmWaitSince = tick;
+                    // SAND1B: the walk toward the window that just closed would keep its trip clock through the wait
+                    // and fail the hop cap on the next window's first tick. End it; the next window plans afresh.
+                    if (farmunplaced::waitEndsWalk(true, true, routeNamed(bot.charId, trip.subjob ? "subjob" : "mission")))
+                    {
+                        endRoute(bot.charId, arbiter::PlanKind::Mission);
+                    }
+                }
+                else if (farmunplaced::waitCapped(trip.farmWaitSince, tick))
+                {
+                    const char* why   = farmunplaced::stopWhy(farmSourceKnown(item));
+                    const auto  until = farmunplaced::noteStop(farmParkBook(), bot.charId, item, tick);
+                    ShowInfoFmt("bots: {} mission farm source missing: item {}, {} (waited {} min{})", bot.name, item, why,
+                                std::chrono::duration_cast<std::chrono::minutes>(farmunplaced::kWaitCap).count(),
+                                until != timer::time_point{} ? ", parked 6 h" : "");
+                    if (until != timer::time_point{})
+                    {
+                        holdFarmPark(bot, until); // before stopTrip, which drops the trip
+                    }
+                    stopTrip(bot, tick, "farm source missing");
+                }
+            }
             return true;
         }
+        trip.farmWaitSince = {};
         trip.zone  = spot->zone;
         trip.at    = spot->pos;
         trip.mobId = spot->mobId;
@@ -4930,13 +6636,17 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
     }
     if (mob != nullptr)
     {
-        // S415 R10 (SAFE_SOLO_PICKS): an unpartied nation-mission bot does not take an Incredibly Tough mission fight
+        // S415 R10: an unpartied nation-mission bot does not take an Incredibly Tough mission fight
         // (Warchief Vatgit lv16 on L10-12 bots). The step stops like a battlefield below its solo floor: stopTrip and
         // the 5/10/20/40-minute backoff, so the bot levels or joins a party and comes back.
         // S415 R52 (owner rule, Dec 8): an NM step (Kind::Nm) is judged by the NM's level and the party, never by con
         // (any NM checks Incredibly Tough, even for a party of the right level). A slay count (ordinary mobs) keeps con.
         const bool runner  = trip.job || trip.subjob || trip.lb;
         const bool ordered = orderedThisMob(bot.orderedFocus, mob->id);
+        if (questTrustsOn() && advanceTrustCasts(bot, packets, PChar, tick, fact))
+        {
+            return true;
+        }
         if (fact.kind == ms::Kind::Nm)
         {
             int  size     = 1;
@@ -4975,9 +6685,11 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
                     healer   = healer || healerJob(ch);
                 }
             }
+            const int pcsHere = size;
+            trustAddBodies(PChar, size, healer);
             const int intended = static_cast<int>(mob->GetMLevel());
             static std::map<uint32, timer::time_point> bossWait;
-            if (awaySize > 0 && !questgroup::bossFightRefused(safeSoloPicksOn(), runner, ordered, size + awaySize, healer || awayHealer,
+            if (awaySize > 0 && !questgroup::bossFightRefused(runner, ordered, size + awaySize, healer || awayHealer,
                                                                std::min(minLevel, awayMin), intended))
             {
                 auto& since = bossWait[bot.charId];
@@ -4994,19 +6706,60 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
             {
                 bossWait.erase(bot.charId);
             }
-            if (questgroup::bossFightRefused(safeSoloPicksOn(), runner, ordered, size, healer, minLevel, intended))
+            if (questgroup::bossFightRefused(runner, ordered, size, healer, minLevel, intended))
             {
                 bossWait.erase(bot.charId);
+                // QUEST_FIGHT_FIX: judge the fight with every trust the bot could still call before calling any. A fight
+                // that loses even then is skipped with a named reason, not cast for and given up 20 s later.
+                const bool fightFix   = questFightFixOn() && !runner && !ordered && !trip.af;
+                int        callable   = 0;
+                bool       callHealer = false;
+                if (fightFix)
+                {
+                    callableTrusts(PChar, callable, callHealer);
+                }
+                const int  trustsOut = size - pcsHere;
+                const int  need      = questfight::trustNeed(intended, pcsHere, trustsOut + callable, healer || callHealer);
+                if (fightFix && questTrustsOn() && !bot.trustTried && callable > 0 &&
+                    questgroup::bossFightRefused(false, false, size + callable, healer || callHealer, minLevel, intended))
+                {
+                    bot.trustTried = true;
+                    ShowInfoFmt("bots: {} skips {} {} fight: {} lv {} too hard with {} trusts (lv {}, needs lv {})", bot.name, nationWord(fact.nation), fact.mission,
+                                prettyName(mob->getName()), intended, trustsOut + callable, minLevel, need);
+                }
+                if (questTrustsOn() && !runner && !bot.trustTried &&
+                    beginTrustCall(bot, packets, PChar, tick, fact, PChar->PBattlefield != nullptr, battlefieldIdOf(PChar), static_cast<uint16>(PChar->getZone()), true))
+                {
+                    return true;
+                }
+                const auto row = rescueRowSuffix(bot, rescueStepKey(bot), size > 1 ? "mission fight too hard for the party" : "mission fight too hard solo",
+                                                 mob->id, static_cast<uint8>(shard::FightKind::Boss));
                 static std::map<uint32, uint32> bossSaid;
-                if (const auto said = bossSaid.find(bot.charId); said == bossSaid.end() || said->second != mob->id)
+                // QUEST_FIGHT_FIX: every give-up names the mob (the dedup below was per process, so later ones named nothing).
+                if (const auto said = bossSaid.find(bot.charId); fightFix || said == bossSaid.end() || said->second != mob->id)
                 {
                     bossSaid[bot.charId] = mob->id;
-                    ShowInfoFmt("bots: {} mission fight too hard {}: {} (lv {}; {} in zone, lowest lv {}{})", bot.name, size > 1 ? "for the party" : "solo",
-                                prettyName(mob->getName()), intended, size, minLevel, healer ? ", healer" : "");
+                    ShowInfoFmt("bots: {} mission fight too hard {}: {} (lv {}; {} in zone, lowest lv {}{}{})", bot.name, size > 1 ? "for the party" : "solo",
+                                prettyName(mob->getName()), intended, size, minLevel, healer ? ", healer" : "", row);
                 }
-                noteRescueStuck(bot, rescueStepKey(bot), size > 1 ? "mission fight too hard for the party" : "mission fight too hard solo", false);
-                armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, intended - questgroup::bossSlack(1, false), tick); // solo need: lv + 2
-                const bool partied = PChar->PParty != nullptr;
+                uint32 fightTarget = fact.npc;
+                if (fightTarget == 0)
+                {
+                    fightTarget = factIndex(&fact);
+                }
+                // QUEST_FIGHT_FIX: the gate waits for the level the bot's trusts make enough, not the solo lv + 2.
+                armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, fightFix ? need : intended - questgroup::bossSlack(1, false), tick, fact.zone,
+                             fightTarget); // solo need: lv + 2
+                bool partied = !questgroup::partyCountsAsSolo(questTrustsOn(), PChar->PParty != nullptr, partyFormedByTrusts(PChar));
+                if (fightFix)
+                {
+                    partied = otherPcs(PChar) > 0; // a party of one PC (trusts or a leftover) is solo
+                    if (bot.questAttempt == 0)
+                    {
+                        ++questFightBook().count.skipped; // no try started: stopTrip counts a try that called trusts as gave up
+                    }
+                    noteQuestFightGiveUp(bot, fact.nation, fact.mission, questfight::Shape{ minLevel, 1 + otherPcs(PChar), trustsOut + callable }, need);
+                }
                 const bool afTrip  = trip.af; // Grok AF1: read before stopTrip drops the trip
                 const auto afFact  = trip.fact;
                 // Grok AF2: an artifact group fight uses the same gate as a nation fight. armQuestGate skips af trips.
@@ -5031,18 +6784,29 @@ auto walkHunt(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::
             }
             bossWait.erase(bot.charId);
         }
-        else if (missionFightRefused(safeSoloPicksOn(), PChar->PParty != nullptr, runner, ordered,
+        else if (missionFightRefused(trustBodies(PChar), runner, ordered,
                                      static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob))))
         {
+            if (questTrustsOn() && !runner && !bot.trustTried &&
+                beginTrustCall(bot, packets, PChar, tick, fact, PChar->PBattlefield != nullptr, battlefieldIdOf(PChar), static_cast<uint16>(PChar->getZone()), true))
+            {
+                return true;
+            }
+            const auto row = rescueRowSuffix(bot, rescueStepKey(bot), "mission fight too hard solo", mob->id, static_cast<uint8>(shard::FightKind::Mission));
             static std::map<uint32, uint32> hardSaid;
             if (const auto said = hardSaid.find(bot.charId); said == hardSaid.end() || said->second != mob->id)
             {
                 hardSaid[bot.charId] = mob->id;
-                ShowInfoFmt("bots: {} mission fight too hard solo: {} (lv {}, Incredibly Tough, needs a party)", bot.name, prettyName(mob->getName()),
-                            static_cast<int>(mob->GetMLevel()));
+                ShowInfoFmt("bots: {} mission fight too hard solo: {} (lv {}, Incredibly Tough, needs a party{})", bot.name, prettyName(mob->getName()),
+                            static_cast<int>(mob->GetMLevel()), row);
             }
-            noteRescueStuck(bot, rescueStepKey(bot), "mission fight too hard solo", false);
-            armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, static_cast<int>(mob->GetMLevel()), tick); // S415 R52 (3)
+            uint32 fightTarget = fact.npc;
+            if (fightTarget == 0)
+            {
+                // The same step, not whichever mob was nearest. A live id is different for every bot.
+                fightTarget = factIndex(&fact);
+            }
+            armQuestGate(bot, PChar, fact, questgroup::GateKind::Fight, static_cast<int>(mob->GetMLevel()), tick, fact.zone, fightTarget); // S415 R52 (3)
             stopTrip(bot, tick, "fight too hard solo");
             return true;
         }
@@ -6796,6 +8560,7 @@ auto beginHopLeg(MissionTrip& trip, const char* leg) -> void
     trip.acted          = false;
     trip.actedAt        = {};
     trip.talkTries      = 0;
+    trip.defaultRetalks = 0;
     trip.looked         = false;
     trip.talkWaitLogged = false;
 }
@@ -7285,7 +9050,7 @@ void releaseGrassTrip(Bot& bot, const timer::time_point tick)
 {
     if (bot.mission && bot.mission->job)
     {
-        endRoute(bot.charId);
+        endQuietWalk(bot.charId, arbiter::PlanKind::Mission);
         bot.mission.reset();
     }
     if (bot.missionNext < tick + checkGap())
@@ -7515,6 +9280,89 @@ auto limitPartyFightNow(const Bot& bot, const CCharEntity* PChar) -> bool
     return mountains || infinity;
 }
 
+// MISSION_TURNIN_FIRST (bot_turnin_first.h). True when the licence / job-unlock runner should start nothing this tick
+// because the current nation step is a turn-in this bot already holds and onMission, later in think, can take it now
+// (a nation trip is set, or the mission backoff is over or only a start delay). A party, camp or real-player hold is no
+// yield. At most 20 min of yielding per (bot, step) unless the nation trip is still moving, then one give-up line.
+// Off: false without reading anything. Main thread only.
+auto turninFirstBook() -> turninfirst::Book&
+{
+    static turninfirst::Book book;
+    return book;
+}
+
+static_assert(static_cast<std::int64_t>(kPoolStartSpread) * 1000 <= turninfirst::kStartDelayMs);
+
+// onMission holds the nation trip for a party, a camp or a real player. The runners' own party returns apply then.
+auto turninHeld(const Bot& bot, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
+{
+    if (withRealPlayer || bot.withPlayer || campLeaderHold || recruitByLeader(bot.charId) != nullptr)
+    {
+        return true;
+    }
+    if (PChar->PParty == nullptr)
+    {
+        return false;
+    }
+    // A pool bot in a party starts no licence or job walk anyway. A cohort walks its missions together.
+    if (!endgameBot(bot))
+    {
+        return PChar->PParty->members.size() > 1 || partyAway(PChar, tick).size > 1;
+    }
+    const auto view = leaderHoldView(bot, PChar, withRealPlayer, tick);
+    return view.hold || view.memberHeld;
+}
+
+auto turninFirst(const Bot& bot, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool campLeaderHold) -> bool
+{
+    if (!missionTurninFirstOn() || PChar == nullptr || PChar->loc.zone == nullptr || !missionsOn())
+    {
+        return false;
+    }
+    const bool typed  = bot.mission && (bot.mission->job || bot.mission->subjob || bot.mission->lb || bot.mission->af);
+    const auto nation = nationId(PChar);
+    turninfirst::Look look;
+    look.on          = true;
+    look.nationRuns  = goalMissionRuns(bot);
+    look.errandBot   = !bot.citizen && (endgameBot(bot) || poolErrandBot(bot));
+    look.ownRunning  = bot.woundsFarm || typed;
+    look.tripSet     = bot.mission.has_value() && !typed;
+    const auto nowMs = msOf(tick);
+    look.backoffOver = turninfirst::nationSoon(nowMs, msOf(bot.missionNext), msOf(bot.missionFailUntil));
+    if (!look.nationRuns || !look.errandBot || look.ownRunning || (!look.tripSet && !look.backoffOver) || nation > 2)
+    {
+        return false;
+    }
+    const auto* fact = nextFact(PChar, nation);
+    if (fact == nullptr)
+    {
+        return false;
+    }
+    look.turninStep = fact->nItems > 0 && fact->fork == 0 && (fact->kind == ms::Kind::GuardTrade || fact->kind == ms::Kind::Npc);
+    look.holding    = look.turninStep && holding(PChar, *fact);
+    look.held       = look.holding && turninHeld(bot, PChar, withRealPlayer, tick, campLeaderHold);
+    if (!turninfirst::yields(look))
+    {
+        return false;
+    }
+    const turninfirst::Spot at{ look.tripSet, static_cast<std::uint16_t>(PChar->getZone()), PChar->loc.p.x, PChar->loc.p.z };
+    switch (turninfirst::clock(turninFirstBook(), bot.charId, factIndex(fact), nowMs, at))
+    {
+        case turninfirst::Verdict::YieldFirst:
+            ShowInfoFmt("bots: {} turns in {} first ({}; the licence and job quests wait)", bot.name, fact->items[0],
+                        fact->name != nullptr ? fact->name : "nation step");
+            return true;
+        case turninfirst::Verdict::Yield:
+            return true;
+        case turninfirst::Verdict::GiveUp:
+            ShowInfoFmt("bots: {} turn-in first gave up after 20 min ({})", bot.name, fact->items[0]);
+            return false;
+        case turninfirst::Verdict::No:
+            return false;
+    }
+    return false;
+}
+
 auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool licenceOnly, const bool campLeaderHold) -> bool
 {
     if (bot.mission && bot.mission->subjob)
@@ -7527,6 +9375,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
     if (PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    // MISSION_TURNIN_FIRST: a held nation turn-in goes first; a grass farm or job trip already running is not this.
+    if (turninFirst(bot, PChar, withRealPlayer, tick, campLeaderHold))
     {
         return false;
     }
@@ -7690,8 +9543,13 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    // JOBQUEST_NOPATH_FIX: an unlock whose route needed a pass this bot lacks waits out its 6 h park. Off: never parked.
+    const bool nopathFix = !licenceOnly && jobquestNopathFixOn();
+    const auto parked    = [&](const uint8 id) -> bool {
+        return nopathFix && jobUnlockParked(bot, id, tick, nullptr) != timer::time_point{};
+    };
     const auto jobAllowed = [&](const uint8 id) -> bool {
-        if (id < 7 || id >= MAX_JOBTYPE || static_cast<xi::Job>(id) == xi::Job::MON || jobOpen(PChar, id))
+        if (id < 7 || id >= MAX_JOBTYPE || static_cast<xi::Job>(id) == xi::Job::MON || jobOpen(PChar, id) || parked(id))
         {
             return false;
         }
@@ -7709,11 +9567,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     // One beastmaster path: the card, when this bot is not already earning a different unlock.
     // A pool jobWant of beastmaster does not start it. The unlock itself is PLAYER_JOBS.
-    else if (poolBst && playerJobsOn() && !jobOpen(PChar, kBstJob) && (bot.jobWant == 0 || bot.jobWant == kBstJob))
+    else if (poolBst && playerJobsOn() && !jobOpen(PChar, kBstJob) && (bot.jobWant == 0 || bot.jobWant == kBstJob) && !parked(kBstJob))
     {
         job = kBstJob;
     }
-    else if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant) && !(pool && !cohort && bot.jobWant == kBstJob))
+    else if (bot.jobWant != 0 && !jobOpen(PChar, bot.jobWant) && !(pool && !cohort && bot.jobWant == kBstJob) && !parked(bot.jobWant))
     {
         // Expansion jobs stay selectable with the switch off, so rowsFor can log "no unlock quest yet".
         // Classic jobs need PLAYER_JOBS. A different jobWant is not pulled onto the BST card.
@@ -8056,6 +9914,11 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     bot.mission->job       = true;
     bot.mission->subjob    = false;
+    if (jobquestNopathFixOn())
+    {
+        // The unlock a no-path stop of this trip would park. The licence walk parks nothing.
+        jobNopathBook().bots[bot.charId].job = licenceOnly ? static_cast<uint8>(0) : job;
+    }
     bot.mission->lb        = false;
     bot.mission->af        = false;
     bot.mission->jobWin    = (step->flags & ju::kWin) != 0 ? step->arg : 0;
@@ -8162,6 +10025,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         bot.mission->actedAt    = {};
         bot.mission->jobUpdated = false;
         bot.mission->talkTries  = 0;
+        bot.mission->defaultRetalks = 0;
         bot.mission->hopLeg     = nullptr;
         if (which == 1)
         {
@@ -8194,6 +10058,7 @@ auto jobUnlock(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
             bot.mission->acted          = false;
             bot.mission->actedAt        = {};
             bot.mission->talkTries      = 0;
+            bot.mission->defaultRetalks = 0;
             bot.mission->looked         = false;
             bot.mission->talkWaitLogged = false;
         }
@@ -8791,14 +10656,14 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
             ShowInfoFmt("bots: {} subjob quest skips a linking pack: {}", bot.name, prettyName(mob->getName()));
             return 1;
         }
-        // S415 R52 (5, bug fix, SAFE_SOLO_PICKS): an unpartied runner does not take a Very Tough or worse farm mob (the
+        // S415 R52 (5, bug fix): an unpartied runner does not take a Very Tough or worse farm mob (the
         // tough-pick check exempts runners, and this pick had no con check). Vushili THF18 died 1010 times to a lv23-26
         // Ghoul here. The trip stops and waits 30 min; the bot levels or groups meanwhile.
         // SUBJOB_FARM_SAFE: Tough is the same refusal for an unpartied bot (the scripted keep no longer holds it).
         const auto con = static_cast<uint8>(charutils::CheckMob(PChar->GetMLevel(), mob));
         const bool aboveEven = subjob::yieldsAboveEven(subjobLevelFirstOn(), PChar->PParty == nullptr, static_cast<int>(PChar->GetMLevel()), static_cast<int>(subjobSoloLevel()), con);
         const bool farmSafeTough = skipPacks && !allowTough && roadPickRefused(con, static_cast<int>(mob->GetMLevel()), static_cast<int>(PChar->GetMLevel()));
-        if (aboveEven || farmSafeTough || questgroup::runnerFarmRefused(safeSoloPicksOn(), PChar->PParty != nullptr, con, runnerFarmEvenOnly(), allowTough))
+        if (aboveEven || farmSafeTough || questgroup::runnerFarmRefused(PChar->PParty != nullptr, con, allowTough))
         {
             if (aboveEven && holdSubjobAsk(bot, PChar, tick, item, static_cast<uint16>(spot->zone)))
             {
@@ -8809,7 +10674,7 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
                 return -1;
             }
             const char* why = "farm too hard solo";
-            if (questgroup::runnerFarmRefused(safeSoloPicksOn(), PChar->PParty != nullptr, con, runnerFarmEvenOnly(), allowTough))
+            if (questgroup::runnerFarmRefused(PChar->PParty != nullptr, con, allowTough))
             {
                 why = "even match only";
             }
@@ -8817,8 +10682,9 @@ auto huntSubjobItem(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const t
             {
                 why = "subjob farm";
             }
-            ShowInfoFmt("bots: {} subjob quest farm too hard solo: {} ({}, lv {})", bot.name, prettyName(mob->getName()), why, static_cast<int>(mob->GetMLevel()));
-            noteRescueStuck(bot, rescueStepKey(bot), "subjob quest farm too hard solo", false);
+            const auto row = rescueRowSuffix(bot, rescueStepKey(bot), "subjob quest farm too hard solo", mob->id, static_cast<uint8>(shard::FightKind::Farm));
+            ShowInfoFmt("bots: {} subjob quest farm too hard solo: {} ({}, lv {}{})", bot.name, prettyName(mob->getName()), why, static_cast<int>(mob->GetMLevel()),
+                        row);
             trip.mobId = 0;
             stopTrip(bot, tick, "farm too hard solo");
             bot.subjobNext = partyready::extendTo<timer::time_point>(bot.subjobNext, tick + std::chrono::minutes(30));
@@ -9641,7 +11507,8 @@ auto needPiece(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
         // is still going. End that walk. dropFocus would zero the farm item already being collected.
         if (bot.mission && !bot.mission->lb)
         {
-            endRoute(bot.charId);
+            // The shop or the farm owns the walk. Ending the nation slot is not a clash when it does not hold it.
+            endQuietWalk(bot.charId, arbiter::PlanKind::Mission);
             bot.mission.reset();
         }
         return { false, false };
@@ -9664,7 +11531,7 @@ auto needPiece(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer:
         bot.mission.reset();
         if (routeGoal(bot.charId) == routeBefore)
         {
-            endRoute(bot.charId);
+            endRoute(bot.charId, arbiter::PlanKind::Mission);
         }
     }
     return { false, false };
@@ -11094,6 +12961,10 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     {
         return;
     }
+    if (bot.mission && bot.questAttempt != 0)
+    {
+        noteQuestGroupEnd(bot, questgroup::GroupEnd::Lost, "died");
+    }
     // 0 nation, 1 subjob, 2 job, 3 limit break, 4 Gobbiebag, 5 hourglass, 6 artifact quest (Grok AF1: backs off afNext)
     uint8  kind = 0;
     uint16 step = 0;
@@ -11117,10 +12988,9 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     if (n >= questgroup::kDeathLimit)
     {
         static constexpr const char* kWords[] = { "mission", "subjob quest", "job quest", "limit break", "Gobbiebag", "hourglass", "artifact quest" };
-        const bool                    levelGate = errandDeathLevelGateOn();
         const bool                    inParty   = PChar->PParty != nullptr;
-        const bool                    levelWait = levelGate && !inParty;
-        timer::time_point             until     = tick + std::chrono::milliseconds(questgroup::errandBackoffMs(levelGate, inParty));
+        const bool                    levelWait = !inParty;
+        timer::time_point             until     = tick + std::chrono::milliseconds(questgroup::errandBackoffMs(inParty));
         if (levelWait)
         {
             if (questgroup::gateReplaces(bot.errandGateKind, bot.errandGateLevel != 0, kind))
@@ -11151,7 +13021,7 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
         }
         else
         {
-            if (bot.errandGateLevel != 0 && (bot.errandGateKind == kind || !levelGate))
+            if (bot.errandGateLevel != 0 && bot.errandGateKind == kind)
             {
                 clearErrandGate(bot);
             }
@@ -11270,6 +13140,8 @@ void noteErrandDeath(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
     }
     if (PChar->PParty == nullptr)
     {
+        // soloDeathHardEnd: whoever holds the walk. Bag and hourglass do not go through dropBagErrand
+        // on this path, so an owner-aware mission end left the walk and its fallback through the homepoint.
         endRoute(bot.charId);
     }
 }
@@ -11399,10 +13271,9 @@ void holdErrandForZone(Bot& bot, CCharEntity* PChar, const timer::time_point tic
         kind = 5;
     }
 
-    const bool levelGate = errandDeathLevelGateOn();
     const bool inParty   = PChar->PParty != nullptr;
-    const bool levelWait = levelGate && !inParty;
-    auto       until     = tick + std::chrono::milliseconds(questgroup::errandBackoffMs(levelGate, inParty));
+    const bool levelWait = !inParty;
+    auto       until     = tick + std::chrono::milliseconds(questgroup::errandBackoffMs(inParty));
     const auto zoneText  = prettyName(PChar->loc.zone->getName());
     if (levelWait)
     {
@@ -11433,7 +13304,7 @@ void holdErrandForZone(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     }
     else
     {
-        if (bot.errandGateLevel != 0 && (bot.errandGateKind == kind || !levelGate))
+        if (bot.errandGateLevel != 0 && bot.errandGateKind == kind)
         {
             clearErrandGate(bot);
         }
@@ -11535,8 +13406,8 @@ void holdErrandForZone(Bot& bot, CCharEntity* PChar, const timer::time_point tic
     dropTrip(bot);
 }
 
-// ERRAND_DEATH_LEVEL_GATE. While the hold stands, the errand clock stays at the 24 h wall (a later short backoff must
-// not restart the step). A level gained, a party, the wall, or the switch turned off clears that clock once.
+// While the hold stands, the errand clock stays at the 24 h wall (a later short backoff must
+// not restart the step). A level gained, a party, or the wall clears that clock once.
 void tendErrandLevelGate(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
 {
     if (bot.errandGateLevel == 0 || PChar == nullptr)
@@ -11556,19 +13427,14 @@ void tendErrandLevelGate(Bot& bot, CCharEntity* PChar, const timer::time_point t
     }
     const bool waitLevel = questgroup::deathGateWaitLevel(bot.errandGateKind, level, reachable);
     const bool party     = PChar->PParty != nullptr;
-    const bool gateOn    = errandDeathLevelGateOn();
     const auto armedMs   = partyLocalMs(bot.errandGateArmed);
     const auto nowMs     = partyLocalMs(tick);
-    const bool holds     = gateOn && questgroup::deathLevelHolds(static_cast<int>(bot.errandGateLevel), level, party, waitLevel, armedMs, nowMs);
+    const bool holds     = questgroup::deathLevelHolds(static_cast<int>(bot.errandGateLevel), level, party, waitLevel, armedMs, nowMs);
     if (!holds)
     {
-        const bool wall = gateOn && !party && armedMs > 0 && nowMs >= armedMs + questgroup::kLevelGateMaxMs;
+        const bool wall = !party && armedMs > 0 && nowMs >= armedMs + questgroup::kLevelGateMaxMs;
         clearErrandGate(bot);
-        if (!gateOn)
-        {
-            ShowInfoFmt("bots: {} quest death guard lifts: level gate off", bot.name);
-        }
-        else if (party)
+        if (party)
         {
             ShowInfoFmt("bots: {} quest death guard lifts: in a party", bot.name);
         }
@@ -11665,6 +13531,16 @@ void clearGrassAsk(const uint32 id)
     eraseGrassAsk(id);
     // The hour a failed farm set on the licence walk is per session too: a relog starts it fresh.
     licencePace(id).hold = {};
+}
+
+// JOBQUEST_NOPATH_FIX: a stopped licence walk waits here, not on jobNext. Never shortens a longer hold.
+void holdLicence(const uint32 id, const timer::time_point until)
+{
+    auto& pace = licencePace(id);
+    if (pace.hold < until)
+    {
+        pace.hold = until;
+    }
 }
 
 auto licenceStalled(const uint32 id, CCharEntity* PChar, const position_t& standAt, const timer::time_point tick) -> bool
@@ -11772,6 +13648,11 @@ auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
     {
         return false;
     }
+    // MISSION_TURNIN_FIRST: a held nation turn-in goes first; a licence trip or grass farm already running is not this.
+    if (turninFirst(bot, PChar, withRealPlayer, tick, campLeaderHold))
+    {
+        return false;
+    }
     // The feed days are a wait in Upper Jeuno. A pool bot in a pool party does not stand there while the party
     // waits for it at the meet; the quest status and timer are on the character, so it carries on after the party.
     if (poolErrandBot(bot) && !endgameBot(bot) && PChar->PParty != nullptr && PChar->PParty->members.size() > 1 &&
@@ -11816,7 +13697,7 @@ auto onChocoboLicence(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const
                 licenceGiveUp(bot, PChar->id, tick);
                 return false;
             }
-            moveToward(PChar, goal.point, 4.0f, tick);
+            moveToward(PChar, goal.point, goal.stop, tick);
             return true;
         }
         licencePace(PChar->id).progressOn = false;
@@ -11892,6 +13773,27 @@ void subjobOnLogout(Bot& bot)
 {
     closeSubjobAsk(bot);
     subhelpForget(bot.charId);
+    // JOBQUEST_NOPATH_FIX: the no-path ladder starts again next session. The 6 h park stays.
+    jobnopath::forget(jobNopathBook(), bot.charId);
+}
+
+auto jobUnlockParked(const Bot& bot, const uint8 job, const timer::time_point tick, std::string* what) -> timer::time_point
+{
+    if (!jobquestNopathFixOn())
+    {
+        return {};
+    }
+    const auto nowMs = jobNopathMs(tick);
+    const auto until = jobnopath::parkedUntilMs(jobNopathBook(), bot.charId, job, nowMs);
+    if (until == 0)
+    {
+        return {};
+    }
+    if (what != nullptr)
+    {
+        *what = jobNopathBook().bots[bot.charId].parkWhat;
+    }
+    return tick + std::chrono::milliseconds(until - nowMs);
 }
 
 // Once per character, when the party is on a Beadeaux step and this character's own next step is one too.
@@ -12364,13 +14266,413 @@ void logPartyCampDrop(const Bot& bot, const char* kind)
     ShowInfoFmt("bots: {} drops its {} trip: party camp (resumes once the party ends)", bot.name, kind);
 }
 
+auto finishTrustCutscene(Bot& bot, PacketSystem& packets, CCharEntity* PChar) -> bool
+{
+    if (!questTrustsOn() || bot.trustQuest == 0 || PChar == nullptr || PChar->currentEvent == nullptr)
+    {
+        return false;
+    }
+    const auto* step = trustStepFor(nationId(PChar));
+    if (step == nullptr)
+    {
+        return false;
+    }
+    const auto  eventId  = static_cast<uint16>(PChar->currentEvent->eventId);
+    const auto* target   = PChar->currentEvent->targetEntity;
+    const auto  targetId = target != nullptr ? target->id : 0;
+    const auto  scene    = trustwalk::trustScene(targetId, step->regNpc, step->teaNpc, eventId, step->regEvent, step->regEvent2);
+    if (scene == trustwalk::Scene::Register)
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Register), "registrar cutscene option 2");
+        endCutscene(bot, packets, PChar, trustwalk::registerOption(eventId, step->regEvent, step->regEvent2));
+        return true;
+    }
+    if (scene == trustwalk::Scene::Teacher)
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Teacher), "teacher cutscene option 0");
+        endCutscene(bot, packets, PChar, 0);
+        return true;
+    }
+    return false;
+}
+
+auto onTrustWalk(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick, const bool realPlayer,
+                 const partyready::LeaderHoldView& hold) -> bool
+{
+    if (!questTrustsOn() || bot.trustQuest == 0 || PChar == nullptr)
+    {
+        return false;
+    }
+    const bool leaderNow = PChar->PParty != nullptr && PChar->PParty->GetLeader() == PChar;
+    const bool partyGap  = PChar->PParty == nullptr && hold.stuck && hold.hold;
+    const auto heldNow   = [&]() -> bool
+    {
+        if (leaderNow)
+        {
+            return hold.hold;
+        }
+        return partyGap || hold.memberHeld || (hold.stuck && hold.hold);
+    }();
+    const bool quiet      = !PChar->isInEvent() && PChar->status != xi::Status::Disappear && !PChar->requestedZoneChange;
+    const bool recruitRow = recruitByLeader(bot.charId) != nullptr;
+    const bool hasParty   = PChar->PParty != nullptr;
+    const bool recruiting = quiet && (trustwalk::recruitLeaderWaits(recruitRow, hasParty) || (leaderNow && recruitFor(PChar) != nullptr));
+    const bool cohort     = quiet && cohortMeetFirst(bot, PChar);
+    const bool resting    = bot.bcnmRestUntil != timer::time_point{} && tick < bot.bcnmRestUntil;
+
+    trustwalk::WalkGates gates;
+    gates.partyCamp  = partyCampBlocksTrip(bot, PChar, realPlayer, partytrip::Kind::Mission, tick);
+    gates.campHold   = heldNow;
+    gates.recruiting = recruiting;
+    gates.cohort     = cohort;
+    gates.missionsOn = missionsOn();
+    gates.eventArea  = eventArea(PChar->getZone());
+    gates.bcnmRest   = resting;
+    gates.presence   = !bot.mission && PChar->PParty == nullptr && presencePinned(bot, tick) != 0;
+    gates.hourglass  = bot.hourglass.has_value();
+
+    const auto why = trustwalk::trustWalkWait(gates);
+    if (trustwalk::waitHolds(why, !planArbiterB() && trustwalk::fightYieldsWalk(underAttack(PChar), fighting(PChar))))
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::waitRc(why)), trustwalk::waitLine(why));
+        return false;
+    }
+    if (trustwalk::logsWalkCalled(static_cast<trustwalk::Rc>(bot.trustRc)))
+    {
+        noteTrustrc(bot, static_cast<uint8>(trustwalk::Rc::Called), "walk called from think");
+    }
+    return walkTrustQuest(bot, packets, PChar, tick);
+}
+
+namespace
+{
+
+// TRUST_UNLOCK monthly ciphers. The month last granted, as yyyymm, survives restarts in this char var.
+constexpr auto kCipherMonthVar = "[bots]cipherMonth";
+
+auto serverMonth() -> std::int32_t
+{
+    const std::time_t now = std::time(nullptr);
+    std::tm           local{};
+    if (localtime_r(&now, &local) == nullptr)
+    {
+        return 0;
+    }
+    return trustwalk::monthKey(local.tm_year + 1900, local.tm_mon + 1);
+}
+
+auto cipherSpellOf(const uint16 itemId) -> uint16
+{
+    const auto* row = xi::items::lookup(itemId);
+    return row != nullptr ? trustwalk::cipherSpell(row->getSubID()) : uint16{ 0 };
+}
+
+auto cipherName(const uint16 itemId) -> std::string
+{
+    if (const auto* row = xi::items::lookup(itemId); row != nullptr)
+    {
+        return prettyName(row->getName());
+    }
+    return fmt::format("item {}", itemId);
+}
+
+// A permit is what xi.trust.hasPermit asks for. A bot that learned its starter spell another way (an UNBLOCK_GRANTS grant)
+// has the spell but not the quest: the quest is completed as its last cutscene would, so the trade can work.
+void settlePermit(Bot& bot, CCharEntity* PChar)
+{
+    if (hasTrustPermit(PChar))
+    {
+        return;
+    }
+    const auto* step = trustStepFor(nationId(PChar));
+    if (step == nullptr ||
+        !trustwalk::permitQuestDue(false, charutils::hasSpell(PChar, step->spell) != 0,
+                                   charutils::getQuestStatus(PChar, step->log, static_cast<uint8>(step->quest)), bot.trustQuest != 0))
+    {
+        return;
+    }
+    completeTrustQuest(PChar, *step);
+    const char* who = trustpick::nameOf(step->spell);
+    ShowInfoFmt("bots: {} trust permit (quest completed: {} already known)", bot.name, who != nullptr ? who : "trust");
+}
+
+// Once per calendar month per bot: this month's ciphers whose trust it does not know and that it does not hold.
+// The month is stamped only when every cipher was settled; a full inventory leaves it for the next look.
+void settleCipherMonth(Bot& bot, CCharEntity* PChar)
+{
+    const auto nowMonth = serverMonth();
+    if (nowMonth == 0 || bot.cipherMonthSeen == nowMonth)
+    {
+        return;
+    }
+    settlePermit(bot, PChar);
+    if (!hasTrustPermit(PChar))
+    {
+        return;
+    }
+    if (!trustwalk::cipherMonthDue(PChar->getCharVar(kCipherMonthVar), nowMonth))
+    {
+        bot.cipherMonthSeen = nowMonth;
+        return;
+    }
+    auto* bag      = PChar->getStorage(xi::Container::Inventory);
+    bool  complete = true;
+    for (const auto id : trustwalk::kLoginCiphers)
+    {
+        if (trustwalk::cipherSkipped(id))
+        {
+            continue;
+        }
+        const auto spell = cipherSpellOf(id);
+        if (spell == 0 || charutils::hasSpell(PChar, spell) != 0 || charutils::HasItem(PChar, id))
+        {
+            continue;
+        }
+        if (bag == nullptr || bag->GetFreeSlotsCount() == 0)
+        {
+            complete = false;
+            break;
+        }
+        auto claim = ItemClaimTransaction::start(PChar);
+        if (claim == nullptr || !claim->give(xi::Container::Inventory, id, 1, Silence::Yes).has_value() || !claim->commit())
+        {
+            complete = false;
+            break;
+        }
+        ShowInfoFmt("bots: {} login points: cipher {} (month {}-{:02}, review later)", bot.name, cipherName(id), nowMonth / 100, nowMonth % 100);
+    }
+    if (complete)
+    {
+        PChar->setCharVar(kCipherMonthVar, nowMonth);
+        bot.cipherMonthSeen = nowMonth;
+    }
+}
+
+// A held cipher, in the inventory, whose trust is not known and that is not dropped for 24 h.
+void pickCipher(Bot& bot, CCharEntity* PChar, const timer::time_point tick)
+{
+    auto* bag = PChar->getStorage(xi::Container::Inventory);
+    if (bag == nullptr || !hasTrustPermit(PChar))
+    {
+        return;
+    }
+    for (const auto id : trustwalk::kLoginCiphers)
+    {
+        if (trustwalk::cipherSkipped(id) || bag->SearchItem(id) == ERROR_SLOTID)
+        {
+            continue;
+        }
+        if (const auto dropped = bot.cipherDropUntil.find(id); dropped != bot.cipherDropUntil.end() && tick < dropped->second)
+        {
+            continue;
+        }
+        const auto spell = cipherSpellOf(id);
+        if (spell == 0 || charutils::hasSpell(PChar, spell) != 0)
+        {
+            continue;
+        }
+        bot.cipherItem    = id;
+        bot.cipherSpellId = spell;
+        bot.cipherFails   = 0;
+        bot.cipherSince   = tick;
+        bot.cipherWait    = {};
+        bot.cipherSent    = {};
+        return;
+    }
+}
+
+void clearCipher(Bot& bot)
+{
+    // A live "cipher" route nothing owns any more ends here, as endPartyWalk ends a party walk. Another walker's route is left.
+    if (bot.cipherItem != 0 && routeNamed(bot.charId, "cipher"))
+    {
+        endRoute(bot.charId);
+    }
+    bot.cipherItem    = 0;
+    bot.cipherSpellId = 0;
+    bot.cipherFails   = 0;
+    bot.cipherSince   = {};
+    bot.cipherWait    = {};
+    bot.cipherSent    = {};
+}
+
+void dropCipher(Bot& bot, const timer::time_point tick, const char* why)
+{
+    ShowInfoFmt("bots: {} cipher {} trade dropped for 24 h ({})", bot.name, cipherName(bot.cipherItem), why);
+    bot.cipherDropUntil[bot.cipherItem] = tick + std::chrono::seconds(trustwalk::kCipherDropSec);
+    clearCipher(bot);
+}
+
+// Real players first: one standing by the npc, in a cutscene with it, or targeting it.
+// One zone pass. Near uses realPlayerNear's filter (alive, status Normal, within kPlayerGap).
+auto realPlayerOnNpc(CCharEntity* PChar, const CBaseEntity* npc) -> bool
+{
+    bool busy = false;
+    PChar->loc.zone->ForEachChar([&](CCharEntity* other) {
+        if (busy || other == nullptr || other->id == PChar->id || isPoolChar(other->id))
+        {
+            return;
+        }
+        const bool inScene = other->currentEvent != nullptr && other->currentEvent->targetEntity != nullptr && other->currentEvent->targetEntity->id == npc->id;
+        const bool near    = !other->isDead() && other->status == xi::Status::Normal && distance(other->loc.p, npc->loc.p) <= kPlayerGap;
+        if (inScene || near || other->m_TargID == npc->targid)
+        {
+            busy = true;
+        }
+    });
+    return busy;
+}
+
+} // namespace
+
+auto onCipherTrade(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const timer::time_point tick) -> bool
+{
+    if (!trustUnlockOn() || PChar == nullptr || PChar->loc.zone == nullptr)
+    {
+        return false;
+    }
+    if (bot.cipherItem == 0)
+    {
+        // The month, the permit and the held ciphers are looked at every 5 minutes, never per tick.
+        if (bot.cipherCheckAt != timer::time_point{} && tick < bot.cipherCheckAt)
+        {
+            return false;
+        }
+        bot.cipherCheckAt = tick + std::chrono::minutes(5);
+        if (PChar->isInEvent() || charZoning(PChar))
+        {
+            return false;
+        }
+        settleCipherMonth(bot, PChar);
+        pickCipher(bot, PChar, tick);
+        if (bot.cipherItem == 0)
+        {
+            return false;
+        }
+    }
+    if (charutils::hasSpell(PChar, bot.cipherSpellId) != 0)
+    {
+        if (bot.cipherSent != timer::time_point{})
+        {
+            const char* who = trustpick::nameOf(bot.cipherSpellId);
+            ShowInfoFmt("bots: {} traded cipher {} -> learned {}", bot.name, cipherName(bot.cipherItem),
+                        who != nullptr ? who : fmt::format("spell {}", bot.cipherSpellId));
+        }
+        clearCipher(bot);
+        return false;
+    }
+    const auto  zone = static_cast<uint16>(PChar->getZone());
+    const auto* reg  = trustStepFor(trustwalk::cipherCity(zone));
+    // fix67: a citizen town walk, a party meet trip or a presence fill also own the bot. 41.5.65: Hanaho and Titinamu
+    // (town walks) and Mamanoto (meet trip to Selbina) counted as idle, never walked to the NPC, and dropped at 20 min.
+    const bool  errand = bot.mission.has_value() || cohortErrand(bot) || bot.shop.has_value() || citizenTripActive(bot.charId) ||
+                        bot.partyMeet.has_value() || bot.presenceZone != 0;
+    const bool  activity = bot.activity != Activity::None || bot.gather.has_value() || bot.fishing.has_value() || bot.crafting.has_value();
+    // Not idle, or not in a registrar's city: this attempt ends. The next look (5 min) may start another.
+    if (reg == nullptr || !trustwalk::cipherIdle(PChar->PParty != nullptr, errand, activity, bot.trustQuest != 0))
+    {
+        clearCipher(bot);
+        return false;
+    }
+    if (PChar->isInEvent() || charZoning(PChar))
+    {
+        return false;
+    }
+    if (fighting(PChar) || underAttack(PChar))
+    {
+        return false;
+    }
+    const auto sinceMin = static_cast<int>(std::chrono::duration_cast<std::chrono::minutes>(tick - bot.cipherSince).count());
+    if (trustwalk::cipherTrade(bot.cipherFails, false, sinceMin) == trustwalk::CipherStep::Drop)
+    {
+        // fix70: say where it stood, so a stall at the NPC shows in the log.
+        const auto* npc = reg != nullptr ? zoneutils::GetEntity(reg->regNpc, TYPE_NPC) : nullptr;
+        const float away = npc != nullptr && npc->loc.zone != nullptr && npc->getZone() == PChar->getZone() ? distance(PChar->loc.p, npc->loc.p) : -1.0f;
+        const auto  why  = fmt::format("{} ({:.1f} from the npc, zone {})", bot.cipherFails >= trustwalk::kCipherFailLimit ? "3 failed trades" : "no trade in 20 min",
+                                       away, static_cast<uint16>(PChar->getZone()));
+        dropCipher(bot, tick, why.c_str());
+        return false;
+    }
+    if (bot.cipherWait != timer::time_point{} && tick < bot.cipherWait)
+    {
+        return true;
+    }
+    // A trade went out 10 s ago and the spell is still unknown: that trade failed.
+    if (bot.cipherSent != timer::time_point{})
+    {
+        bot.cipherSent  = {};
+        bot.cipherFails = static_cast<uint8>(bot.cipherFails + 1);
+        ShowInfoFmt("bots: {} cipher {} trade failed {}", bot.name, cipherName(bot.cipherItem), bot.cipherFails);
+        return true;
+    }
+    const auto goal = spotAt(reg->regX, reg->regY, reg->regZ);
+    if (zone != reg->regZone)
+    {
+        const auto move = routeToZone(PChar, static_cast<xi::ZoneId>(reg->regZone), tick, "cipher", &bot, &packets, goal);
+        if (move == RouteMove::Failed)
+        {
+            bot.cipherFails = static_cast<uint8>(bot.cipherFails + 1);
+            bot.cipherWait  = tick + std::chrono::seconds(30);
+        }
+        return true;
+    }
+    auto* entity = dynamic_cast<CNpcEntity*>(zoneutils::GetEntity(reg->regNpc, TYPE_NPC));
+    if (entity == nullptr || entity->loc.zone == nullptr || entity->getZone() != PChar->getZone() || entity->PAI == nullptr || !entity->PAI->IsSpawned())
+    {
+        dropCipher(bot, tick, "npc missing");
+        return false;
+    }
+    // fix70: stand where the trust walk stands (the registrar spot, within 6), not 4 yalms from the NPC itself. 41.5.68:
+    // Steg, Desiree (Port Bastok) and Tomoho (Southern San d'Oria) stood silent for the whole 20 min and dropped: the
+    // NPCs stand behind counters, so walkTo(npc, 4) never arrived.
+    if (distance(PChar->loc.p, goal) > 6.0f && distance(PChar->loc.p, entity->loc.p) > 5.5f)
+    {
+        walkTo(PChar, goal, 6.0f, tick, "cipher", &bot, &packets);
+        return true;
+    }
+    // fix71: the server refuses a trade past 6.0 from the NPC (0x036_item_transfer.cpp:70). 41.5.70: Steg stood at the
+    // registrar spot 6.5 from Clarion Star and never traded. Step on to 5.5 from the NPC itself.
+    if (distance(PChar->loc.p, entity->loc.p) > 5.5f)
+    {
+        // NPC_REACH_FIX: 5.5 was measured from the ring slot, up to 2.5 beside her, so the bot stopped as far out as 7.4.
+        walkTo(PChar, entity->loc.p, npcReachFixOn() ? npcreach::kCipherWalk : 5.5f, tick, "cipher", &bot, &packets);
+        return true;
+    }
+    if (realPlayerOnNpc(PChar, entity))
+    {
+        return true;
+    }
+    ms::Fact fact{};
+    fact.items[0]  = bot.cipherItem;
+    fact.counts[0] = 1;
+    fact.nItems    = 1;
+    bot.cipherWait = tick + std::chrono::seconds(10);
+    if (!sendTrade(bot, packets, PChar, entity->id, entity->targid, fact))
+    {
+        bot.cipherFails = static_cast<uint8>(bot.cipherFails + 1);
+        return true;
+    }
+    bot.cipherSent = tick;
+    return true;
+}
+
 auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool withRealPlayer, const timer::time_point tick, const bool nationRuns,
                const partyready::LeaderHoldView& hold) -> bool
 {
+    questFightCensusTick(tick); // QUEST_FIGHT_FIX: one line an hour; off: nothing
     // The grass farm owns the bot until it ends. A nation step would call dropSide and leave the 534 want set.
     if (bot.woundsFarm)
     {
         return false;
+    }
+    // Ahead of the camp hold. A hold that returns used to leave the trusts out for the whole camp.
+    if (bot.trustRelease && PChar != nullptr)
+    {
+        releaseQuestTrusts(bot, packets, PChar);
+        if (PChar->PTrusts.empty())
+        {
+            bot.trustRelease = false;
+        }
     }
     // PARTY_HOLDS_TRIPS. Typed trips are dropped by their own runners. This is the nation walk.
     if (PChar != nullptr && partyCampBlocksTrip(bot, PChar, withRealPlayer, partytrip::Kind::Mission, tick))
@@ -12561,6 +14863,12 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         return false;
     }
 
+    // After the camp hold, the cohort walk and partyAllows. A party with another bot is not left.
+    if (walkTrustQuest(bot, packets, PChar, tick))
+    {
+        return true;
+    }
+
     const auto nation = nationId(PChar);
     if (nation > 2)
     {
@@ -12578,7 +14886,7 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
     }
     // S415 R52 (3) QUEST_GROUPS: a gated step waits for the level or a group (and looks for one) instead of retrying solo.
     // Quest groups start only here, after the guards above. A camp party is not turned into one.
-    if (!bot.mission && bot.gateNeed != 0 && questGroupTick(bot, PChar, tick))
+    if (!bot.mission && bot.gateNeed != 0 && questGroupTick(bot, packets, PChar, tick))
     {
         return false;
     }
@@ -12676,6 +14984,22 @@ auto onMission(Bot& bot, PacketSystem& packets, CCharEntity* PChar, const bool w
         }
     }
 
+    // QUEST_FIGHT_FIX: a fight parked for this bot (3 give-ups with no change) waits for the level or a party.
+    if (!bot.mission && questFightFixOn())
+    {
+        const auto park = questfight::parkCheck(questFightBook(), bot.charId, stepPeer->fact->nation, stepPeer->fact->mission,
+                                                static_cast<int>(PChar->GetMLevel()), otherPcs(PChar) > 0);
+        if (park == questfight::Park::Holds)
+        {
+            bot.missionNext = tick + checkGap();
+            return false;
+        }
+        if (park == questfight::Park::Unpark)
+        {
+            ShowInfoFmt("bots: {} unparks {} {} (lv {}{})", bot.name, nationWord(stepPeer->fact->nation), stepPeer->fact->mission, static_cast<int>(PChar->GetMLevel()),
+                        otherPcs(PChar) > 0 ? ", in a party" : "");
+        }
+    }
     if (!bot.mission)
     {
         MissionTrip trip;
@@ -13298,5 +15622,15 @@ auto gilOf(const CCharEntity* PChar) -> uint32
 }
 
 } // namespace errand
+
+
+// QUEST_FIGHT_FIX: logout drops the bot's park row. SAND1_FARM_FIX: and its farm park row. MISSION_TURNIN_FIRST:
+// and its turn-in-first row.
+void forgetQuestFight(const uint32 charId)
+{
+    questfight::forget(questFightBook(), charId);
+    farmunplaced::forget(farmParkBook(), charId);
+    turninfirst::forget(turninFirstBook(), charId);
+}
 
 } // namespace bots

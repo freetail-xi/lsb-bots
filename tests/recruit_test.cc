@@ -32,10 +32,9 @@ void check(const bool ok, const char* name)
 
 auto main() -> int
 {
-    check(bots::recruitToMeet(true, false, false), "walking to the meet is heading there");
-    check(!bots::recruitToMeet(false, true, false), "waiting at the meet needs MEET_FIX");
-    check(bots::recruitToMeet(false, true, true), "MEET_FIX: waiting at the meet counts");
-    check(!bots::recruitToMeet(false, false, true), "an idle bot elsewhere is not heading to the meet");
+    check(bots::recruitToMeet(true, false), "walking to the meet is heading there");
+    check(bots::recruitToMeet(false, true), "waiting at the meet counts");
+    check(!bots::recruitToMeet(false, false), "an idle bot elsewhere is not heading to the meet");
 
     // pickRole's tie-break (bot_module.cpp better()): rank, then the meet, then level.
     check(bots::recruitBetter(5, 3, false, true, false, true, 10, 40), "higher tank or healer rank wins before the meet");

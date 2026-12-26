@@ -24,7 +24,7 @@ struct Spot
     uint32_t   id{};
     uint16_t   zone{};
     uint16_t   row{}; // index into kCamps
-    uint8_t    index{}; // 0-3 within that row, in the order they were built
+    uint8_t    index{}; // 0-3: built spots of that row, in build order; 8-9: CAMP_ANCHORS anchor slots (bot_camp_anchor.h)
     position_t center{};
     float      radius{ 25.0f }; // yalms, clamped 25-80
     uint16_t   targets{};       // target spawns inside the radius

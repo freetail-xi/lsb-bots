@@ -1,6 +1,6 @@
 #pragma once
 
-// S415 R37 (PULL_CLOCK_V2, default off; needs PARTY_LOCAL_FIRST). One camp-stay clock in place of the stall escapes
+// S415 R37 (needs PARTY_LOCAL_FIRST). One camp-stay clock in place of the stall escapes
 // (R20-R22 step-up / lift, R24 link lift, R26 composition escape, R32-R35c dry clock and give-up, R36c cap-stuck
 // give-up). No server types: tests/pull_clock_test.cc compiles this header alone.
 //
@@ -147,7 +147,7 @@ inline auto holdReason(const std::string_view key, const std::string_view barred
     return !barredKey.empty() && key.starts_with("ready:mp:") ? Reason::OnlyUnsafe : reasonOfWait(key);
 }
 
-// S415 R37c: the first look with the switch on (a live settings reload mid-stay) starts a new stay, so no escape the old
+// S415 R37c: the first look with party-local on (a live settings reload mid-stay) starts a new stay, so no escape the old
 // stalls earned is left behind. seen: Pull::clockOn. True when the caller must reset the stay.
 inline auto switchOnStep(bool& seen, const bool v2) -> bool
 {
@@ -210,7 +210,7 @@ inline auto dueNow(const Clock& c, const bool pullOut) -> Due
 // 1 since R42): it is Mid, and the link rule stays ON for it (R38b: linkFree's realHealer is false). A family mark
 // active for the party in the zone (or a death: fewer than 6 here)
 // drops it to the Mid window (Tough) until the mark ends; then the Full window is back. Every other party keeps its tier's
-// window and its caps (no stall releases anything with the switch on). There is no widening step.
+// window and its caps (no stall releases anything with party-local on). There is no widening step.
 
 inline auto fullFor(const int present, const std::optional<int> compOver, const bool exempt) -> bool
 {
@@ -234,7 +234,7 @@ inline auto linkFree(const int present, const bool realHealer, const bool family
     return present >= preywin::kFullParty && realHealer && !familyMark;
 }
 
-// The tier the pull window is sized by with the switch on: a marked Full party pulls as Mid.
+// The tier the pull window is sized by with party-local on: a marked Full party pulls as Mid.
 inline auto tierWith(const int present, const std::optional<int> compOver, const bool familyMark) -> preywin::Tier
 {
     const auto tier = preywin::tierOf(present, compOver);

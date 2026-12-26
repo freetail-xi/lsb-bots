@@ -115,7 +115,7 @@ void remember(const Bot& bot)
 
 void release(Bot& bot)
 {
-    endRoute(bot.charId);
+    endRoute(bot.charId, arbiter::PlanKind::Hourglass);
     gErrand.erase(bot.charId);
     gVial.erase(bot.charId);
     bot.hourglass.reset();

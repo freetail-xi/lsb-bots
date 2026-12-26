@@ -1,11 +1,10 @@
 #pragma once
 
-// ARRIVED_CAMP_CAP (default false). A party that has reached its camp zone with members still on the road.
-// partyReady (every member within 15 yalms) never opens a Pull in that state, so the party sits with no camp.
-// On: a healer and min(3, size) members at the spot is enough to camp and pull with who is there (the same
+// A party that has reached its camp zone with members still on the road (always on since 41.5.57).
+// partyReady (every member within 15 yalms) never opens a Pull in that state.
+// A healer and min(3, size) members at the spot is enough to camp and pull with who is there (the same
 // healer bar as pull-without-far; four at camp, or min(3, size) only when the healer is one of them). An
-// established camp, an ordered camp, a mission pull and a real player's party stay on today's path. Off:
-// each function leaves today's path alone.
+// established camp, an ordered camp, a mission pull and a real player's party stay on the old wait.
 // No server types: tests/arrived_camp_test.cc compiles this header alone.
 
 #include <algorithm>
@@ -51,17 +50,17 @@ inline auto presentBar(const int partySize, const int atSpot, const bool healerA
 
 // Post-arrival, no established pull: at camp after a head-out, not a farm, not ordered, not a mission,
 // not a real player's party. campSet is the recruit row's camp average (an alliance refill is 0).
-inline auto postArrival(const bool on, const bool atCamp, const bool farm, const bool campSet, const bool ordered, const bool mission,
+inline auto postArrival(const bool atCamp, const bool farm, const bool campSet, const bool ordered, const bool mission,
                         const bool realPlayerParty) -> bool
 {
-    return on && atCamp && !farm && campSet && !ordered && !mission && !realPlayerParty;
+    return atCamp && !farm && campSet && !ordered && !mission && !realPlayerParty;
 }
 
-// On and arrived, and the healer bar: open a Pull. Off, still on the road, or a real player's party: no.
-inline auto pullWithPresent(const bool on, const bool arrived, const bool realPlayerParty, const int partySize, const int atSpot,
+// Arrived, and the healer bar: open a Pull. Still on the road, or a real player's party: no.
+inline auto pullWithPresent(const bool arrived, const bool realPlayerParty, const int partySize, const int atSpot,
                             const bool healerAtCamp) -> bool
 {
-    if (!postArrival(on, arrived, false, true, false, false, realPlayerParty))
+    if (!postArrival(arrived, false, true, false, false, realPlayerParty))
     {
         return false;
     }
@@ -70,61 +69,53 @@ inline auto pullWithPresent(const bool on, const bool arrived, const bool realPl
 
 // The pull-without-far skip, only while this pull was opened for that arrival. A real player's party waits.
 // An established camp (arrivedState false) keeps today's hold, including when its healer is on the way back.
-inline auto skipFarHold(const bool on, const bool arrivedState, const bool realPlayerParty, const bool otherZone, const int partySize,
-                        const int atSpot, const bool healerAtCamp) -> bool
+inline auto skipFarHold(const bool arrivedState, const bool realPlayerParty, const bool otherZone, const int partySize, const int atSpot,
+                        const bool healerAtCamp) -> bool
 {
-    if (!on || !arrivedState || realPlayerParty || !otherZone)
+    if (!arrivedState || realPlayerParty || !otherZone)
     {
         return false;
     }
     return presentBar(partySize, atSpot, healerAtCamp);
 }
 
-// Off, or not yet arrived: do not refuse (today's invite rules). On and arrived: same zone always.
+// Not yet arrived: do not refuse (the old invite rules). Arrived: same zone always.
 // On foot (MOVE_PARTY): a walk the hop cap accepts. Warping (MOVE_PARTY off): a far invite is not refused here.
-inline auto inviteOk(const bool on, const bool arrived, const bool sameZone, const bool onFoot, const bool walkFitsHop) -> bool
+inline auto inviteOk(const bool arrived, const bool sameZone, const bool onFoot, const bool walkFitsHop) -> bool
 {
-    if (!on || !arrived || sameZone || !onFoot)
+    if (!arrived || sameZone || !onFoot)
     {
         return true;
     }
     return walkFitsHop;
 }
 
-// On, arrived, still no Pull, calm, waited at least 20 minutes. Fighting, resting and raising are not calm. Off: never.
-inline auto noPullDropDue(const bool on, const bool arrived, const bool hasPull, const std::int64_t waitedMs, const bool calm) -> bool
+// Arrived, still no Pull, calm, waited at least 20 minutes. Fighting, resting and raising are not calm.
+inline auto noPullDropDue(const bool arrived, const bool hasPull, const std::int64_t waitedMs, const bool calm) -> bool
 {
-    if (!on || !arrived || hasPull || !calm)
+    if (!arrived || hasPull || !calm)
     {
         return false;
     }
     return waitedMs >= kNoPullMs;
 }
 
-// The 20-minute row is dropped when the switch is off, this bot is not the leader, or it has no party.
-inline auto dropNoPullRow(const bool on, const bool leader, const bool inParty) -> bool
+// The 20-minute row is dropped when this bot is not the leader, or it has no party.
+inline auto dropNoPullRow(const bool leader, const bool inParty) -> bool
 {
-    return !on || !leader || !inParty;
+    return !leader || !inParty;
 }
 
-// Who may be named puller. Off: whoever pullerRank likes. On: a living member in the camp zone, at the spot.
-inline auto pullerOk(const bool on, const bool inZone, const bool alive, const bool atSpot) -> bool
+// Who may be named puller: a living member in the camp zone, at the spot.
+inline auto pullerOk(const bool inZone, const bool alive, const bool atSpot) -> bool
 {
-    if (!on)
-    {
-        return true;
-    }
     return inZone && alive && atSpot;
 }
 
-// On, the rank winner cannot pull, and nobody at the spot can either: leave the party with no Pull.
+// The rank winner cannot pull, and nobody at the spot can either: leave the party with no Pull.
 // winnerCanPull includes standing at the spot. An in-zone winner who is not at the spot is not one.
-inline auto unnamedPuller(const bool on, const bool winnerCanPull, const bool someoneHere) -> bool
+inline auto unnamedPuller(const bool winnerCanPull, const bool someoneHere) -> bool
 {
-    if (!on)
-    {
-        return false;
-    }
     return !winnerCanPull && !someoneHere;
 }
 
@@ -140,10 +131,10 @@ inline auto spotNearEnough(const bool tableSpot, const float leaderDist) -> bool
 }
 
 // Feed pullLevelsBase the present count only for a pull this arrival opened. An established camp stays on
-// the party's old size, and the switch off does too.
-inline auto sizeByPresent(const bool on, const bool arrivedPull) -> bool
+// the party's old size.
+inline auto sizeByPresent(const bool arrivedPull) -> bool
 {
-    return on && arrivedPull;
+    return arrivedPull;
 }
 
 // The arrival clock. partyId and zone restart it; a gap since seenMs longer than kStampGapMs does too.

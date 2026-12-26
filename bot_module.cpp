@@ -9,9 +9,11 @@
 #include "bot_arrived.h"
 #include "bot_ground.h"
 #include "bot_recruit.h"
+#include "bot_trust_walk.h"
 #include "bot_route.h"
 #include "bot_presence.h"
 #include "bot_path_share.h"
+#include "bot_travel_plan.h"
 
 #include "map/lua/lua_base_entity.h"
 
@@ -48,6 +50,7 @@
 #include "map/map_engine.h"
 #include "map/zone.h"
 
+#include <cmath>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -64,6 +67,19 @@
 
 namespace bots
 {
+
+void noteRetiredSettings()
+{
+    for (const auto key : kRetiredKeys)
+    {
+        const auto full = std::string("bots.") + std::string(key);
+        if (settings::settingsMap.find(std::string_view{ full }) != settings::settingsMap.end())
+        {
+            ShowInfoFmt("bots: setting {} is retired (always on)", key);
+        }
+    }
+}
+
 namespace
 {
 struct PrepareTally
@@ -385,8 +401,7 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, con
 
     // true when a is the better fill. Puller rank is lower-is-better, the same order fillParty used to sort by.
     // A bot already walking to this band's meet wins a tie of that rank when RECRUIT_NEAR asks.
-    // With MEET_FIX a bot already waiting in one of those zones (no walk left) wins it too.
-    const bool meetFix    = preferMeet && bots::meetFixOn();
+    // A bot already waiting in one of those zones (no walk left) wins it too.
     const auto meetWalker = [&](const bots::Bot* one) -> bool
     {
         if (!preferMeet || one == nullptr)
@@ -400,7 +415,7 @@ auto pickRole(const Roles& roles, const std::vector<bots::Bot*>& candidates, con
         const auto* POne    = one->entity();
         const bool  walking = one->partyMeet && listed(one->partyMeet->zone);
         const bool  waiting = !one->partyMeet && POne != nullptr && POne->loc.zone != nullptr && listed(POne->getZone());
-        return bots::recruitToMeet(walking, waiting, meetFix);
+        return bots::recruitToMeet(walking, waiting);
     };
     const auto better = [&](const bots::Bot* a, const bots::Bot* b, const Slot slot) -> bool
     {
@@ -1058,7 +1073,8 @@ class BotModule : public CPPModule
 
     void OnInit() override
     {
-        gModule  = this;
+        gModule = this;
+        bots::noteRetiredSettings();
         enabled_ = bots::settingOr<bool>("bots.ENABLED", false);
         if (!enabled_)
         {
@@ -1134,6 +1150,10 @@ class BotModule : public CPPModule
         bots::loadTradeData();
         bots::loadShopData();
         bots::warmFootReach();
+        if (bots::campTableWikiOn())
+        {
+            bots::warmWikiCampReach();
+        }
         if (bots::zonePresenceOn())
         {
             bots::presenceWarm();
@@ -1479,6 +1499,9 @@ class BotModule : public CPPModule
                                         bots::partylocal::perBotHour(fights.hour.kills, fights.partiedBotHours));
                         }
                         bots::fillerHour(timer::now(), module.online_);
+                        bots::soloPreyHour(timer::now());
+                        bots::campAnchorHour(timer::now()); // CAMP_ANCHORS
+                        bots::cohesionHour(timer::now());   // PARTY_COHESION
                         // S415 R16: PARTY_LOCAL_FIRST's tables, every leader, once a minute (rows kept either way, so pruned either way).
                         bots::prunePartyLocal(timer::now());
                         bots::pruneFarmRouteHolds(timer::now()); // S415 R51e
@@ -1547,7 +1570,7 @@ class BotModule : public CPPModule
                     }
                     // S415 R10: settle's floor searches (bot_ground.h floorBisect): rays cast per search (13 before R10)
                     // and how often the bot's own height bracketed the floor.
-                    // S415 R11: with PATH_GUARD on settle runs groundNearest (bot_ground.h nearestFloor): its point
+                    // S415 R11: settle runs groundNearest (bot_ground.h nearestFloor): its point
                     // queries per search (4 before R11) go on the same line.
                     if (const auto ground = std::exchange(bots::ground::gMinute, {}); ground.searches > 0 || ground.nearSearches > 0)
                     {
@@ -1587,6 +1610,7 @@ class BotModule : public CPPModule
                           bots::forgetQuestLog(bot.charId);
                           bots::shardOnLogout(bot);
                           bots::subjobOnLogout(bot);
+                          bots::forgetRideTrip(bot.charId);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -2209,7 +2233,8 @@ class BotModule : public CPPModule
                     }
                 };
 
-                if (wanted && bot.sessionEnds != timer::time_point{} && now >= bot.sessionEnds && canEndSession(bot, PChar))
+                if (wanted && bot.sessionEnds != timer::time_point{} && now >= bot.sessionEnds && canEndSession(bot, PChar) &&
+                    !sessionShipHeld(bot, PChar, now))
                 {
                     // Parked when the save actually runs, or the next login often picks the same bot straight back (test, 2026-11-23).
                     if (enqueueLogout(bot, LogoutWhy::Session, false, false))
@@ -2828,10 +2853,12 @@ class BotModule : public CPPModule
                           bots::forgetQuestLog(bot.charId);
                           bots::shardOnLogout(bot);
                           bots::subjobOnLogout(bot);
+                          bots::forgetRideTrip(bot.charId);
                           return true;
                       });
         onlineAtStale_ = true;
 
+        bots::kazhamRideSchedule(online_, now);
         bots::handleChat(online_, poolNames_);
         bots::chatter(online_, poolNames_, now);
         if (bots::panelChatOn() && now >= nextPanel_)
@@ -2867,6 +2894,7 @@ class BotModule : public CPPModule
                           bots::forgetQuestLog(bot.charId);
                           bots::shardOnLogout(bot);
                           bots::subjobOnLogout(bot);
+                          bots::forgetRideTrip(bot.charId);
                           return true;
                       });
         onlineAtStale_ = true;
@@ -3601,6 +3629,7 @@ class BotModule : public CPPModule
             return bot.shop || bot.fishing || bot.crafting || bot.auction || bot.bazaar || bot.activity == bots::Activity::Farm ||
                    bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
                    bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction || bot.mission || bot.hourglass || bot.bag ||
+                   bots::trustwalk::trustArmedBusy(bots::questTrustsOn(), bot.trustQuest) ||
                    // A ZONE_PRESENCE fill (only ever set with that switch on) holds its zone's floor: recruiting it away
                    // would drain the floor and the next presence check would send a replacement, churning the same bots.
                    bot.presenceZone != 0;
@@ -4018,9 +4047,13 @@ class BotModule : public CPPModule
                 // never got the invite, so the wait never started. Pool errands still stay out.
                 // S415 R52c HAREM_ERRANDS: a Harem bot's errand between hunts stays out too.
                 const bool poolErrand = (bots::botCohort(candidate) == 0 || bots::haremErrandFree(candidate)) && (candidate.mission || candidate.hourglass || candidate.bag);
+                if (bots::trustwalk::trustArmedBusy(bots::questTrustsOn(), candidate.trustQuest))
+                {
+                    return false;
+                }
                 if (PCand == nullptr || candidate.leaving || &candidate == &*bot || candidate.citizen || candidate.egFarm || candidate.withPlayer || poolErrand ||
                     bots::bstSoloer(PCand) ||
-                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) || bots::crafterBot(candidate) || bots::fillerBot(candidate) || bots::subhelpBot(candidate) || bots::subhelpTaken(candidate.charId) || bots::subhelpWindowOpen(candidate.charId) ||
+                    bots::zoneLoopAvoids(candidate, PChar->id, rec->zone, now) || !sameSide(candidate, PChar->id) || bots::eventSitsOut(candidate) || bots::sageFull(candidate) || bots::huntHelpActive(candidate.charId) || bots::crafterBot(candidate) || bots::fillerBot(candidate) || bots::subhelpBot(candidate) || bots::subhelpTaken(candidate.charId) || bots::subhelpWindowOpen(candidate.charId) ||
                     bots::partySwapSkips(candidate.charId, PChar->id, now) || bots::inviteCooling(candidate.name, now) ||
                     PCand->PParty != nullptr || PCand->loc.zone == nullptr || PCand->requestedZoneChange || PCand->isDead() || PCand->status != xi::Status::Normal || leveling(PCand->GetMLevel()) ||
                     bots::recruitByLeader(candidate.charId) != nullptr || pending.contains(candidate.name) ||
@@ -4364,10 +4397,10 @@ class BotModule : public CPPModule
                               });
             }
 
-            // ARRIVED_CAMP_CAP: after a head-out arrival (not an alliance refill, not a real player's party),
+            // After a head-out arrival (not an alliance refill, not a real player's party),
             // a replacement has to be in that zone, or on a walk inside the hop cap when parties walk.
             // MOVE_PARTY off warps, so the hop cap is not applied, and a same-zone candidate does not ask it.
-            if (bots::arrivedCampCapOn() && rec->atCamp && !rec->farm && rec->campAvg > 0 && PChar->PParty != nullptr &&
+            if (rec->atCamp && !rec->farm && rec->campAvg > 0 && PChar->PParty != nullptr &&
                 !bots::partyHasRealPlayer(PChar->PParty))
             {
                 const bool onFoot = bots::movePartyOn();
@@ -4385,10 +4418,10 @@ class BotModule : public CPPModule
                     const bool sameZone = PCand->getZone() == rec->zone;
                     if (sameZone || !onFoot)
                     {
-                        return bots::arrived::inviteOk(true, true, sameZone, onFoot, false);
+                        return bots::arrived::inviteOk(true, sameZone, onFoot, false);
                     }
                     const int hops = bots::recruitFootHops(rec->zone, PCand->getZone(), bots::ngStandY(PCand));
-                    return bots::arrived::inviteOk(true, true, false, true, hops >= 0);
+                    return bots::arrived::inviteOk(true, false, true, hops >= 0);
                 };
                 std::erase_if(same, [&](const bots::Bot* one) { return !reaches(one); });
                 std::erase_if(far, [&](const bots::Bot* one) { return !reaches(one); });
@@ -4641,9 +4674,17 @@ class BotModule : public CPPModule
         {
             auto* PChar = bot.entity();
             const uint8 side = bots::botCohort(bot);
+            // An armed trust walk is not a party seed and not a meet. A party route is not that walk.
+            if (bots::trustwalk::trustArmedBusy(bots::questTrustsOn(), bot.trustQuest))
+            {
+                bots::endPartyWalk(bot);
+                bots::endOwnedWalk(bot.charId, bots::arbiter::PlanKind::Party);
+                bot.partyMeet.reset();
+                continue;
+            }
             // Same as eligible: a Famiglia (or Keystone, or Yamato) bot on an errand can still start the party.
             const bool poolErrand = (side == 0 || bots::haremErrandFree(bot)) && (bot.mission || bot.hourglass || bot.bag); // S415 R52c HAREM_ERRANDS
-            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || bots::crafterBot(bot) || bots::fillerBot(bot) || bots::subhelpBot(bot) || bots::subhelpTaken(bot.charId) || bots::subhelpWindowOpen(bot.charId) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
+            if (PChar == nullptr || bot.leaving || bot.citizen || bot.egFarm || bot.withPlayer || poolErrand || bots::bstSoloer(PChar) || bots::eventSitsOut(bot) || bots::sageFull(bot) || bots::huntHelpActive(bot.charId) || bots::crafterBot(bot) || bots::fillerBot(bot) || bots::subhelpBot(bot) || bots::subhelpTaken(bot.charId) || bots::subhelpWindowOpen(bot.charId) || PChar->PParty != nullptr || PChar->loc.zone == nullptr || PChar->isDead() ||
                 PChar->requestedZoneChange || PChar->status != xi::Status::Normal || leveling(PChar->GetMLevel()) || bots::recruitByLeader(bot.charId) != nullptr || inCutscene(bot))
             {
                 continue;
@@ -4668,8 +4709,11 @@ class BotModule : public CPPModule
                                       bot.activity == bots::Activity::Gather || bot.activity == bots::Activity::Fish || bot.activity == bots::Activity::Craft ||
                                       bot.activity == bots::Activity::Bazaar || bot.activity == bots::Activity::Auction;
                     // That trip owns the zone-line route. Drop the meet without endRoute.
+                    // A walk still labelled party is not that trip. End it, or the hold keeps the ferry.
                     if (busy)
                     {
+                        bots::endPartyWalk(bot);
+                        bots::endOwnedWalk(bot.charId, bots::arbiter::PlanKind::Party);
                         bot.partyMeet.reset();
                     }
                     else
@@ -4695,9 +4739,12 @@ class BotModule : public CPPModule
                     const bool busy = busyBot(bot);
                     // This process does not run that town. travel() there would repeat every tick.
                     // An errand owns its route. Drop a meet a previous pass set, without endRoute.
+                    // A walk still labelled party is not that errand. End it.
                     const bool remote = bots::splitMode() && !bots::zoneLocal(meet.spot.zone);
                     if (bot.mission || bot.hourglass || bot.bag)
                     {
+                        bots::endPartyWalk(bot);
+                        bots::endOwnedWalk(bot.charId, bots::arbiter::PlanKind::Party);
                         bot.partyMeet.reset();
                     }
                     else if (!busy && remote)
@@ -5534,6 +5581,18 @@ class BotModule : public CPPModule
                 }
             }
         }
+        // HOMEPOINT_FIX: saved on a stone, a ledge or in a fenced corner the mesh does not join to the street. Not a zone arrival.
+        else if (loggingIn && !arriving && bots::homepointFixOn() && !PChar->inMogHouse())
+        {
+            if (const auto floor = bots::floorBesideCutOff(PZone, PChar->loc.p, PChar->modelHitboxSize * 0.5f, bot.name))
+            {
+                ShowInfoFmt("bots: {} logs in at {:.1f},{:.1f},{:.1f} in {}, not on the cut-off spot {:.1f},{:.1f},{:.1f}", bot.name, floor->x, floor->y,
+                            floor->z, bots::prettyName(PZone->getName()), PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z);
+                PChar->loc.p = *floor;
+                bots::BotDbTimer t;
+                db::preparedStmt("UPDATE chars SET pos_x = ?, pos_y = ?, pos_z = ? WHERE charid = ?", floor->x, floor->y, floor->z, bot.charId);
+            }
+        }
 
         PChar->PSession       = bot.session.get();
         PChar->PAI->PathFind  = bots::makePathFind(PChar.get());
@@ -5558,6 +5617,14 @@ class BotModule : public CPPModule
         bot.home = PEntity->loc.p;
         // S415 R30 (1): the North Gustaberg level this bot landed on (a login records none).
         bots::noteZoneEntry(bot.charId, PEntity->getZone(), PEntity->loc.p, loggingIn);
+        // SHIPHOLD2 (FERRY_RIDE_FIX): the last ride ashore, whatever the session end (after the origin snap above).
+        if (bots::ferryRideFixOn() && !loggingIn && bots::onVoyageZone(static_cast<uint16>(PEntity->loc.prevzone)) &&
+            !bots::onVoyageZone(static_cast<uint16>(PEntity->getZone())))
+        {
+            const auto landMs = std::chrono::duration_cast<std::chrono::milliseconds>(timer::now().time_since_epoch()).count();
+            lastLanding_.insert_or_assign(bot.charId, bots::travelplan::LandStamp{ landMs, static_cast<uint16>(PEntity->getZone()), PEntity->loc.p.x,
+                                                                                  PEntity->loc.p.y, PEntity->loc.p.z });
+        }
 
         // A login used to prepare here, on the same tick as LoadChar. That prepare now waits
         // for the upkeep budget (bot.loginPrepare). A zone change still prepares on its own tick
@@ -5725,8 +5792,11 @@ class BotModule : public CPPModule
         bots::clearGrassAsk(bot.charId);
         bots::clearCureWait(bot.charId);
         bots::forgetPreyState(bot.charId);
+        bots::forgetRideTrip(bot.charId); // before endRoute: a handoff is not a dropped plan
         bots::endRoute(bot.charId);
         bots::forgetPathTrack(bot.charId);
+        bots::forgetBazaarStuck(bot.charId);
+        bots::forgetQuestFight(bot.charId);
         // The Bot (and its ShopTrip) is destroyed here without releaseShop: a wage seller would stay listed
         // on this process and block its party's wage trips (partyWageTaken) after it comes back.
         bots::dropWageSeller(bot.charId);
@@ -5949,7 +6019,7 @@ class BotModule : public CPPModule
         if (req.why == LogoutWhy::Session)
         {
             const auto* PChar = bot.entity();
-            if (PChar == nullptr || !canEndSession(bot, PChar))
+            if (PChar == nullptr || !canEndSession(bot, PChar) || shipHoldNow(bot, PChar, timer::now()))
             {
                 return DrainStep::Drop;
             }
@@ -6096,8 +6166,11 @@ class BotModule : public CPPModule
         bots::clearGrassAsk(bot.charId);
         bots::clearCureWait(bot.charId);
         bots::forgetPreyState(bot.charId);
+        bots::forgetRideTrip(bot.charId); // before endRoute: logout may have deferred, the character is still up
         bots::endRoute(bot.charId);
         bots::forgetPathTrack(bot.charId);
+        bots::forgetBazaarStuck(bot.charId);
+        bots::forgetQuestFight(bot.charId);
         bots::dropWageSeller(bot.charId);
         bots::noteLastSeen(bot);
         bots::releaseBot(bot.charId);
@@ -6204,8 +6277,12 @@ class BotModule : public CPPModule
         bots::clearGrassAsk(bot.charId);
         bots::clearCureWait(bot.charId);
         bots::forgetPreyState(bot.charId);
+        bots::forgetRideTrip(bot.charId); // before endRoute: the character is still in the zone
+        bots::releaseArbiterFight(bot, PChar, timer::now()); // before endRoute: the walk is still there to fold
         bots::endRoute(bot.charId);
         bots::forgetPathTrack(bot.charId);
+        bots::forgetBazaarStuck(bot.charId);
+        bots::forgetQuestFight(bot.charId);
         bots::dropWageSeller(bot.charId);
         bots::releaseCrowdHold(bot.charId);
         bots::townRelease(bot, packets_.get(), PChar);
@@ -6213,6 +6290,7 @@ class BotModule : public CPPModule
         bots::townForget(bot.charId);
         // Grok merge fix round (Claude #7): every logout path, not only the one outside a cutscene.
         bots::crafterForget(bot);
+        lastLanding_.erase(bot.charId); // SHIPHOLD2
 
         // Before Shutdown. removeCharFromZone's shutdown branch clears PParty, so a later read cannot see the party.
         // The dry camps are still keyed by this leader. A member who stays lets takeLeadDryStay name the new leader
@@ -6306,6 +6384,84 @@ class BotModule : public CPPModule
         return span == 0 ? lo : lo + xirand::GetRandomNumber<uint32>(span + 1);
     }
 
+    // FERRY_RIDE_FIX (SMALLFIX): the session end waits on a voyage zone and on the dock it lands on, at most 30 min
+    // past the planned end. Read only: the drain asks this for a queued session logout.
+    auto shipHoldNow(const bots::Bot& bot, const CCharEntity* PChar, const timer::time_point now) const -> bool
+    {
+        if (!bots::ferryRideFixOn() || PChar == nullptr || bot.sessionEnds == timer::time_point{})
+        {
+            return false;
+        }
+        const auto it    = shipEnd_.find(bot.charId);
+        const auto track = it != shipEnd_.end() && it->second.first == bot.sessionEnds ? it->second.second : bots::travelplan::ShipTrack{};
+        const auto past  = std::chrono::duration_cast<std::chrono::milliseconds>(now - bot.sessionEnds).count();
+        if (PChar->loc.zone == nullptr)
+        {
+            // SHIPHOLD: mid-zone after a ride waits for the landing (the cap still applies); never aboard, as before.
+            return track.rode && past < bots::travelplan::kShipHoldCapMs;
+        }
+        const auto zone   = static_cast<uint16>(PChar->getZone());
+        const bool onShip = bots::onVoyageZone(zone);
+        const auto nowMs  = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        return bots::travelplan::shipEndHeld(true, track, onShip, zone, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z, past, nowMs);
+    }
+
+    // The session end is due: step this bot's ship track, then ask shipHoldNow. Logs the hold once per voyage.
+    auto sessionShipHeld(const bots::Bot& bot, const CCharEntity* PChar, const timer::time_point now) -> bool
+    {
+        if (!bots::ferryRideFixOn() || PChar == nullptr)
+        {
+            shipEnd_.erase(bot.charId);
+            return false;
+        }
+        // SHIPHOLD: a mid-zone look (loc.zone null, Disappear/Shutdown) or one at the zone origin keeps the track and
+        // does not stamp the landing (the old code erased the track here, and the next look read "never aboard").
+        const bool zoning = PChar->loc.zone == nullptr || PChar->status == xi::Status::Disappear || PChar->status == xi::Status::Shutdown;
+        const auto zone   = static_cast<uint16>(PChar->getZone());
+        const bool onShip = PChar->loc.zone != nullptr && bots::onVoyageZone(zone);
+        const auto nowMs  = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        auto& row = shipEnd_[bot.charId];
+        if (row.first != bot.sessionEnds)
+        {
+            row = { bot.sessionEnds, {} }; // a track left by an earlier session
+        }
+        // SHIPHOLD2: the end came due after a landing the track never saw (41.5.83 Popolato, 41 s after). Seeded once.
+        if (const auto land = lastLanding_.find(bot.charId); land != lastLanding_.end())
+        {
+            row.second = bots::travelplan::seedShipTrack(row.second, land->second, nowMs);
+            lastLanding_.erase(land);
+        }
+        const bool settled  = bots::travelplan::settledLook(zoning, PChar->loc.p.x, PChar->loc.p.z);
+        const auto lastLook = row.second.lastLookMs;
+        const auto track    = bots::travelplan::stepShipTrack(row.second, onShip, zone, PChar->loc.p.x, PChar->loc.p.y, PChar->loc.p.z, nowMs, settled);
+        row.second            = track;
+        row.second.lastLookMs = nowMs;
+        if (!shipHoldNow(bot, PChar, now))
+        {
+            // SHIPHOLD: name the path that let a ride's hold go (once: the track goes with it).
+            if (track.rode)
+            {
+                const auto past  = std::chrono::duration_cast<std::chrono::milliseconds>(now - bot.sessionEnds).count();
+                const auto why   = bots::travelplan::shipReleaseWhy(track, zone, past, nowMs);
+                const float dx   = PChar->loc.p.x - track.x;
+                const float dy   = PChar->loc.p.y - track.y;
+                const float dz   = PChar->loc.p.z - track.z;
+                const auto since = track.landedMs > 0 ? nowMs - track.landedMs : std::int64_t{ -1 };
+                ShowInfoFmt("bots: {} ship hold released: {}", bot.name,
+                            bots::travelplan::shipReleaseText(why, std::sqrt(dx * dx + dy * dy + dz * dz), since,
+                                                              lastLook > 0 ? nowMs - lastLook : std::int64_t{ -1 }));
+            }
+            shipEnd_.erase(bot.charId);
+            return false;
+        }
+        if (onShip && !track.said)
+        {
+            row.second.said = true;
+            ShowInfoFmt("bots: {} session end held: on the ship", bot.name);
+        }
+        return true;
+    }
+
     // A session that has already ended may log the bot out. Same bar as rotate (no party), and not
     // mid-fight. withPlayer keeps a real player's party from ever timing out, including while they zone.
     // returnUntil is the same bar: a party walking back from a wipe is not free.
@@ -6328,7 +6484,9 @@ class BotModule : public CPPModule
     {
         const auto* PChar = bot.entity();
         // A leader standing alone while the first invite is out is not free: balance and rotate would walk them off the spot.
-        return PChar != nullptr && PChar->PParty == nullptr && !bot.egFarm && bot.returnUntil == timer::time_point{} && bots::recruitByLeader(bot.charId) == nullptr;
+        // KAZHAM_RIDE: neither is a bot on that trip. A session end, a rotate, or a balance would leave it over the sea.
+        return PChar != nullptr && PChar->PParty == nullptr && !bot.egFarm && bot.returnUntil == timer::time_point{} && bots::recruitByLeader(bot.charId) == nullptr &&
+               !bots::kazhamRideBusy(bot.charId);
     }
 
     // Logout marked Shutdown and is waiting for the zone pass to drop the character.
@@ -6533,6 +6691,9 @@ class BotModule : public CPPModule
 
     std::deque<uint32>              logoutOrder_;
     std::map<uint32, LogoutRequest> logoutQueued_;
+    // FERRY_RIDE_FIX: session ends held aboard a ship (SMALLFIX), with the session end each track was made for.
+    std::map<uint32, std::pair<timer::time_point, bots::travelplan::ShipTrack>> shipEnd_;
+    std::map<uint32, bots::travelplan::LandStamp> lastLanding_; // SHIPHOLD2: last ride ashore per online bot
     // Character is out of the think loop but not freed: the zone tick still has the pointer.
     std::map<uint32, HeldLogout>        releaseAfterZone_;
     std::map<uint32, ZoneSeen>          zoneSeen_;

@@ -1,5 +1,5 @@
 // S415 R38: full parties go to Valkurm (no low-healer cap at 6 with a healer) and camp walks judged by real progress
-// (JOB_S415_R38.md, the M1RV walk trace 02:11-05:15 on 41.5.20 / 41.5.21).
+// (JOB_S415_R38.md, the test server walk trace 02:11-05:15 on 41.5.20 / 41.5.21).
 // Not part of the xi_map build. From the repo root:
 //   g++ -std=c++20 -Wall -Wextra -Werror -I. -x c++ tests/full_party_walk_test.cc -o /tmp/full_party_walk_test && /tmp/full_party_walk_test
 // -DR38_LEGACY runs the same checks with the rules before R38 (the low-healer cap at 6, the 10-min walk judge): the red check.
